@@ -3,6 +3,7 @@
 The database lives on the *output* disk, never on the scanned partition (§2 rule 2) — the Scan
 Controller enforces that before opening a database.
 """
+
 from __future__ import annotations
 
 import json
@@ -12,8 +13,14 @@ from typing import Any, Iterable, Iterator
 
 from .models import BOOL_FIELDS, FLOAT_FIELDS, INT_FIELDS, JSON_FIELDS, SCALAR_FIELDS, FileRecord
 
+# Scalar columns keep their declared order; JSON lists/dicts are stored as TEXT after them.
+# Path is a column inside SCALAR_FIELDS, so the UNIQUE constraint must not declare it again.
+_FILE_COLUMNS = SCALAR_FIELDS + JSON_FIELDS
+
 
 def _sql_type(name: str) -> str:
+    if name in JSON_FIELDS:
+        return "TEXT"
     if name in INT_FIELDS:
         return "INTEGER"
     if name in FLOAT_FIELDS:
@@ -26,20 +33,7 @@ def _sql_type(name: str) -> str:
 _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS files (\n"
     "    id INTEGER PRIMARY KEY,\n"
-    + ",\n".join(f"    {n} {_sql_type(n)}" for n in SCALAR_FIELDS)
-    + ",\n    path TEXT NOT NULL UNIQUE\n"
-    ");\n"
-    "CREATE UNIQUE INDEX IF NOT EXISTS files_path ON files(path);\n"
-    "CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(path, name, content_sample, summary);\n"
-    "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);\n"
-)
-# path is declared twice if we just append it; build columns without the duplicate instead.
-_SCHEMA = (
-    "CREATE TABLE IF NOT EXISTS files (\n"
-    "    id INTEGER PRIMARY KEY,\n"
-    + ",\n".join(
-        f"    {n} {_sql_type(n)}" + (" NOT NULL" if n == "path" else "") for n in SCALAR_FIELDS
-    )
+    + ",\n".join(f"    {n} {_sql_type(n)}" + (" NOT NULL" if n == "path" else "") for n in _FILE_COLUMNS)
     + ",\n    UNIQUE(path)\n"
     ");\n"
     "CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(path, name, content_sample, summary);\n"
@@ -90,7 +84,7 @@ class Database:
         recs = list(recs)
         if not recs:
             return
-        cols = list(SCALAR_FIELDS)
+        cols = list(_FILE_COLUMNS)
         placeholders = ", ".join("?" for _ in cols)
         updates = ", ".join(f"{c}=excluded.{c}" for c in cols if c != "path")
         sql = f"INSERT INTO files ({', '.join(cols)}) VALUES ({placeholders}) ON CONFLICT(path) DO UPDATE SET {updates}"
@@ -162,6 +156,9 @@ class Database:
     def _to_db(col: str, value: Any) -> Any:
         if value is None:
             return None
+        if col in JSON_FIELDS:
+            # Lists and dicts (ADS names, reasons, evidence, AI verdict) are not SQLite types.
+            return json.dumps(value, ensure_ascii=False)
         if col in BOOL_FIELDS:
             return int(bool(value))
         return value
@@ -169,10 +166,11 @@ class Database:
     @staticmethod
     def _from_row(row: sqlite3.Row) -> FileRecord:
         kw: dict[str, Any] = {}
-        for col in SCALAR_FIELDS:
+        for col in _FILE_COLUMNS:
             v = row[col]
-            if col in BOOL_FIELDS and v is not None:
+            if col in JSON_FIELDS and v is not None:
+                v = json.loads(v)
+            elif col in BOOL_FIELDS and v is not None:
                 v = bool(v)
             kw[col] = v
-        rec = FileRecord(**kw)
-        return rec
+        return FileRecord(**kw)
