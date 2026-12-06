@@ -1,0 +1,39 @@
+# File types (FINAL_PLAN.md §6.2). Extensions are a hint; magic bytes decide (detector.py).
+personal_extensions:
+  multimedia: [jpg, jpeg, heic, heif, raw, nef, cr2, crw, arw, dng, orf, rw2, mov, mp4, avi, mkv, flac, mp3, wav, m4a, aac, ogg, wma, wmv, 3gp, mts]
+  documents:   [doc, docx, xlsx, xls, xlsm, pdf, pptx, ppt, odt, ods, odp, rtf, epub, mobi, azw3, srt, djvu, one, pages, numbers]
+  design:      [psd, ai, xd, sketch, fig, blend, obj, stl, indd, afdesign, aep, prproj, svg]
+  code:        [sln, csproj, fsproj, vbproj, py, js, ts, jsx, tsx, java, c, cpp, cc, h, hpp, php, rb, go, rs, ipynb, sql, sh, ps1, bat, cmd, kt, swift, m, mm, cs]
+  keys:        [ppk, pem, key, p12, pfx, kdbx, keystore, gpg, asc]
+  financial:   [qdf, qbo, ofx, qfx, ftx, mxf, gst]
+  mail:        [pst, ost, mbox, eml, msg, emlx]
+  databases:   [sqlite, sqlite3, db, accdb, mdb, lrcat, db-wal, bak]
+  archives:    [zip, 7z, rar, tar, gz, tgz, bz2, xz, iso, img, vhd, vhdx]
+  project_manifests: [package.json, requirements.txt, pyproject.toml, cargo.toml, pom.xml, build.gradle, Makefile, .sln, .csproj, .gitignore]
+text_like:     [txt, md, csv, json, xml, html, htm, log, ini, cfg, conf, yaml, yml, toml, nfo, me]
+# Files that are "personal-type" regardless of location -> §9.1: never List 2, at most REVIEW.
+protected_type_groups: [multimedia, documents, design, keys, financial, mail, databases, archives, code]
+# Signatures (first bytes) used by detector.py. Key = canonical type, value = list of
+# [offset, hex] pairs that must all match.
+magic:
+  pdf:        [[0, "255044462d"]]
+  png:        [[0, "89504e470d0a1a0a"]]
+  jpeg:       [[0, "ffd8ff"]]
+  gif:        [[0, "474946383761"], [0, "474946383961"]]
+  zip:        [[0, "504b0304"], [0, "504b0506"], [0, "504b0708"]]
+  rar:        [[0, "526172211a07"]]
+  sevenzip:   [[0, "377abcaf271c"]]
+  gzip:       [[0, "1f8b08"]]
+  bzip2:      [[0, "425a68"]]
+  xz:         [[0, "fd377a585a00"]]
+  pe:         [[0, "4d5a"]]
+  elf:        [[0, "7f454c46"]]
+  ole:        [[0, "d0cf11e0a1b11ae1"]]      # legacy Office (doc/xls/ppt), MSI, PST(!)
+  sqlite:     [[0, "53514c69746520666f726d6174203300"]]
+  riff:       [[0, "52494646"]]              # wav/avi (subtype at offset 8)
+  mp3_id3:    [[0, "494433"]]
+  mp4:        [[4, "66747970"]]              # ftyp at offset 4 (mp4/mov/heic)
+  heic_brand: [[4, "66747970686569"]]       # ftyp + "hei"
+  riff_wave:  [[8, "57415645"]]
+  riff_avi:   [[8, "41564920"]]
+  registry:   [[0, "72656766"]]              # "regf" — Windows registry hive

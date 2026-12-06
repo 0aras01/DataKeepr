@@ -1,0 +1,43 @@
+# Protected areas (FINAL_PLAN.md §5.3, §6.4): never treated as cache, never deleted by
+# location alone. Everything inside is analysed; ambiguous files go to the AI.
+user_folders:
+  - Desktop
+  - Documents
+  - Pictures
+  - Videos
+  - Music
+  - Downloads
+  - Favorites
+  - OneDrive
+  - OneDrive - *
+  - AppData
+  - .git
+  - .ssh
+  - .gnupg
+  - source
+  - repos
+  - Projects
+  - Projekty
+# Top-level folders on the partition that are protected as a whole.
+custom_root_folders:
+  - Users
+  - Backup
+  - Backups
+  - Projekty
+  - Projects
+  - Dane
+  - Data
+  - Documents
+  - Dokumenty
+  - Zdjecia
+  - Foto
+  - Photos
+# User additions (same semantics as custom_root_folders).
+extra: []
+# Files whose name marks them as registry hives of the old system: parsed (registry app map),
+# never listed as personal data and never sent to the AI.
+registry_hives:
+  - "Users/*/NTUSER.DAT"
+  - "Windows/System32/config/SOFTWARE"
+  - "Windows/System32/config/SYSTEM"
+  - "Windows/System32/config/SAM"

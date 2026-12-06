@@ -1,0 +1,57 @@
+# Roots of an old Windows installation. Files under these roots are candidates for the
+# rule-based List 2 (FINAL_PLAN.md §6.1) ONLY when owner / registry map / signature agree
+# and no personal-type signal is present (§9.1 hard overrides still apply).
+roots:
+  - Windows
+  - Program Files
+  - Program Files (x86)
+  - ProgramData          # partially system: requires registry-map or owner agreement per subfolder
+  - Recovery
+  - PerfLogs
+  - Config.Msi
+# Enumerated and surfaced to the user with original paths; never auto-deleted (§9.1).
+recycle_bin: "$Recycle.Bin"
+system_volume_information: "System Volume Information"
+root_files:
+  - pagefile.sys
+  - hiberfil.sys
+  - swapfile.sys
+  - DumpStack.log.tmp
+# Cache directories: rule-based List 2 candidates (contents are regenerable).
+cache_dirs:
+  - Users/*/AppData/Local/Temp
+  - Users/*/AppData/Local/CrashDumps
+  - Users/*/AppData/Local/D3DSCache
+  - Users/*/AppData/Local/NVIDIA/DXCache
+  - Users/*/AppData/Local/NVIDIA/GLCache
+  - Users/*/AppData/Local/NVIDIA Corporation/NV_Cache
+  - Users/*/AppData/Local/Microsoft/Windows/INetCache
+  - Users/*/AppData/Local/Microsoft/Windows/WebCache
+  - Users/*/AppData/Local/Google/Chrome/User Data/*/Cache
+  - Users/*/AppData/Local/Google/Chrome/User Data/*/Code Cache
+  - Users/*/AppData/Local/Google/Chrome/User Data/*/GPUCache
+  - Users/*/AppData/Local/Microsoft/Edge/User Data/*/Cache
+  - Users/*/AppData/Local/Microsoft/Edge/User Data/*/Code Cache
+  - Users/*/AppData/Local/Microsoft/Edge/User Data/*/GPUCache
+  - Users/*/AppData/Local/Mozilla/Firefox/Profiles/*/cache2
+  - Users/*/AppData/Local/Opera Software
+  - Windows/Temp
+  - Windows/SoftwareDistribution/Download
+  - Windows/Prefetch
+  - Windows/Logs
+  - Windows/Downloaded Program Files
+cache_file_globs:
+  - "thumbcache_*.db"
+  - "iconcache_*.db"
+  - "ThumbCache_*.tmp"
+  - "*.lnk"                # only inside system roots / cache dirs — never in protected folders
+# Known Windows system-file name patterns (signature check still applies).
+system_file_globs:
+  - "ntuser.dat"
+  - "ntuser.dat.log*"
+  - "ntuser.dat.LOG1"
+  - "ntuser.dat.LOG2"
+  - "UsrClass.dat"
+  - "UsrClass.dat.LOG*"
+  - "INDEX.BTR"
+  - "hive*.log"

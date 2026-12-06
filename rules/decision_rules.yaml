@@ -1,0 +1,25 @@
+# Decision rules (FINAL_PLAN.md §9).
+delete_confidence_threshold: 0.90     # List 2 requires >= this AND every hard override satisfied
+near_threshold_band: [0.70, 0.90]     # shown in a separate report section for optional manual review
+pass1_confident_keep: 0.85            # pass 1 may finish a file as KEEP at/above this
+pass1_confident_delete: 0.95          # pass 1 may finish a file as DELETE candidate at/above this
+# Sub-categories of List 1.
+list1_subcategories: [KEEP_HIGH_VALUE, REVIEW_POSSIBLE_VALUE, REVIEW_UNSCANNED, REVIEW_DUPLICATE]
+# Register 3 statuses.
+unscanned_statuses: [UNSCANNED_ACCESS_DENIED, UNSCANNED_READ_ERROR, UNSCANNED_ENCRYPTED, UNSCANNED_UNSUPPORTED, UNSCANNED_REPARSE_POINT, RECYCLE_BIN]
+# Files that may never reach List 2, whatever the model says.
+never_delete_extensions: [pst, ost, mbox, eml, msg, psd, ai, kdbx, ppk, pem, key, p12, pfx, lrcat, sqlite, sqlite3, accdb, mdb, raw, nef, cr2, arw, dng, rw2, orf]
+never_delete_dirs_globs:
+  - "Users/*/AppData/Roaming/Thunderbird"
+  - "Users/*/AppData/Roaming/Mozilla"
+  - "Users/*/AppData/Local/Mozilla"
+  - "Users/*/AppData/Roaming/Code/User"
+  - "Users/*/AppData/Roaming/Opera Mail"
+  - "Users/*/AppData/Local/OpenVPN"
+  - "Users/*/AppData/Roaming/Signal"
+  - "Users/*/AppData/Roaming/TelegramDesktop"
+  - "Users/*/AppData/Roaming/Discord"
+  - "Users/*/AppData/Roaming/WhatsApp"
+  - "Users/*/AppData/Roaming/Bitwarden"
+  - "Users/*/AppData/Local/1Password"
+  - "Users/*/AppData/Roaming/KeePass"
