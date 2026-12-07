@@ -29,6 +29,11 @@ _COLUMNS = (
     "zone_id",
     "zone_host",
     "ads_names",
+    "verdict",
+    "list_",
+    "confidence",
+    "subcategory",
+    "reasons",
 )
 
 
@@ -59,7 +64,7 @@ def _write_csv(path: Path, records: list) -> None:
 
 
 def _csv_value(rec, column: str):
-    if column == "ads_names":
+    if column in {"ads_names", "reasons"}:
         return json.dumps(rec.ads_names, ensure_ascii=False)
     value = getattr(rec, column)
     if isinstance(value, bool):
