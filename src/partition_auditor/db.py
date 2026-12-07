@@ -38,6 +38,32 @@ _SCHEMA = (
     ");\n"
     "CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(path, name, content_sample, summary);\n"
     "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);\n"
+    "CREATE TABLE IF NOT EXISTS installed_apps (\n"
+    "    id INTEGER PRIMARY KEY,\n"
+    "    name TEXT NOT NULL,\n"
+    "    version TEXT,\n"
+    "    publisher TEXT,\n"
+    "    install_location TEXT,\n"
+    "    hive TEXT NOT NULL,\n"
+    "    key_path TEXT NOT NULL\n"
+    ");\n"
+    "CREATE TABLE IF NOT EXISTS shared_dlls (\n"
+    "    id INTEGER PRIMARY KEY,\n"
+    "    path TEXT NOT NULL,\n"
+    "    hive TEXT NOT NULL\n"
+    ");\n"
+    "CREATE TABLE IF NOT EXISTS downloads (\n"
+    "    id INTEGER PRIMARY KEY,\n"
+    "    target_path TEXT,\n"
+    "    url TEXT,\n"
+    "    source_path TEXT NOT NULL\n"
+    ");\n"
+    "CREATE TABLE IF NOT EXISTS aux_issues (\n"
+    "    id INTEGER PRIMARY KEY,\n"
+    "    kind TEXT NOT NULL,\n"
+    "    path TEXT NOT NULL,\n"
+    "    message TEXT NOT NULL\n"
+    ");\n"
 )
 
 
@@ -150,6 +176,48 @@ class Database:
     def get_meta(self, key: str, default: str | None = None) -> str | None:
         row = self.conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
         return row[0] if row else default
+
+    def replace_installation(self, apps, shared, downloads, issues) -> None:
+        """Replace the application map, download list and parse issues from one scan."""
+        conn = self.conn
+        conn.execute("BEGIN")
+        try:
+            conn.execute("DELETE FROM installed_apps")
+            conn.execute("DELETE FROM shared_dlls")
+            conn.execute("DELETE FROM downloads")
+            conn.execute("DELETE FROM aux_issues")
+            conn.executemany(
+                "INSERT INTO installed_apps (name, version, publisher, install_location, hive, key_path) "
+                "VALUES (?,?,?,?,?,?)",
+                [(app.name, app.version, app.publisher, app.install_location, app.hive, app.key_path) for app in apps],
+            )
+            conn.executemany(
+                "INSERT INTO shared_dlls (path, hive) VALUES (?,?)",
+                [(item.path, item.hive) for item in shared],
+            )
+            conn.executemany(
+                "INSERT INTO downloads (target_path, url, source_path) VALUES (?,?,?)",
+                [(item.target_path, item.url, item.source_path) for item in downloads],
+            )
+            conn.executemany(
+                "INSERT INTO aux_issues (kind, path, message) VALUES (?,?,?)",
+                [(kind, path, message) for kind, path, message in issues],
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+    def list_installed_apps(self) -> list[sqlite3.Row]:
+        return list(
+            self.conn.execute("SELECT name, version, publisher, install_location FROM installed_apps ORDER BY name")
+        )
+
+    def list_downloads(self) -> list[sqlite3.Row]:
+        return list(self.conn.execute("SELECT target_path, url, source_path FROM downloads ORDER BY target_path"))
+
+    def list_issues(self) -> list[sqlite3.Row]:
+        return list(self.conn.execute("SELECT kind, path, message FROM aux_issues ORDER BY path"))
 
     # -- conversion ------------------------------------------------------------------
     @staticmethod
