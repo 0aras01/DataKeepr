@@ -35,6 +35,34 @@ The endpoint is OpenAI-compatible. Pass 1 uses `--model` (default `qwen3-4b`). F
 
 The scan writes `database/file_audit.sqlite`, `files.csv`, `inventory.md`, `registry_map.md`, `extraction.md`, `classification.md` and `logs/scan.log` under `--out`. It refuses to start when `--out` is inside the source. Offline registry hives and browser history are read in place (`immutable=1` for SQLite). Documents, spreadsheets, presentations, photos and zip/tar/gzip archives are read in place too; archives are listed, not unpacked. `.doc`, `.xls`, `.ppt`, `.pst`, `.7z` and `.rar` are not opened; they are marked REVIEW with reason `unsupported format - manual review` and are never deletion candidates. If the model endpoint is down, the scan still finishes and those files are REVIEW / unscanned rather than delete candidates. A model `DELETE` is only a proposal until the decision engine runs. The engine then writes `keep_review.md` (List 1), `delete_candidates_over_90.md` (List 2, only when every safety rule holds and confidence is at least 90%), `unscanned_and_errors.md` (Register 3), `near_threshold_70_90.md`, `duplicate_groups.md`, `report.md`, `report.html` and `summary.json`. `.doc`, `.xls`, `.ppt`, `.pst`, `.7z` and `.rar` stay on List 1 as REVIEW.
 
+## Running on Windows 11
+
+Do a dry run on a small folder before the old Windows partition. The program only reads that folder. All reports go to a different disk.
+
+```text
+uv venv --python 3.12 .venv
+.venv\Scripts\activate
+uv pip install -e ".[dev]"
+partition-auditor scan C:\Temp\audit-sample --out E:\audit-sample --no-ai
+```
+
+Open `E:\audit-sample\report.html`. Check that List 1 contains the personal files you expect and that List 2 does not. When that looks right, scan the real partition. Point `--out` at a disk that is not the one being scanned, and leave enough free space for the database and reports.
+
+```text
+partition-auditor scan D:\ --out E:\audit --base-url http://127.0.0.1:8888/v1 --model qwen3-4b --model-pass2 qwen3-8b
+```
+
+Ctrl+C or closing the window stops the run and marks it interrupted. Start the same command again to resume: files already stored are not read a second time, and the finished database matches a run that was not stopped. `kill -9` cannot flush the last file, but the next resume still continues from the last committed record. If `E:\audit\database\file_audit.sqlite` is corrupt or locked, or the output disk is full, the scan stops with an error and does not change `D:\`.
+
+A larger synthetic benchmark is opt-in and is not part of the normal test run:
+
+```text
+set PARTITION_AUDITOR_SCALE_FILES=100000
+.venv\Scripts\python -m pytest tests/test_scale.py -q
+```
+
+## Tests
+
 OCR and video metadata are optional. Install [Tesseract](https://github.com/UB-Mannheim/tesseract/wiki) on Windows with the Polish and English language data, put `tesseract.exe` on `PATH`, then `uv pip install -e ".[ocr]"`. Install FFmpeg the same way if you want `ffprobe` duration and codec info. When either program is missing, the scan still finishes and `extraction.md` says so. Model selection and `list-models` belong to a later stage.
 
 ## Tests
