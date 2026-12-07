@@ -27,10 +27,13 @@ Design: [`FINAL_PLAN.md`](FINAL_PLAN.md).
 ## Usage
 
 ```text
-partition-auditor scan D:\ --out E:\audit [--sha256 all|lists] [--no-resume]
+partition-auditor scan D:\ --out E:\audit [--sha256 all|lists] [--no-resume] [--no-ai] [--base-url http://127.0.0.1:8888/v1] [--model qwen3-4b] [--model-pass2 qwen3-8b] [--batch-size 20] [--timeout 60] [--api-key KEY]
+partition-auditor list-models [--base-url http://127.0.0.1:8888/v1]
 ```
 
-The scan writes `database/file_audit.sqlite`, `files.csv`, `inventory.md`, `registry_map.md`, `extraction.md` and `logs/scan.log` under `--out`. It refuses to start when `--out` is inside the source. Offline registry hives and browser history are read in place (`immutable=1` for SQLite). Documents, spreadsheets, presentations, photos and archives are read in place too; archives are listed, not unpacked.
+The endpoint is OpenAI-compatible. Pass 1 uses `--model` (default `qwen3-4b`). Files that are still uncertain go to `--model-pass2` (default `qwen3-8b`). The API key is `--api-key`, then `PARTITION_AUDITOR_API_KEY`, then `~/.unsloth/api_key` (or the Unsloth cache / Windows Local AppData copy). A local server that does not check keys can be used with an empty key.
+
+The scan writes `database/file_audit.sqlite`, `files.csv`, `inventory.md`, `registry_map.md`, `extraction.md`, `classification.md` and `logs/scan.log` under `--out`. It refuses to start when `--out` is inside the source. Offline registry hives and browser history are read in place (`immutable=1` for SQLite). Documents, spreadsheets, presentations, photos and zip/tar/gzip archives are read in place too; archives are listed, not unpacked. `.doc`, `.xls`, `.ppt`, `.pst`, `.7z` and `.rar` are not opened; they are marked REVIEW with reason `unsupported format - manual review` and are never deletion candidates. If the model endpoint is down, the scan still finishes and those files are REVIEW / unscanned rather than delete candidates. A model `DELETE` is only a proposal: this stage does not write List 2.
 
 OCR and video metadata are optional. Install [Tesseract](https://github.com/UB-Mannheim/tesseract/wiki) on Windows with the Polish and English language data, put `tesseract.exe` on `PATH`, then `uv pip install -e ".[ocr]"`. Install FFmpeg the same way if you want `ffprobe` duration and codec info. When either program is missing, the scan still finishes and `extraction.md` says so. Model selection and `list-models` belong to a later stage.
 
