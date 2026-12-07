@@ -21,6 +21,8 @@ _COLUMNS = (
     "quick_hash",
     "sha256",
     "scan_error",
+    "extraction_status",
+    "content_sample",
     "file_id",
     "hard_links",
     "owner_sid",
