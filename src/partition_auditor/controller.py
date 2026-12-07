@@ -15,10 +15,12 @@ from . import __version__
 from .classifier import ClassifierConfig, UrllibChatClient, classify_records
 from .content import enrich_content
 from .db import Database
+from .engine import DecisionContext, decide_all, load_rules
 from .installation import write_installation
 from .inventory import write_inventory
 from .manual_review import apply_manual_review, is_manual_review
 from .ntfs import PosixMetadataCollector, WindowsMetadataCollector
+from .report import write_decision_reports
 from .safety import assert_output_outside_source
 from .scanner import iter_records
 
@@ -100,6 +102,13 @@ def run_scan(
             config = ai_config or ClassifierConfig()
             classify_records(db, config, ai_client or UrllibChatClient(config), output=output_path)
             _apply_manual_review(db)
+        records = list(db.iter_files())
+        locations = [row["install_location"] for row in db.list_installed_apps() if row["install_location"]]
+        decide_all(records, DecisionContext(rules=load_rules(), install_locations=locations))
+        for rec in records:
+            if not rec.is_dir:
+                db.upsert_file(rec)
+        write_decision_reports(records, output_path, source=source_abs, rules_note="rules/*.yaml")
         csv_path, md_path, _log_path = write_inventory(db, output_path, source=source_abs, status="complete")
         files = db.count("is_dir = 0")
         directories = db.count("is_dir = 1")

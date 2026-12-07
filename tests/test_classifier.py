@@ -325,4 +325,6 @@ def test_scan_with_ai_disabled_still_flags_a_rar(tmp_path: Path):
         assert rar.extraction_status == "metadata_only"
         assert MANUAL_REVIEW_REASON in rar.reasons
         note = db.get_file(str(source / "note.txt"))
-        assert note.verdict is None
+        assert note is not None
+        assert note.list_ == "1"
+        assert note.verdict == "REVIEW"
