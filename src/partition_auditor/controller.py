@@ -12,10 +12,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from . import __version__
+from .classifier import ClassifierConfig, UrllibChatClient, classify_records
 from .content import enrich_content
 from .db import Database
 from .installation import write_installation
 from .inventory import write_inventory
+from .manual_review import apply_manual_review, is_manual_review
 from .ntfs import PosixMetadataCollector, WindowsMetadataCollector
 from .safety import assert_output_outside_source
 from .scanner import iter_records
@@ -47,6 +49,9 @@ def run_scan(
     sha256_mode: str = "lists",
     collector: Collector | None = None,
     open_binary=None,
+    enable_ai: bool = False,
+    ai_config: ClassifierConfig | None = None,
+    ai_client=None,
 ) -> ScanSummary:
     """Inventory `source` and write the database and reports under `output` only."""
     if sha256_mode not in {"all", "lists"}:
@@ -90,6 +95,11 @@ def run_scan(
         db.set_meta("scan_finished", _now())
         enrich_content(db, output_path)
         write_installation(db, output_path)
+        _apply_manual_review(db)
+        if enable_ai:
+            config = ai_config or ClassifierConfig()
+            classify_records(db, config, ai_client or UrllibChatClient(config), output=output_path)
+            _apply_manual_review(db)
         csv_path, md_path, _log_path = write_inventory(db, output_path, source=source_abs, status="complete")
         files = db.count("is_dir = 0")
         directories = db.count("is_dir = 1")
@@ -107,6 +117,14 @@ def run_scan(
         csv_path=str(csv_path),
         markdown_path=str(md_path),
     )
+
+
+def _apply_manual_review(db: Database) -> None:
+    for rec in list(db.iter_files()):
+        if rec.is_dir or not is_manual_review(rec.ext, rec.magic_type):
+            continue
+        apply_manual_review(rec)
+        db.upsert_file(rec)
 
 
 def _now() -> str:

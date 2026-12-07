@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import BinaryIO
 from xml.etree import ElementTree as ET
 
+from .manual_review import MANUAL_REVIEW_REASON, is_manual_review
 from .readonly_io import connect_immutable
 from .scanner import open_read_only
 
@@ -149,6 +150,11 @@ def extract_file(
     kind = profile_kind(rel_path, ext, magic)
     if kind:
         evidence["profile_kind"] = kind
+    if is_manual_review(ext, magic):
+        # Legacy OLE, PST, 7z and RAR are not opened. They stay on manual review.
+        evidence["manual_review"] = True
+        evidence["reason"] = MANUAL_REVIEW_REASON
+        return _finish(None, evidence=evidence, status="metadata_only", summary=MANUAL_REVIEW_REASON)
     try:
         if size > MAX_PARSE_BYTES and ext not in _TEXT_EXT:
             evidence.update({"reason": "file exceeds extraction size cap"})

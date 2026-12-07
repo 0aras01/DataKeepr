@@ -64,6 +64,13 @@ _SCHEMA = (
     "    path TEXT NOT NULL,\n"
     "    message TEXT NOT NULL\n"
     ");\n"
+    "CREATE TABLE IF NOT EXISTS ai_cache (\n"
+    "    quick_hash TEXT NOT NULL,\n"
+    "    model TEXT NOT NULL,\n"
+    "    prompt_version INTEGER NOT NULL,\n"
+    "    payload TEXT NOT NULL,\n"
+    "    PRIMARY KEY (quick_hash, model, prompt_version)\n"
+    ");\n"
 )
 
 
@@ -215,6 +222,22 @@ class Database:
 
     def list_downloads(self) -> list[sqlite3.Row]:
         return list(self.conn.execute("SELECT target_path, url, source_path FROM downloads ORDER BY target_path"))
+
+    def put_ai_cache(self, quick_hash: str, model: str, prompt_version: int, payload: dict) -> None:
+        self.conn.execute(
+            "INSERT INTO ai_cache (quick_hash, model, prompt_version, payload) VALUES (?,?,?,?) "
+            "ON CONFLICT(quick_hash, model, prompt_version) DO UPDATE SET payload=excluded.payload",
+            (quick_hash, model, prompt_version, json.dumps(payload, ensure_ascii=False)),
+        )
+
+    def get_ai_cache(self, quick_hash: str, model: str, prompt_version: int) -> dict | None:
+        row = self.conn.execute(
+            "SELECT payload FROM ai_cache WHERE quick_hash=? AND model=? AND prompt_version=?",
+            (quick_hash, model, prompt_version),
+        ).fetchone()
+        if not row:
+            return None
+        return json.loads(row[0])
 
     def list_issues(self) -> list[sqlite3.Row]:
         return list(self.conn.execute("SELECT kind, path, message FROM aux_issues ORDER BY path"))

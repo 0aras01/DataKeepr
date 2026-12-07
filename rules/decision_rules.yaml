@@ -8,7 +8,7 @@ list1_subcategories: [KEEP_HIGH_VALUE, REVIEW_POSSIBLE_VALUE, REVIEW_UNSCANNED, 
 # Register 3 statuses.
 unscanned_statuses: [UNSCANNED_ACCESS_DENIED, UNSCANNED_READ_ERROR, UNSCANNED_ENCRYPTED, UNSCANNED_UNSUPPORTED, UNSCANNED_REPARSE_POINT, RECYCLE_BIN]
 # Files that may never reach List 2, whatever the model says.
-never_delete_extensions: [pst, ost, mbox, eml, msg, psd, ai, kdbx, ppk, pem, key, p12, pfx, lrcat, sqlite, sqlite3, accdb, mdb, raw, nef, cr2, arw, dng, rw2, orf]
+never_delete_extensions: [pst, ost, mbox, eml, msg, psd, ai, kdbx, ppk, pem, key, p12, pfx, lrcat, sqlite, sqlite3, accdb, mdb, raw, nef, cr2, arw, dng, rw2, orf, doc, xls, ppt, 7z, rar]
 never_delete_dirs_globs:
   - "Users/*/AppData/Roaming/Thunderbird"
   - "Users/*/AppData/Roaming/Mozilla"
