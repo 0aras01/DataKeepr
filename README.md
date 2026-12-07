@@ -27,9 +27,10 @@ Design: [`FINAL_PLAN.md`](FINAL_PLAN.md).
 ## Usage
 
 ```text
-partition-auditor scan D:\ --out E:\audit [--model Qwen3-8B] [--no-ai] [--sha256 all|lists]
-partition-auditor list-models [--base-url http://127.0.0.1:8888/v1]
+partition-auditor scan D:\ --out E:\audit [--sha256 all|lists] [--no-resume]
 ```
+
+The scan writes `database/file_audit.sqlite`, `files.csv`, `inventory.md` and `logs/scan.log` under `--out`. It refuses to start when `--out` is inside the source. Model selection and `list-models` belong to a later stage.
 
 ## Tests
 

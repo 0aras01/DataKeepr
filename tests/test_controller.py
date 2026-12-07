@@ -1,0 +1,188 @@
+"""Scan controller: output placement, resume, and the stage-1 inventory."""
+
+import hashlib
+import os
+from pathlib import Path
+
+import pytest
+import xxhash
+
+from partition_auditor import __version__
+from partition_auditor.cli import main
+from partition_auditor.controller import ScanDatabaseError, run_scan
+from partition_auditor.db import Database
+from partition_auditor.ntfs import PosixMetadataCollector
+from partition_auditor.scanner import open_read_only
+from tests.fs_snapshot import content_snapshot, metadata_snapshot
+
+
+def _tree(tmp_path: Path) -> tuple[Path, Path]:
+    source = tmp_path / "part"
+    source.mkdir()
+    (source / "Zdjęcia").mkdir()
+    (source / "Zdjęcia" / "umowa.pdf").write_bytes(b"%PDF-1.4\n")
+    (source / "keep.txt").write_text("keep", encoding="utf-8")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside", encoding="utf-8")
+    (source / "jump.txt").symlink_to(outside)
+    output = tmp_path / "audit"
+    return source, output
+
+
+def test_output_inside_the_source_creates_nothing(tmp_path: Path):
+    source, _output = _tree(tmp_path)
+    before = content_snapshot(source)
+    before_meta = metadata_snapshot(source)
+    with pytest.raises(Exception, match="inside"):
+        run_scan(source, source / "audit")
+    assert content_snapshot(source) == before
+    assert metadata_snapshot(source) == before_meta
+    assert not (source / "audit").exists()
+
+
+def test_scan_writes_inventory_only_under_the_output(tmp_path: Path):
+    source, output = _tree(tmp_path)
+    before = content_snapshot(source)
+    before_meta = metadata_snapshot(source)
+
+    summary = run_scan(source, output)
+
+    assert metadata_snapshot(source) == before_meta
+    assert content_snapshot(source) == before
+    assert summary.database.startswith(str(output))
+    assert summary.csv_path.startswith(str(output))
+    assert summary.markdown_path.startswith(str(output))
+    assert Path(summary.database).is_file()
+    assert Path(summary.csv_path).is_file()
+    assert Path(summary.markdown_path).is_file()
+    log = output / "logs" / "scan.log"
+    assert log.is_file()
+    assert "complete" in log.read_text(encoding="utf-8")
+
+    db = Database(summary.database)
+    with db:
+        assert db.get_meta("scan_status") == "complete"
+        assert db.get_meta("program_version") == __version__
+        assert db.get_meta("source_root") == os.path.abspath(source)
+        assert summary.files == db.count("is_dir = 0")
+        assert summary.directories == db.count("is_dir = 1")
+        assert summary.errors == db.count("scan_error IS NOT NULL")
+        stored = db.get_file(os.path.join(os.path.abspath(source), "Zdjęcia", "umowa.pdf"))
+        assert stored is not None
+        assert stored.magic_type == "pdf"
+        assert stored.quick_hash == xxhash.xxh64(b"%PDF-1.4\n").hexdigest()
+        assert stored.sha256 is None
+        assert stored.rel_path == "Zdjęcia/umowa.pdf"
+
+    text = Path(summary.csv_path).read_text(encoding="utf-8-sig")
+    markdown = Path(summary.markdown_path).read_text(encoding="utf-8")
+    for name in ("umowa.pdf", "keep.txt", "jump.txt", "Zdjęcia"):
+        assert name in text
+        assert name in markdown
+    assert "UNSCANNED_REPARSE_POINT" in text
+    assert "UNSCANNED_REPARSE_POINT" in markdown
+    assert summary.errors >= 1
+
+
+def test_sha256_all_stores_the_digest(tmp_path: Path):
+    source = tmp_path / "part"
+    source.mkdir()
+    payload = b"hello-audit"
+    (source / "a.txt").write_bytes(payload)
+    summary = run_scan(source, tmp_path / "audit", sha256_mode="all")
+    with Database(summary.database) as db:
+        rec = db.get_file(os.path.join(os.path.abspath(source), "a.txt"))
+        assert rec is not None
+        assert rec.sha256 == hashlib.sha256(payload).hexdigest()
+
+
+def test_resume_does_not_reread_completed_files_and_finds_new_ones(tmp_path: Path):
+    source = tmp_path / "part"
+    source.mkdir()
+    (source / "old.txt").write_text("old", encoding="utf-8")
+    output = tmp_path / "audit"
+    opened: list[str] = []
+
+    def opener(path: str):
+        opened.append(os.path.basename(path))
+        return open_read_only(path)
+
+    run_scan(source, output, open_binary=opener)
+    opened.clear()
+    (source / "new.txt").write_text("new", encoding="utf-8")
+    summary = run_scan(source, output, open_binary=opener, resume=True)
+
+    assert "old.txt" not in opened
+    assert "new.txt" in opened
+    text = Path(summary.csv_path).read_text(encoding="utf-8-sig")
+    assert "old.txt" in text
+    assert "new.txt" in text
+
+
+def test_no_resume_rereads_changed_content(tmp_path: Path):
+    source = tmp_path / "part"
+    source.mkdir()
+    target = source / "a.txt"
+    target.write_bytes(b"before")
+    output = tmp_path / "audit"
+    run_scan(source, output)
+    target.write_bytes(b"after")
+    run_scan(source, output, resume=False)
+    with Database(output / "database" / "file_audit.sqlite") as db:
+        rec = db.get_file(os.path.join(os.path.abspath(source), "a.txt"))
+        assert rec is not None
+        assert rec.quick_hash == xxhash.xxh64(b"after").hexdigest()
+
+
+def test_database_refuses_a_different_source(tmp_path: Path):
+    first = tmp_path / "one"
+    second = tmp_path / "two"
+    first.mkdir()
+    second.mkdir()
+    (first / "a.txt").write_text("a", encoding="utf-8")
+    (second / "b.txt").write_text("b", encoding="utf-8")
+    output = tmp_path / "audit"
+    run_scan(first, output)
+    before = content_snapshot(second)
+    with pytest.raises(ScanDatabaseError):
+        run_scan(second, output)
+    assert content_snapshot(second) == before
+    with Database(output / "database" / "file_audit.sqlite") as db:
+        assert db.get_meta("source_root") == os.path.abspath(first)
+
+
+def test_an_unexpected_fault_marks_the_scan_interrupted_and_resume_finishes(tmp_path: Path):
+    source = tmp_path / "part"
+    source.mkdir()
+    (source / "a.txt").write_text("a", encoding="utf-8")
+    (source / "boom.txt").write_text("b", encoding="utf-8")
+    output = tmp_path / "audit"
+
+    class Boom(PosixMetadataCollector):
+        def enrich(self, path: str, st):
+            if os.path.basename(path) == "boom.txt":
+                raise RuntimeError("fault")
+            return super().enrich(path, st)
+
+    with pytest.raises(RuntimeError, match="fault"):
+        run_scan(source, output, collector=Boom())
+    with Database(output / "database" / "file_audit.sqlite") as db:
+        assert db.get_meta("scan_status") == "interrupted"
+    summary = run_scan(source, output)
+    assert summary.errors == 0
+    text = Path(summary.csv_path).read_text(encoding="utf-8-sig")
+    assert "a.txt" in text
+    assert "boom.txt" in text
+    with Database(summary.database) as db:
+        assert db.get_meta("scan_status") == "complete"
+
+
+def test_cli_scan_and_rejected_output(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    source, output = _tree(tmp_path)
+    assert main(["scan", str(source), "--out", str(output)]) == 0
+    assert (output / "files.csv").is_file()
+    code = main(["scan", str(source), "--out", str(source / "out")])
+    captured = capsys.readouterr()
+    assert code == 2
+    assert "inside" in captured.err.lower()
+    assert not (source / "out").exists()
