@@ -30,7 +30,7 @@ Design: [`FINAL_PLAN.md`](FINAL_PLAN.md).
 partition-auditor scan D:\ --out E:\audit [--sha256 all|lists] [--no-resume]
 ```
 
-The scan writes `database/file_audit.sqlite`, `files.csv`, `inventory.md` and `logs/scan.log` under `--out`. It refuses to start when `--out` is inside the source. Model selection and `list-models` belong to a later stage.
+The scan writes `database/file_audit.sqlite`, `files.csv`, `inventory.md`, `registry_map.md` and `logs/scan.log` under `--out`. It refuses to start when `--out` is inside the source. Offline registry hives and browser history are read in place (`immutable=1` for SQLite). Document text, photo metadata, archive listings and OCR are a later part of Stage 2. Model selection and `list-models` belong to a later stage.
 
 ## Tests
 

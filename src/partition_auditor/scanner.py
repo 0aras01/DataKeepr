@@ -27,6 +27,7 @@ from .ntfs import (
     default_metadata_collector,
     metadata_from_stat,
 )
+from .recycle import parse_recycle_i
 
 _HEADER_BYTES = 4096
 _READ_CHUNK = 1024 * 1024
@@ -247,7 +248,7 @@ def _file_record(
         return _make_record(root, entry.path, meta, scan_error="UNSCANNED_READ_ERROR", name=entry.name)
     ext = _extension(entry.name)
     magic, mismatch = detect_type(header, ext)
-    return _make_record(
+    record = _make_record(
         root,
         entry.path,
         meta,
@@ -259,6 +260,8 @@ def _file_record(
         quick_hash=quick,
         sha256=digest,
     )
+    _annotate_recycle(record, header)
+    return record
 
 
 def _enrich(collector: Collector, path: str, st: os.stat_result | None) -> tuple[FsMetadata, str | None]:
@@ -337,6 +340,20 @@ def _make_record(
         scan_error=scan_error,
         evidence=evidence,
     )
+
+
+def _annotate_recycle(record: FileRecord, header: bytes) -> None:
+    """Surface $Recycle.Bin files and, for `$I` records, the original path."""
+    parts = [part.casefold() for part in record.rel_path.replace("\\", "/").split("/") if part]
+    if "$recycle.bin" not in parts or parts[-1] == "$recycle.bin":
+        return
+    if record.scan_error is None:
+        record.scan_error = "RECYCLE_BIN"
+    if record.name.casefold().startswith("$i"):
+        info = parse_recycle_i(header)
+        if info is not None:
+            record.evidence["recycle_original_path"] = info.original_path
+            record.evidence["recycle_original_size"] = info.original_size
 
 
 def _rel(root: str, path: str) -> str:

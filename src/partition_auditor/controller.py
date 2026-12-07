@@ -13,6 +13,7 @@ from pathlib import Path
 
 from . import __version__
 from .db import Database
+from .installation import write_installation
 from .inventory import write_inventory
 from .ntfs import PosixMetadataCollector, WindowsMetadataCollector
 from .safety import assert_output_outside_source
@@ -86,6 +87,7 @@ def run_scan(
             raise
         db.set_meta("scan_status", "complete")
         db.set_meta("scan_finished", _now())
+        write_installation(db, output_path)
         csv_path, md_path, _log_path = write_inventory(db, output_path, source=source_abs, status="complete")
         files = db.count("is_dir = 0")
         directories = db.count("is_dir = 1")

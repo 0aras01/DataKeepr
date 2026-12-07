@@ -261,6 +261,27 @@ def test_collector_signals_are_copied_onto_the_record(tmp_path: Path):
     assert rec.evidence["zone_referrer"] == "https://ref.example/a"
 
 
+def test_recycle_bin_i_record_keeps_the_original_path(tmp_path: Path):
+    import struct
+
+    source = _src(tmp_path)
+    folder = source / "$Recycle.Bin" / "S-1-5-21-1"
+    folder.mkdir(parents=True)
+    original = r"D:\Users\Jan\Dokumenty\Umowa.pdf"
+    payload = struct.pack("<QQQ", 1, 99, 0) + (original + "\x00").encode("utf-16le")
+    (folder / "$IABC123.pdf").write_bytes(payload)
+    (folder / "$RABC123.pdf").write_bytes(b"%PDF-1.4\n")
+
+    records = list(iter_records(source))
+    info = next(rec for rec in records if rec.name == "$IABC123.pdf")
+    data = next(rec for rec in records if rec.name == "$RABC123.pdf")
+    assert info.scan_error == "RECYCLE_BIN"
+    assert info.evidence["recycle_original_path"] == original
+    assert info.evidence["recycle_original_size"] == 99
+    assert data.scan_error == "RECYCLE_BIN"
+    assert data.magic_type == "pdf"
+
+
 def test_open_read_only_does_not_stamp_atime(tmp_path: Path):
     source = _src(tmp_path)
     target = source / "a.txt"
