@@ -35,6 +35,18 @@ The endpoint is OpenAI-compatible. Pass 1 uses `--model` (default `qwen3-4b`). F
 
 The scan writes `database/file_audit.sqlite`, `files.csv`, `inventory.md`, `registry_map.md`, `extraction.md`, `classification.md` and `logs/scan.log` under `--out`. It refuses to start when `--out` is inside the source. Offline registry hives and browser history are read in place (`immutable=1` for SQLite). Documents, spreadsheets, presentations, photos and zip/tar/gzip archives are read in place too; archives are listed, not unpacked. `.doc`, `.xls`, `.ppt`, `.pst`, `.7z` and `.rar` are not opened; they are marked REVIEW with reason `unsupported format - manual review` and are never deletion candidates. If the model endpoint is down, the scan still finishes and those files are REVIEW / unscanned rather than delete candidates. A model `DELETE` is only a proposal until the decision engine runs. The engine then writes `keep_review.md` (List 1), `delete_candidates_over_90.md` (List 2, only when every safety rule holds and confidence is at least 90%), `unscanned_and_errors.md` (Register 3), `near_threshold_70_90.md`, `duplicate_groups.md`, `report.md`, `report.html` and `summary.json`. `.doc`, `.xls`, `.ppt`, `.pst`, `.7z` and `.rar` stay on List 1 as REVIEW.
 
+OCR and video metadata are optional. Install [Tesseract](https://github.com/UB-Mannheim/tesseract/wiki) on Windows with the Polish and English language data, put `tesseract.exe` on `PATH`, then `uv pip install -e ".[ocr]"`. Install FFmpeg the same way if you want `ffprobe` duration and codec info. When either program is missing, the scan still finishes and `extraction.md` says so.
+
+## Copying files worth keeping
+
+After a scan, open a page that listens only on this computer. It reads the audit and copies the files you select. It has no way to delete, move, or rename anything on the scanned disk.
+
+```text
+partition-auditor ui --out E:\audit
+partition-auditor ui --out E:\audit --port 8765
+```
+
+The browser opens at `http://127.0.0.1:8765/`. List 1 (KEEP/REVIEW) is shown first. Filter by verdict, category, pool, path, extension, and size, or switch to the near-threshold set and the other lists. Select files, a whole folder, or everything currently filtered. Choose a destination that is not inside the scanned partition. Copies keep the relative path and timestamps, and each file is checked with SHA-256. Run the copy again to skip files that are already identical. Progress is shown on the page. The log is `E:\audit\copy_log.csv` and `E:\audit\copy_manifest.json`. Files that could not be copied are listed there with the error.
 ## Running on Windows 11
 
 Do a dry run on a small folder before the old Windows partition. The program only reads that folder. All reports go to a different disk.
