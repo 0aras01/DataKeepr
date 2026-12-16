@@ -63,7 +63,8 @@ def test_pause_holds_the_scan_and_continue_reads_the_rest_once(tmp_path: Path):
     assert control.request_continue() is True
     thread.join(10)
     assert not thread.is_alive()
-    assert sorted(opened) == ["a.txt", "b.txt", "c.txt"]
+    # The walk opens each file once. Full mode then opens it again to extract text.
+    assert sorted(opened) == ["a.txt", "a.txt", "b.txt", "b.txt", "c.txt", "c.txt"]
     with Database(output / "database" / "file_audit.sqlite") as db:
         assert db.get_meta("scan_status") == "complete"
         assert db.count("is_dir = 0") == 3
@@ -118,8 +119,11 @@ def test_stop_while_paused_matches_an_interrupted_scan_and_resume_finishes(tmp_p
         return open_read_only(path)
 
     run_scan(source, output, enable_ai=False, open_binary=resume_opener)
-    assert saved not in again
-    assert sorted(again) == sorted({"a.txt", "b.txt", "c.txt"} - {saved})
+    # The saved file is skipped by the walk and opened once more for extraction.
+    # The other two are opened by the walk and again for extraction.
+    assert again.count(saved) == 1
+    others = sorted({"a.txt", "b.txt", "c.txt"} - {saved})
+    assert sorted(name for name in again if name != saved) == [others[0], others[0], others[1], others[1]]
     with Database(output / "database" / "file_audit.sqlite") as db:
         assert db.get_meta("scan_status") == "complete"
         names = {rec.name for rec in db.iter_files() if not rec.is_dir}

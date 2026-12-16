@@ -26,6 +26,11 @@ def main(argv: list[str] | None = None) -> int:
     scan.add_argument("--batch-size", type=int, default=20, help="Files per request (1-50)")
     scan.add_argument("--timeout", type=float, default=60, help="Seconds to wait for each model request")
     scan.add_argument("--no-ai", action="store_true", help="Skip the model. Manual-review formats are still flagged.")
+    scan.add_argument(
+        "--fast",
+        action="store_true",
+        help="Inventory + rules only: skip content extraction, thumbnails and verbose List 1 markdown",
+    )
     models = sub.add_parser("list-models", help="List model ids on the local endpoint")
     models.add_argument("--base-url", default="http://127.0.0.1:8888/v1")
     models.add_argument("--api-key", default=None)
@@ -55,6 +60,7 @@ def main(argv: list[str] | None = None) -> int:
             sha256_mode=args.sha256,
             enable_ai=not args.no_ai,
             ai_config=config,
+            mode="fast" if args.fast else "full",
         )
     except (OutputInsideSource, ScanSourceError, ScanDatabaseError) as exc:
         print(exc, file=sys.stderr)

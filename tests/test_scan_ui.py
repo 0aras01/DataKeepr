@@ -254,7 +254,7 @@ def test_pause_continue_and_a_second_start_is_refused(tmp_path: Path):
         assert finished["files_processed"] == 3
         assert finished["phase"] is None
         assert finished["error"] is None
-    assert sorted(gate.opened) == ["a.txt", "b.txt", "c.txt"]
+    assert sorted(gate.opened) == ["a.txt", "a.txt", "b.txt", "b.txt", "c.txt", "c.txt"]
     assert metadata_snapshot(source) == before_meta
     assert content_snapshot(source) == before_content
     _assert_secret_absent(output)
@@ -283,8 +283,7 @@ def test_stop_leaves_a_resumable_scan_and_start_finishes_it(tmp_path: Path):
         assert again["state"] in {"running", "finished"}
         finished = _wait_state(server, "finished")
         assert finished["files_processed"] == 3
-    assert len(gate.opened) == 3
-    assert len(set(gate.opened)) == 3
+    assert sorted(gate.opened) == ["a.txt", "a.txt", "b.txt", "b.txt", "c.txt", "c.txt"]
     assert metadata_snapshot(source) == before_meta
     assert content_snapshot(source) == before_content
     log = (output / "logs" / "scan.log").read_text(encoding="utf-8")

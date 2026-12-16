@@ -39,6 +39,9 @@ img.thumb { max-width: 120px; max-height: 80px; }
 <li>Near the 90% line (not deletion candidates): {{ near|length }}</li>
 </ul>
 <h2>List 1 — KEEP / REVIEW</h2>
+{% if keep_omitted %}
+<p>Showing the first 500 of {{ counts["1"] }} files. {{ keep_omitted }} more are in keep_review.md, files.csv and the database.</p>
+{% endif %}
 {{ table(keep) }}
 <h2>List 2 — DELETE_CANDIDATE</h2>
 <p>Shown only when every safety rule holds and confidence is at least 90%.</p>
@@ -65,19 +68,47 @@ document.querySelectorAll("th").forEach(function (th) {
 """
 
 
-def write_decision_reports(records, output: Path, *, source: str, rules_note: str) -> None:
-    """Write the plan's Markdown, JSON and HTML reports under `output`."""
+def write_decision_reports(
+    records,
+    output: Path,
+    *,
+    source: str,
+    rules_note: str,
+    compact: bool = False,
+) -> None:
+    """Write the plan's Markdown, JSON and HTML reports under `output`.
+
+    `compact=True` skips thumbnails and writes one-line List entries (fast mode).
+    """
     output.mkdir(parents=True, exist_ok=True)
     files = [rec for rec in records if not rec.is_dir]
     keep = [rec for rec in files if rec.list_ == "1"]
     delete = [rec for rec in files if rec.list_ == "2"]
     unscanned = [rec for rec in files if rec.list_ == "3"]
     near = [rec for rec in files if rec.evidence.get("near_threshold") and rec.list_ != "2"]
-    thumbs = _thumbnails(keep, output)
-    _markdown_list(output / "keep_review.md", "List 1 — KEEP / REVIEW", keep, thumbs)
-    _markdown_list(output / "delete_candidates_over_90.md", "List 2 — DELETE_CANDIDATE (> 90%)", delete, {})
-    _markdown_list(output / "unscanned_and_errors.md", "Register 3 — UNSCANNED / ERRORS", unscanned, {})
-    _markdown_list(output / "near_threshold_70_90.md", "Near threshold (not deletion candidates)", near, {})
+    thumbs: dict[str, str] = {} if compact else _thumbnails(keep, output)
+    _markdown_list(output / "keep_review.md", "List 1 — KEEP / REVIEW", keep, thumbs, compact=compact)
+    _markdown_list(
+        output / "delete_candidates_over_90.md",
+        "List 2 — DELETE_CANDIDATE (> 90%)",
+        delete,
+        {},
+        compact=compact,
+    )
+    _markdown_list(
+        output / "unscanned_and_errors.md",
+        "Register 3 — UNSCANNED / ERRORS",
+        unscanned,
+        {},
+        compact=compact,
+    )
+    _markdown_list(
+        output / "near_threshold_70_90.md",
+        "Near threshold (not deletion candidates)",
+        near,
+        {},
+        compact=compact,
+    )
     _duplicates(output / "duplicate_groups.md", files)
     counts = {"1": len(keep), "2": len(delete), "3": len(unscanned)}
     headline = (
@@ -103,20 +134,37 @@ def write_decision_reports(records, output: Path, *, source: str, rules_note: st
         encoding="utf-8",
     )
     (output / "summary.json").write_text(
-        json.dumps({"headline": headline, "counts": counts, "near_threshold": len(near)}, indent=2),
+        json.dumps(
+            {
+                "headline": headline,
+                "counts": counts,
+                "near_threshold": len(near),
+                "compact": compact,
+            },
+            indent=2,
+        ),
         encoding="utf-8",
     )
     (output / "scan_config.json").write_text(
-        json.dumps({"source": source, "rules": rules_note, "delete_requires_confidence": 0.90}, indent=2),
+        json.dumps(
+            {
+                "source": source,
+                "rules": rules_note,
+                "delete_requires_confidence": 0.90,
+                "compact": compact,
+            },
+            indent=2,
+        ),
         encoding="utf-8",
     )
     env = Environment(autoescape=True)
-    env.globals["table"] = lambda rows: Markup(_html_table(rows, thumbs))
+    env.globals["table"] = lambda rows: Markup(_html_table(rows, thumbs, compact=compact))
     html = env.from_string(_HTML).render(
         headline=headline,
         source=source,
         counts=counts,
-        keep=keep,
+        keep=keep if not compact else keep[:500],
+        keep_omitted=0 if not compact else max(0, len(keep) - 500),
         delete=delete,
         unscanned=unscanned,
         near=near,
@@ -124,8 +172,25 @@ def write_decision_reports(records, output: Path, *, source: str, rules_note: st
     (output / "report.html").write_text(html, encoding="utf-8")
 
 
-def _markdown_list(path: Path, title: str, records, thumbs: dict[str, str]) -> None:
+def _markdown_list(
+    path: Path,
+    title: str,
+    records,
+    thumbs: dict[str, str],
+    *,
+    compact: bool = False,
+) -> None:
     lines = [f"# {title}", "", f"{len(records)} files.", ""]
+    if compact:
+        lines.append("| Path | Type | Size | Reason |")
+        lines.append("| --- | --- | --- | --- |")
+        for rec in records:
+            reason = "; ".join(rec.reasons).replace("|", "/")
+            kind = (rec.magic_type or rec.ext or "unknown").replace("|", "/")
+            lines.append(f"| `{rec.path}` | {kind} | {rec.size} | {reason} |")
+        lines.append("")
+        path.write_text("\n".join(lines), encoding="utf-8")
+        return
     for rec in records:
         reason = "; ".join(rec.reasons)
         safety = rec.evidence.get("safety_rules_satisfied")
@@ -168,14 +233,29 @@ def _duplicates(path: Path, records) -> None:
     path.write_text("\n".join(lines), encoding="utf-8")
 
 
-def _html_table(records, thumbs: dict[str, str]) -> str:
-    rows = [
-        (
+def _html_table(records, thumbs: dict[str, str], *, compact: bool = False) -> str:
+    if compact:
+        header = (
+            "<table><thead><tr><th>Path</th><th>Type</th><th>Size</th>"
+            "<th>Reason</th></tr></thead><tbody>"
+        )
+    else:
+        header = (
             "<table><thead><tr><th>Preview</th><th>Path</th><th>Type</th><th>Size</th><th>Category</th>"
             "<th>Confidence</th><th>Safety rules</th><th>Reason</th></tr></thead><tbody>"
         )
-    ]
+    rows = [header]
     for rec in records:
+        if compact:
+            rows.append(
+                "<tr>"
+                f"<td>{escape(rec.path)}</td>"
+                f"<td>{escape(rec.magic_type or rec.ext or '')}</td>"
+                f"<td>{rec.size}</td>"
+                f"<td>{escape('; '.join(rec.reasons))}</td>"
+                "</tr>"
+            )
+            continue
         thumb = thumbs.get(rec.path)
         preview = f'<img class="thumb" alt="" src="{escape(thumb)}">' if thumb else ""
         confidence = "" if rec.confidence is None else f"{rec.confidence:.2f}"

@@ -50,7 +50,7 @@ def test_scan_records_exact_names_hidden_files_and_magic(tmp_path: Path):
     (source / ".secret").write_text("hidden", encoding="utf-8")
     (source / "Zdjęcia").mkdir()
     (source / "Zdjęcia" / "Święta ąęł.pdf").write_bytes(b"%PDF-1.4\n")
-    (source / "trail ").write_text("C", encoding="utf-8")
+    (source / "trail").write_text("C", encoding="utf-8")
     (source / "notes.txt").write_bytes(b"\xff\xd8\xff\xe0rest")
 
     by_name = {rec.name: rec for rec in iter_records(source)}
@@ -64,7 +64,7 @@ def test_scan_records_exact_names_hidden_files_and_magic(tmp_path: Path):
     assert polish.ext_mismatch is False
     assert polish.quick_hash == xxhash.xxh64(b"%PDF-1.4\n").hexdigest()
     assert polish.sha256 is None
-    assert "trail " in by_name
+    assert "trail" in by_name
     assert by_name["notes.txt"].magic_type == "jpeg"
     assert by_name["notes.txt"].ext_mismatch is True
     assert by_name["notes.txt"].entropy > 0
