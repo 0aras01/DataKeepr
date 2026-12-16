@@ -1,6 +1,8 @@
-"""Local page for copying KEEP/REVIEW files. Binds to 127.0.0.1 and never deletes.
+"""Local page to run a scan and copy KEEP/REVIEW files. Binds to 127.0.0.1 only.
 
-The page reads the audit database and any thumbnails already written under --out.
+The scan uses the same options as ``partition-auditor scan``. Pause holds the
+worker between committed files. Stop records an interrupted scan that can be
+resumed. Nothing on the scanned disk is written, moved, renamed, or deleted.
 Copying uses copy_keep, which only reads the scanned tree.
 """
 
@@ -14,6 +16,7 @@ from urllib.parse import parse_qs, urlparse
 
 from .copy_keep import copy_selected
 from .db import Database
+from .scan_session import ScanRequestError, ScanSession, parse_scan_settings
 
 BIND_HOST = "127.0.0.1"
 
@@ -21,7 +24,7 @@ _PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Partition Auditor — copy files to keep</title>
+<title>Partition Auditor</title>
 <style>
 body { font-family: sans-serif; margin: 1.5rem; }
 table { border-collapse: collapse; width: 100%; }
@@ -34,6 +37,37 @@ button { padding: 0.4rem 0.7rem; }
 </style>
 </head>
 <body>
+<h1>Scan</h1>
+<p>Same settings as <code>partition-auditor scan</code>. The scanned disk is only read. The database and reports go under the output directory.</p>
+<p>Pause waits until the current file is saved, then holds the scan. Continue goes on from the next file. Stop ends the scan the way Ctrl+C does: what was already written stays consistent, and a later scan can resume.</p>
+<div class="row">
+<label>Source <input id="scan-source" size="42" placeholder="D:\\"></label>
+<label>Output <input id="scan-output" size="42" placeholder="E:\\audit"></label>
+</div>
+<div class="row">
+<label>SHA-256 <select id="scan-sha256"><option value="lists" selected>lists</option><option value="all">all</option></select></label>
+<label><input id="scan-resume" type="checkbox" checked> Resume</label>
+<label><input id="scan-no-ai" type="checkbox"> Disable AI</label>
+</div>
+<div class="row">
+<label>Base URL <input id="scan-base-url" size="36" value="http://127.0.0.1:8888/v1"></label>
+<label>Model <input id="scan-model" placeholder="qwen3-4b"></label>
+<label>Pass 2 <input id="scan-model-pass2" placeholder="qwen3-8b"></label>
+<label>API key <input id="scan-api-key" type="password" autocomplete="off"></label>
+<label>Batch <input id="scan-batch-size" type="number" min="1" max="50" value="20"></label>
+<label>Timeout <input id="scan-timeout" type="number" min="1" step="any" value="60"></label>
+</div>
+<div class="row">
+<button id="scan-start" type="button">Start</button>
+<button id="scan-pause" type="button" disabled>Pause</button>
+<button id="scan-continue" type="button" disabled>Continue</button>
+<button id="scan-stop" type="button" disabled>Stop</button>
+</div>
+<h2>Scan progress</h2>
+<p>State: <strong id="scan-state">idle</strong> · Phase: <strong id="scan-phase">—</strong> · Files processed: <strong id="scan-files">0</strong> · Errors: <strong id="scan-errors">0</strong></p>
+<p id="scan-current"></p>
+<p id="scan-message"></p>
+<ul id="scan-error-list"></ul>
 <h1>Copy files worth keeping</h1>
 <p id="source"></p>
 <p>This page only reads the scanned partition. It has no delete, move, or rename action.</p>
@@ -120,7 +154,7 @@ document.getElementById("all").addEventListener("click", () => {
   document.querySelectorAll(".file").forEach(box => { box.checked = true; });
 });
 document.getElementById("none").addEventListener("click", () => {
-  document.querySelectorAll("input[type=checkbox]").forEach(box => { box.checked = false; });
+  document.querySelectorAll(".file, .folder").forEach(box => { box.checked = false; });
 });
 document.getElementById("copy").addEventListener("click", async () => {
   const paths = Array.from(document.querySelectorAll(".file:checked")).map(box => box.dataset.path);
@@ -140,6 +174,74 @@ document.getElementById("copy").addEventListener("click", async () => {
 });
 load();
 </script>
+<script>
+const scanInputs = ["scan-source","scan-output","scan-sha256","scan-resume","scan-no-ai","scan-base-url","scan-model","scan-model-pass2","scan-api-key","scan-batch-size","scan-timeout"];
+const phaseNames = {inventory:"Inventory", content:"Content", installation:"Installation", manual_review:"Manual review", classification:"Classification", decisions:"Decisions", reports:"Reports"};
+let scanFormReady = false;
+let scanSeen = "idle";
+function scanSettings() {
+  return {
+    source: document.getElementById("scan-source").value,
+    output: document.getElementById("scan-output").value,
+    sha256: document.getElementById("scan-sha256").value,
+    resume: document.getElementById("scan-resume").checked,
+    no_ai: document.getElementById("scan-no-ai").checked,
+    base_url: document.getElementById("scan-base-url").value,
+    model: document.getElementById("scan-model").value,
+    model_pass2: document.getElementById("scan-model-pass2").value,
+    api_key: document.getElementById("scan-api-key").value,
+    batch_size: Number(document.getElementById("scan-batch-size").value),
+    timeout: Number(document.getElementById("scan-timeout").value)
+  };
+}
+async function postScan(path, body) {
+  const response = await fetch(path, {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body || {})});
+  let payload = {};
+  try { payload = await response.json(); } catch (err) { payload = {}; }
+  if (!response.ok) {
+    document.getElementById("scan-message").textContent = payload.error || "Request failed";
+    return;
+  }
+  if (path.endsWith("/start")) document.getElementById("scan-api-key").value = "";
+  await refreshScan();
+}
+async function refreshScan() {
+  const response = await fetch("/api/scan");
+  const payload = await response.json();
+  document.getElementById("scan-state").textContent = payload.state || "idle";
+  document.getElementById("scan-phase").textContent = phaseNames[payload.phase] || payload.phase || "—";
+  document.getElementById("scan-files").textContent = String(payload.files_processed ?? 0);
+  document.getElementById("scan-errors").textContent = String(payload.errors ?? 0);
+  document.getElementById("scan-current").textContent = payload.current_path ? ("Current file: " + payload.current_path) : "";
+  document.getElementById("scan-message").textContent = payload.error || "";
+  const list = document.getElementById("scan-error-list");
+  list.innerHTML = "";
+  (payload.error_samples || []).forEach(item => {
+    const li = document.createElement("li");
+    li.textContent = (item.error || "") + " — " + (item.path || "");
+    list.appendChild(li);
+  });
+  const active = payload.state === "running" || payload.state === "paused";
+  document.getElementById("scan-start").disabled = active;
+  document.getElementById("scan-pause").disabled = payload.state !== "running";
+  document.getElementById("scan-continue").disabled = payload.state !== "paused";
+  document.getElementById("scan-stop").disabled = !active;
+  scanInputs.forEach(id => { const el = document.getElementById(id); if (el) el.disabled = active; });
+  if (!scanFormReady) {
+    if (payload.output) document.getElementById("scan-output").value = payload.output;
+    if (payload.source) document.getElementById("scan-source").value = payload.source;
+    scanFormReady = true;
+  }
+  if ((scanSeen === "running" || scanSeen === "paused") && !active && typeof load === "function") load();
+  scanSeen = payload.state;
+}
+document.getElementById("scan-start").addEventListener("click", () => postScan("/api/scan/start", scanSettings()));
+document.getElementById("scan-pause").addEventListener("click", () => postScan("/api/scan/pause", {}));
+document.getElementById("scan-continue").addEventListener("click", () => postScan("/api/scan/continue", {}));
+document.getElementById("scan-stop").addEventListener("click", () => postScan("/api/scan/stop", {}));
+refreshScan();
+setInterval(refreshScan, 500);
+</script>
 </body>
 </html>
 """
@@ -155,6 +257,12 @@ class AuditHandler(BaseHTTPRequestHandler):
             body = _PAGE.encode("utf-8")
             self._send(200, "text/html; charset=utf-8", body)
             return
+        if parsed.path == "/api/scan":
+            payload = json.dumps(
+                self.server.scan_session.status(self.server.audit_out), ensure_ascii=False
+            ).encode("utf-8")
+            self._send(200, "application/json; charset=utf-8", payload)
+            return
         if parsed.path == "/api/files":
             payload = json.dumps(query_files(self.server.audit_out, parse_qs(parsed.query)), ensure_ascii=False).encode(
                 "utf-8"
@@ -167,7 +275,11 @@ class AuditHandler(BaseHTTPRequestHandler):
         self._send(404, "text/plain", b"not found")
 
     def do_POST(self) -> None:
-        if urlparse(self.path).path != "/api/copy":
+        path = urlparse(self.path).path
+        if path in {"/api/scan/start", "/api/scan/pause", "/api/scan/continue", "/api/scan/stop"}:
+            self._scan(path.rsplit("/", 1)[-1])
+            return
+        if path != "/api/copy":
             self._send(404, "text/plain", b"not found")
             return
         length = int(self.headers.get("Content-Length", "0"))
@@ -199,6 +311,40 @@ class AuditHandler(BaseHTTPRequestHandler):
             "failed": sum(1 for item in results if item["status"] == "failed"),
         }
         self.wfile.write((json.dumps(summary) + "\n").encode("utf-8"))
+
+    def _scan(self, action: str) -> None:
+        try:
+            if action == "start":
+                settings = parse_scan_settings(self._json_object(), default_output=self.server.audit_out)
+                payload = self.server.scan_session.start(settings)
+                self.server.audit_out = Path(settings.output)
+            elif action == "pause":
+                payload = self.server.scan_session.pause()
+            elif action == "continue":
+                payload = self.server.scan_session.continue_scan()
+            elif action == "stop":
+                payload = self.server.scan_session.stop()
+            else:
+                self._send(404, "text/plain", b"not found")
+                return
+        except ScanRequestError as exc:
+            body = json.dumps({"error": str(exc)}, ensure_ascii=False).encode("utf-8")
+            self._send(exc.status, "application/json; charset=utf-8", body)
+            return
+        self._send(200, "application/json; charset=utf-8", json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+    def _json_object(self) -> dict:
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        raw = self.rfile.read(length) if length else b""
+        if not raw.strip():
+            return {}
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ScanRequestError("expected JSON") from exc
+        if not isinstance(body, dict):
+            raise ScanRequestError("expected a JSON object")
+        return body
 
     def _thumbnail(self, name: str) -> None:
         root = (Path(self.server.audit_out) / "thumbnails").resolve()
@@ -280,17 +426,18 @@ def query_files(out: Path | str, query: dict[str, list[str]]) -> dict:
     return {"source": source, "files": chosen}
 
 
-def make_server(out: Path | str, port: int) -> ThreadingHTTPServer:
+def make_server(out: Path | str, port: int, *, scan_runner=None) -> ThreadingHTTPServer:
     server = ThreadingHTTPServer((BIND_HOST, port), AuditHandler)
     server.audit_out = Path(out)
+    server.scan_session = ScanSession(runner=scan_runner)
     return server
 
 
 def serve_ui(out: Path | str, port: int = 8765, *, open_browser: bool = True) -> None:
-    """Serve the copy page until Ctrl+C. Listens on 127.0.0.1 only."""
+    """Serve the local page until Ctrl+C. Listens on 127.0.0.1 only."""
     server = make_server(out, port)
     url = f"http://{BIND_HOST}:{server.server_address[1]}/"
-    print(f"Partition Auditor copy UI at {url}")
+    print(f"Partition Auditor at {url}")
     if open_browser:
         webbrowser.open(url)
     try:
@@ -298,6 +445,7 @@ def serve_ui(out: Path | str, port: int = 8765, *, open_browser: bool = True) ->
     except KeyboardInterrupt:
         pass
     finally:
+        server.scan_session.shutdown()
         server.server_close()
 
 

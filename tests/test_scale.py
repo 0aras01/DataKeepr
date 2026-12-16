@@ -176,10 +176,10 @@ def test_corrupt_and_locked_databases_and_a_full_disk_leave_the_source_alone(tmp
     holder.close()
     assert content_snapshot(source) == before
 
-    def disk_full(self, rec) -> None:
+    def disk_full(self, recs) -> None:
         raise sqlite3.OperationalError("database or disk is full")
 
-    monkeypatch.setattr(Database, "upsert_file", disk_full)
+    monkeypatch.setattr(Database, "upsert_files", disk_full)
     with pytest.raises(ScanDatabaseError, match="full"):
         run_scan(source, tmp_path / "full", enable_ai=False)
     assert content_snapshot(source) == before

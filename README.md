@@ -39,14 +39,16 @@ OCR and video metadata are optional. Install [Tesseract](https://github.com/UB-M
 
 ## Copying files worth keeping
 
-After a scan, open a page that listens only on this computer. It reads the audit and copies the files you select. It has no way to delete, move, or rename anything on the scanned disk.
+Open a page that listens only on this computer. It can start a scan, and it can copy the files you select. It has no way to delete, move, or rename anything on the scanned disk.
 
 ```text
 partition-auditor ui --out E:\audit
 partition-auditor ui --out E:\audit --port 8765
 ```
 
-The browser opens at `http://127.0.0.1:8765/`. List 1 (KEEP/REVIEW) is shown first. Filter by verdict, category, pool, path, extension, and size, or switch to the near-threshold set and the other lists. Select files, a whole folder, or everything currently filtered. Choose a destination that is not inside the scanned partition. Copies keep the relative path and timestamps, and each file is checked with SHA-256. Run the copy again to skip files that are already identical. Progress is shown on the page. The log is `E:\audit\copy_log.csv` and `E:\audit\copy_manifest.json`. Files that could not be copied are listed there with the error.
+The browser opens at `http://127.0.0.1:8765/`. The scan form uses the same options as `partition-auditor scan`: source, output directory, `--sha256 all|lists`, resume, `--no-ai`, base URL, both model ids, API key, batch size, and timeout. Start runs that scan. Pause holds it after the current file is saved under the output directory, and Continue goes on from there. Stop ends it the way Ctrl+C does: the output database is marked interrupted and a later scan can resume. The page shows whether the scan is idle, running, paused, stopped, finished, or failed, how many files have been processed, the current phase, and errors. The scanned disk is only read.
+
+List 1 (KEEP/REVIEW) is shown first. Filter by verdict, category, pool, path, extension, and size, or switch to the near-threshold set and the other lists. Select files, a whole folder, or everything currently filtered. Choose a destination that is not inside the scanned partition. Copies keep the relative path and timestamps, and each file is checked with SHA-256. Run the copy again to skip files that are already identical. Progress is shown on the page. The log is `E:\audit\copy_log.csv` and `E:\audit\copy_manifest.json`. Files that could not be copied are listed there with the error.
 ## Running on Windows 11
 
 Do a dry run on a small folder before the old Windows partition. The program only reads that folder. All reports go to a different disk.

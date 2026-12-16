@@ -201,7 +201,7 @@ def extract_file(
         return _finish(None, evidence=evidence, status="failed", summary=evidence["extraction_error"])
 
 
-def enrich_content(db, output: Path, *, opener: Callable[[str], BinaryIO] | None = None) -> Path:
+def enrich_content(db, output: Path, *, opener: Callable[[str], BinaryIO] | None = None, on_item=None) -> Path:
     """Fill extraction fields on stored files and write extraction.md under `output`."""
     from .db import Database
 
@@ -209,6 +209,11 @@ def enrich_content(db, output: Path, *, opener: Callable[[str], BinaryIO] | None
     batch: list = []
     batch_size = 500
     for rec in list(db.iter_files()):
+        if on_item is not None:
+            if batch:
+                db.upsert_files(batch)
+                batch.clear()
+            on_item(rec)
         if not _should_extract(rec):
             continue
         result = extract_file(
