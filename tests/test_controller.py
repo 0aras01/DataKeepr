@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -9,7 +10,7 @@ import xxhash
 
 from partition_auditor import __version__
 from partition_auditor.cli import main
-from partition_auditor.controller import ScanDatabaseError, run_scan
+from partition_auditor.controller import ConsoleLog, ScanDatabaseError, run_scan
 from partition_auditor.db import Database
 from partition_auditor.ntfs import PosixMetadataCollector
 from partition_auditor.scanner import open_read_only
@@ -177,6 +178,35 @@ def test_an_unexpected_fault_marks_the_scan_interrupted_and_resume_finishes(tmp_
         assert db.get_meta("scan_status") == "complete"
 
 
+def test_cli_scan_prints_phase_progress_on_stderr(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    source, output = _tree(tmp_path)
+    assert main(["scan", str(source), "--out", str(output), "--no-ai", "--fast"]) == 0
+    captured = capsys.readouterr()
+    assert "phase walk" in captured.err
+    assert "phase decide" in captured.err
+    assert "phase report" in captured.err
+    assert "scan complete" in captured.err
+    assert "files=" in captured.err
+    assert os.path.abspath(source) in captured.err
+    assert "files," in captured.out
+
+
+def test_scan_logs_a_rate_and_the_current_file(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    source, output = _tree(tmp_path)
+    run_scan(source, output, enable_ai=False, mode="fast", log=ConsoleLog(sys.stderr, interval=0))
+    err = capsys.readouterr().err
+    assert "/s" in err
+    assert "keep.txt" in err
+
+
+def test_enrich_progress_includes_an_eta(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    source, output = _tree(tmp_path)
+    run_scan(source, output, enable_ai=False, mode="full", log=ConsoleLog(sys.stderr, interval=0))
+    err = capsys.readouterr().err
+    assert "phase enrich" in err
+    assert "eta " in err
+
+
 def test_cli_scan_and_rejected_output(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
     source, output = _tree(tmp_path)
     assert main(["scan", str(source), "--out", str(output)]) == 0
@@ -186,3 +216,27 @@ def test_cli_scan_and_rejected_output(tmp_path: Path, capsys: pytest.CaptureFixt
     assert code == 2
     assert "inside" in captured.err.lower()
     assert not (source / "out").exists()
+
+
+def test_cli_help_lists_commands_and_one_command(capsys: pytest.CaptureFixture[str]):
+    assert main(["help"]) == 0
+    listed = capsys.readouterr()
+    assert listed.err == ""
+    assert "scan" in listed.out
+    assert "list-models" in listed.out
+    assert "ui" in listed.out
+    assert "examples:" in listed.out
+    assert "partition-auditor scan D:\\ --out E:\\audit" in listed.out
+    assert main(["help", "scan"]) == 0
+    scan_help = capsys.readouterr()
+    assert "--fast" in scan_help.out
+    assert "--out" in scan_help.out
+    assert "never written" in scan_help.out
+    assert "partition-auditor scan D:\\Tree --out E:\\audit --no-ai --fast" in scan_help.out
+    assert main(["help", "ui"]) == 0
+    ui_help = capsys.readouterr()
+    assert "127.0.0.1" in ui_help.out
+    assert "partition-auditor ui --out E:\\audit" in ui_help.out
+    with pytest.raises(SystemExit) as exc:
+        main(["help", "nope"])
+    assert exc.value.code == 2

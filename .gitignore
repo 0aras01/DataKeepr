@@ -9,3 +9,8 @@ build/
 # scan outputs must never be committed (they list private files)
 out/
 FileAudit_*/
+wynik/
+# local-only artifacts
+.vs/
+*.7z
+api_k

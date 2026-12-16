@@ -36,11 +36,64 @@ Collector = PosixMetadataCollector | WindowsMetadataCollector
 
 # One transaction per batch instead of per file (walk / decide / review).
 _UPSERT_BATCH = 500
+_DEFAULT_IO_WORKERS = 4
 _VALID_MODES = frozenset({"full", "fast"})
 
 
 class ScanDatabaseError(ValueError):
     """The output database belongs to a different source."""
+
+
+class ConsoleLog:
+    """Progress lines for a long scan. Writes only to the given stream."""
+
+    def __init__(self, stream, *, interval: float = 2.0) -> None:
+        self._stream = stream
+        self._interval = interval
+        self._lock = threading.Lock()
+        self._phase: str | None = None
+        self._phase_started = time.monotonic()
+        self._last = self._phase_started
+        self._total: int | None = None
+
+    def line(self, text: str) -> None:
+        with self._lock:
+            print(text, file=self._stream, flush=True)
+
+    def start(self, *, source: str, output: str, mode: str) -> None:
+        self.line(f"scan start source={source} output={output} mode={mode}")
+
+    def phase(self, name: str, *, total: int | None = None) -> None:
+        with self._lock:
+            self._phase = name
+            self._phase_started = time.monotonic()
+            self._last = self._phase_started
+            self._total = total
+            print(f"phase {name}", file=self._stream, flush=True)
+
+    def tick(self, *, files: int, errors: int, path: str | None = None) -> None:
+        now = time.monotonic()
+        with self._lock:
+            if now - self._last < self._interval:
+                return
+            self._last = now
+            elapsed = max(now - self._phase_started, 1e-9)
+            rate = files / elapsed
+            eta = _eta(files, self._total, rate)
+            where = f"  {_short_path(path)}" if path else ""
+            phase = self._phase or "scan"
+            print(
+                f"{phase}  {files} files  {errors} errors  {rate:.1f}/s  {elapsed:.0f}s{eta}{where}",
+                file=self._stream,
+                flush=True,
+            )
+
+    def complete(self, *, files: int, directories: int, errors: int, timings: dict[str, float]) -> None:
+        parts = " ".join(f"{name}={seconds:.1f}s" for name, seconds in timings.items())
+        self.line(f"scan complete files={files} directories={directories} errors={errors} {parts}".rstrip())
+
+    def stopped(self) -> None:
+        self.line("scan stopped")
 
 
 class ScanControl:
@@ -195,6 +248,8 @@ def run_scan(
     control: ScanControl | None = None,
     mode: str = "full",
     walk_policy: WalkPolicy | None = None,
+    io_workers: int | None = None,
+    log: ConsoleLog | None = None,
 ) -> ScanSummary:
     """Inventory `source` and write the database and reports under `output` only.
 
@@ -245,7 +300,15 @@ def run_scan(
                 else:
                     control.prime(files=0, errors=0)
                 control.checkpoint("inventory")
+            if log is not None:
+                log.start(source=source_abs, output=str(output_path), mode=mode)
 
+            if io_workers is None:
+                effective_workers = 1 if open_binary is not None else _DEFAULT_IO_WORKERS
+            else:
+                effective_workers = max(1, int(io_workers))
+
+            _log_phase(log, "walk")
             t0 = time.perf_counter()
             deferred = _walk_into_db(
                 db,
@@ -259,11 +322,15 @@ def run_scan(
                 on_record=on_record,
                 force_content=(sha256_mode == "all"),
                 control=control,
+                io_workers=effective_workers,
+                log=log,
             )
             timings["walk"] = time.perf_counter() - t0
             db.set_meta("content_deferred_files", str(deferred))
 
             if mode == "full":
+                file_total = db.count("is_dir = 0")
+                _log_phase(log, "enrich", total=file_total)
                 t0 = time.perf_counter()
                 _checkpoint(control, "content")
                 enrich_content(
@@ -271,16 +338,19 @@ def run_scan(
                     output_path,
                     opener=open_binary,
                     on_item=None if control is None else (lambda _rec: control.checkpoint("content")),
+                    on_progress=None if log is None else _content_progress(log),
                 )
                 timings["enrich"] = time.perf_counter() - t0
             else:
                 timings["enrich"] = 0.0
 
+            _log_phase(log, "installation")
             t0 = time.perf_counter()
             _checkpoint(control, "installation")
             write_installation(db, output_path)
             timings["installation"] = time.perf_counter() - t0
 
+            _log_phase(log, "classify")
             t0 = time.perf_counter()
             _checkpoint(control, "manual_review")
             _apply_manual_review(db)
@@ -298,6 +368,7 @@ def run_scan(
                 _apply_manual_review(db)
             timings["classify"] = time.perf_counter() - t0
 
+            _log_phase(log, "decide")
             t0 = time.perf_counter()
             _checkpoint(control, "decisions")
             records = list(db.iter_files())
@@ -306,6 +377,7 @@ def run_scan(
             _upsert_batches(db, [rec for rec in records if not rec.is_dir])
             timings["decide"] = time.perf_counter() - t0
 
+            _log_phase(log, "report")
             t0 = time.perf_counter()
             _checkpoint(control, "reports")
             write_decision_reports(
@@ -328,7 +400,11 @@ def run_scan(
             files = db.count("is_dir = 0")
             directories = db.count("is_dir = 1")
             errors = db.count("scan_error IS NOT NULL")
+            if log is not None:
+                log.complete(files=files, directories=directories, errors=errors, timings=rounded)
         except KeyboardInterrupt:
+            if log is not None:
+                log.stopped()
             _mark_interrupted(db, output_path, source_abs)
             raise
         except sqlite3.OperationalError as exc:
@@ -383,6 +459,51 @@ def _checkpoint(control: ScanControl | None, phase: str) -> None:
         control.checkpoint(phase)
 
 
+def _content_progress(log: ConsoleLog):
+    """Count extracted files without forcing a per-file database commit."""
+    seen = 0
+    errors = 0
+
+    def progress(rec) -> None:
+        nonlocal seen, errors
+        if rec.is_dir:
+            return
+        seen += 1
+        if rec.scan_error:
+            errors += 1
+        log.tick(files=seen, errors=errors, path=rec.path)
+
+    return progress
+
+
+def _log_phase(log: ConsoleLog | None, name: str, *, total: int | None = None) -> None:
+    if log is not None:
+        log.phase(name, total=total)
+
+
+def _eta(files: int, total: int | None, rate: float) -> str:
+    if not total or rate <= 0 or files >= total:
+        return ""
+    return f"  eta {_format_seconds((total - files) / rate)}"
+
+
+def _format_seconds(seconds: float) -> str:
+    whole = max(0, int(seconds + 0.5))
+    minutes, secs = divmod(whole, 60)
+    if minutes >= 60:
+        hours, minutes = divmod(minutes, 60)
+        return f"{hours}h{minutes:02d}m"
+    if minutes:
+        return f"{minutes}m{secs:02d}s"
+    return f"{secs}s"
+
+
+def _short_path(path: str) -> str:
+    if len(path) <= 80:
+        return path
+    return "…" + path[-79:]
+
+
 def _raise_keyboard_interrupt(signum, frame) -> None:
     """Turn SIGTERM (kill) into Ctrl+C so the scan can record that it stopped."""
     raise KeyboardInterrupt
@@ -434,6 +555,8 @@ def _walk_into_db(
     on_record: Callable[[FileRecord], None] | None = None,
     force_content: bool = False,
     control: ScanControl | None = None,
+    io_workers: int = 1,
+    log: ConsoleLog | None = None,
 ) -> int:
     """Return how many non-dir files deferred content opens.
 
@@ -442,6 +565,8 @@ def _walk_into_db(
     """
     batch: list[FileRecord] = []
     deferred = 0
+    seen_files = 0
+    seen_errors = 0
 
     def flush() -> None:
         nonlocal batch
@@ -461,6 +586,7 @@ def _walk_into_db(
         read_content=read_content,
         policy=policy,
         force_content=force_content,
+        io_workers=io_workers,
     ):
         if on_record is not None:
             try:
@@ -473,6 +599,12 @@ def _walk_into_db(
         if not rec.is_dir and rec.evidence.get("content_deferred"):
             deferred += 1
         batch.append(rec)
+        if not rec.is_dir:
+            seen_files += 1
+            if rec.scan_error and rec.path not in skip_paths:
+                seen_errors += 1
+            if log is not None:
+                log.tick(files=seen_files, errors=seen_errors, path=rec.path)
         if control is not None:
             control.note_record(rec, count_error=rec.path not in skip_paths)
         hold = control is not None and (control.pause_requested() or control.stop_requested())

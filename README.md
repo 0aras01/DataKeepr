@@ -27,8 +27,12 @@ Design: [`FINAL_PLAN.md`](FINAL_PLAN.md).
 ## Usage
 
 ```text
-partition-auditor scan D:\ --out E:\audit [--sha256 all|lists] [--no-resume] [--no-ai] [--base-url http://127.0.0.1:8888/v1] [--model qwen3-4b] [--model-pass2 qwen3-8b] [--batch-size 20] [--timeout 60] [--api-key KEY]
+partition-auditor scan D:\ --out E:\audit [--sha256 all|lists] [--no-resume] [--no-ai] [--fast] [--base-url http://127.0.0.1:8888/v1] [--model qwen3-4b] [--model-pass2 qwen3-8b] [--batch-size 20] [--timeout 60] [--api-key KEY]
 partition-auditor list-models [--base-url http://127.0.0.1:8888/v1]
+partition-auditor help
+partition-auditor help scan
+partition-auditor benchmark --out E:\bench
+partition-auditor benchmark --source D:\Tree --out E:\bench
 ```
 
 The endpoint is OpenAI-compatible. Pass 1 uses `--model` (default `qwen3-4b`). Files that are still uncertain go to `--model-pass2` (default `qwen3-8b`). The API key is `--api-key`, then `PARTITION_AUDITOR_API_KEY`, then `~/.unsloth/api_key` (or the Unsloth cache / Windows Local AppData copy). A local server that does not check keys can be used with an empty key.

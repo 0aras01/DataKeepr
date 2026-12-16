@@ -7,6 +7,7 @@ from partition_auditor.classifier import (
     ClassifierConfig,
     LLMUnreachable,
     classify_records,
+    config_from_rules,
     parse_model_list,
     parse_results,
     resolve_api_key,
@@ -95,6 +96,35 @@ def test_api_key_resolution_order(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("PARTITION_AUDITOR_API_KEY", "from-env")
     assert resolve_api_key(None) == "from-env"
     assert resolve_api_key(" explicit ") == "explicit"
+
+
+def test_config_from_rules_reads_saved_models_and_cli_overrides(tmp_path: Path):
+    rules = tmp_path / "decision_rules.yaml"
+    rules.write_text("models:\n  pass1: small-x\n  pass2: big-y\n", encoding="utf-8")
+    config = config_from_rules(rules)
+    assert config.model_pass1 == "small-x"
+    assert config.model_pass2 == "big-y"
+    overridden = config_from_rules(rules, model_pass1="cli-z")
+    assert overridden.model_pass1 == "cli-z"
+    assert overridden.model_pass2 == "big-y"
+    bare = tmp_path / "bare.yaml"
+    bare.write_text("pass1_confident_keep: 0.9\n", encoding="utf-8")
+    fallback = config_from_rules(bare)
+    assert fallback.model_pass1 == ClassifierConfig.model_pass1
+    assert fallback.model_pass2 == ClassifierConfig.model_pass2
+
+
+def test_cli_empty_model_ids_fall_back_to_rules_defaults():
+    from partition_auditor.cli import _model_override
+
+    assert _model_override(None) is None
+    assert _model_override("") is None
+    assert _model_override("   ") is None
+    assert _model_override(" cli-z ") == "cli-z"
+    rules = Path(__file__).resolve().parents[1] / "rules" / "decision_rules.yaml"
+    config = config_from_rules(rules, model_pass1=_model_override(""), model_pass2=_model_override(""))
+    assert config.model_pass1 != ""
+    assert config.model_pass2 != ""
 
 
 def test_invalid_json_is_retried_then_review_not_list_2(tmp_path: Path):

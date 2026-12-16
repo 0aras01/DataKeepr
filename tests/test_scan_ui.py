@@ -8,6 +8,7 @@ import os
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
@@ -17,8 +18,9 @@ import pytest
 from partition_auditor.controller import run_scan
 from partition_auditor.db import Database
 from partition_auditor.ntfs import PosixMetadataCollector
+from partition_auditor.scan_session import ScanSession, ScanSettings
 from partition_auditor.scanner import open_read_only
-from partition_auditor.ui import BIND_HOST, make_server
+from partition_auditor.ui import BIND_HOST, browse_dirs, make_server, query_files
 from tests.fs_snapshot import content_snapshot, metadata_snapshot
 
 SECRET = "super-secret-scan-key"
@@ -146,6 +148,35 @@ def _settings(source: Path, output: Path, **overrides) -> dict:
     return body
 
 
+def test_a_page_scan_prints_phases_on_stderr(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    source = tmp_path / "part"
+    source.mkdir()
+    (source / "keep.txt").write_text("keep", encoding="utf-8")
+    output = tmp_path / "audit"
+    session = ScanSession()
+    session.start(
+        ScanSettings(
+            source=str(source),
+            output=str(output),
+            sha256="lists",
+            resume=False,
+            no_ai=True,
+            base_url="http://127.0.0.1:9/v1",
+            model=None,
+            model_pass2=None,
+            api_key=None,
+            batch_size=20,
+            timeout=1,
+            io_workers=1,
+        )
+    )
+    assert session._thread is not None
+    session._thread.join(timeout=60)
+    err = capsys.readouterr().err
+    assert "phase walk" in err
+    assert "scan complete" in err
+
+
 def test_scan_page_stays_on_localhost_and_keeps_the_copy_controls(tmp_path: Path):
     output = tmp_path / "audit"
     server = make_server(output, 0)
@@ -210,7 +241,7 @@ def test_bad_settings_do_not_touch_the_source(tmp_path: Path):
     assert not (output / "database").exists()
 
 
-def test_pause_continue_and_a_second_start_is_refused(tmp_path: Path):
+def test_pause_continue_and_a_second_start_is_refused(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
     source, output = _tree(tmp_path)
     before_meta = metadata_snapshot(source)
     before_content = content_snapshot(source)
@@ -257,10 +288,13 @@ def test_pause_continue_and_a_second_start_is_refused(tmp_path: Path):
     assert sorted(gate.opened) == ["a.txt", "a.txt", "b.txt", "b.txt", "c.txt", "c.txt"]
     assert metadata_snapshot(source) == before_meta
     assert content_snapshot(source) == before_content
+    err = capsys.readouterr().err
+    assert "scan pause" in err
+    assert "scan continue" in err
     _assert_secret_absent(output)
 
 
-def test_stop_leaves_a_resumable_scan_and_start_finishes_it(tmp_path: Path):
+def test_stop_leaves_a_resumable_scan_and_start_finishes_it(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
     source, output = _tree(tmp_path)
     before_meta = metadata_snapshot(source)
     before_content = content_snapshot(source)
@@ -288,6 +322,7 @@ def test_stop_leaves_a_resumable_scan_and_start_finishes_it(tmp_path: Path):
     assert content_snapshot(source) == before_content
     log = (output / "logs" / "scan.log").read_text(encoding="utf-8")
     assert "interrupted" in log
+    assert "scan stop" in capsys.readouterr().err
     _assert_secret_absent(output)
 
 
@@ -430,6 +465,116 @@ def test_progress_reports_an_earlier_finished_or_interrupted_scan(tmp_path: Path
         assert payload["state"] == "stopped"
         assert payload["files_processed"] >= 1
         assert payload["error"] is None
+
+
+def test_query_files_returns_a_page_without_dropping_the_total(tmp_path: Path):
+    source = tmp_path / "part"
+    source.mkdir()
+    (source / "a.txt").write_text("a", encoding="utf-8")
+    (source / "b.txt").write_text("bb", encoding="utf-8")
+    (source / "c.txt").write_text("ccc", encoding="utf-8")
+    output = tmp_path / "audit"
+    run_scan(source, output, enable_ai=False)
+
+    page = query_files(output, {"list": ["all"], "limit": ["1"], "offset": ["1"]})
+
+    assert page["total"] == 3
+    assert page["offset"] == 1
+    assert page["limit"] == 1
+    assert len(page["files"]) == 1
+    whole = query_files(output, {"list": ["all"]})
+    assert len(whole["files"]) == whole["total"] == 3
+
+
+def test_query_files_sorts_by_size(tmp_path: Path):
+    source = tmp_path / "part"
+    source.mkdir()
+    (source / "a.txt").write_bytes(b"a")
+    (source / "b.txt").write_bytes(b"a" * 40)
+    output = tmp_path / "audit"
+    run_scan(source, output, enable_ai=False)
+
+    listed = query_files(output, {"list": ["all"], "sort": ["size"], "order": ["desc"], "limit": ["1"]})
+
+    assert listed["files"][0]["name"] == "b.txt"
+    assert listed["total"] == 2
+
+
+def test_paths_only_omits_file_contents(tmp_path: Path):
+    source = tmp_path / "part"
+    source.mkdir()
+    (source / "note.txt").write_text("secret body", encoding="utf-8")
+    output = tmp_path / "audit"
+    run_scan(source, output, enable_ai=False)
+
+    slim = query_files(output, {"list": ["all"], "paths_only": ["1"]})
+
+    assert slim["total"] == 1
+    assert set(slim["files"][0]) == {"path", "rel_path", "size"}
+    assert "secret" not in json.dumps(slim)
+
+
+def test_verdict_filter_keeps_the_other_counts(tmp_path: Path):
+    source = tmp_path / "part"
+    source.mkdir()
+    (source / "a.txt").write_text("a", encoding="utf-8")
+    (source / "b.txt").write_text("b", encoding="utf-8")
+    output = tmp_path / "audit"
+    run_scan(source, output, enable_ai=False)
+
+    listed = query_files(output, {"list": ["all"], "verdict": ["NOT_A_VERDICT"]})
+
+    assert listed["files"] == []
+    assert listed["total"] == 0
+    assert sum(listed["counts"].values()) == 2
+    assert listed["lists"]["all"] == 2
+
+
+def test_browse_lists_directories_and_refuses_a_file(tmp_path: Path):
+    root = tmp_path / "part"
+    nested = root / "Keep"
+    nested.mkdir(parents=True)
+    (root / "note.txt").write_text("x", encoding="utf-8")
+    (nested / "inside.txt").write_text("y", encoding="utf-8")
+
+    found = browse_dirs(str(root))
+
+    assert [item["name"] for item in found["dirs"]] == ["Keep"]
+    assert found["truncated"] is False
+    with pytest.raises(ValueError):
+        browse_dirs(str(root / "note.txt"))
+
+
+def test_browse_route_lists_a_folder_and_rejects_a_file(tmp_path: Path):
+    root = tmp_path / "part"
+    (root / "Keep").mkdir(parents=True)
+    note = root / "note.txt"
+    note.write_text("x", encoding="utf-8")
+    server = make_server(tmp_path / "audit", 0)
+    with _served(server):
+        code, payload = _request(server, "GET", "/api/browse?path=" + urllib.parse.quote(str(root)))
+        assert code == 200
+        assert [item["name"] for item in payload["dirs"]] == ["Keep"]
+        code, payload = _request(server, "GET", "/api/browse?path=" + urllib.parse.quote(str(note)))
+        assert code == 400
+        assert "error" in payload
+
+
+def test_page_offers_folder_browse_and_file_paging(tmp_path: Path):
+    server = make_server(tmp_path, 0)
+    with _served(server):
+        code, page = _request(server, "GET", "/")
+        assert code == 200
+        assert isinstance(page, str)
+        assert "Browse" in page
+        assert 'id="prev"' in page
+        assert "Copy selected" in page
+        assert "scan-start" in page
+        assert 'id="tab-help"' in page
+        assert 'id="panel-help"' in page
+        assert "Output must not be inside the source." in page
+        assert 'querySelectorAll(".file, .folder")' in page
+        assert 'querySelectorAll("input[type=checkbox]")' not in page
 
 
 def _assert_secret_absent(output: Path) -> None:

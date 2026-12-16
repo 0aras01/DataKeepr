@@ -469,9 +469,13 @@ def _under_name(rel: str, name: str) -> bool:
 def _under_glob(rel: str, pattern: str) -> bool:
     parts = [part.casefold() for part in rel.split("/") if part]
     pats = [part.casefold() for part in pattern.replace("\\", "/").split("/") if part]
-    if len(parts) < len(pats):
+    if not pats or len(parts) < len(pats):
         return False
-    return all(fnmatch.fnmatchcase(part, pat) for part, pat in zip(parts, pats, strict=False))
+    for start in range(len(parts) - len(pats) + 1):
+        window = parts[start : start + len(pats)]
+        if all(fnmatch.fnmatchcase(part, pat) for part, pat in zip(window, pats, strict=False)):
+            return True
+    return False
 
 
 def _rel(rec: FileRecord) -> str:
