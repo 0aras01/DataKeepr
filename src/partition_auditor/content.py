@@ -206,6 +206,8 @@ def enrich_content(db, output: Path, *, opener: Callable[[str], BinaryIO] | None
     from .db import Database
 
     assert isinstance(db, Database)
+    batch: list = []
+    batch_size = 500
     for rec in list(db.iter_files()):
         if not _should_extract(rec):
             continue
@@ -223,7 +225,12 @@ def enrich_content(db, output: Path, *, opener: Callable[[str], BinaryIO] | None
         if result.language:
             rec.language = result.language
         rec.evidence.update(result.evidence)
-        db.upsert_file(rec)
+        batch.append(rec)
+        if len(batch) >= batch_size:
+            db.upsert_files(batch)
+            batch.clear()
+    if batch:
+        db.upsert_files(batch)
     report = output / "extraction.md"
     rows = [rec for rec in db.iter_files() if rec.extraction_status in {"failed", "partial"}]
     lines = [
@@ -251,6 +258,9 @@ def enrich_content(db, output: Path, *, opener: Callable[[str], BinaryIO] | None
 
 def _should_extract(rec) -> bool:
     if rec.is_dir or rec.is_reparse_point:
+        return False
+    # The walk already decided not to open these bytes (bulk tree or known binary).
+    if (rec.evidence or {}).get("content_deferred"):
         return False
     if rec.extraction_status not in (None, "none"):
         return False

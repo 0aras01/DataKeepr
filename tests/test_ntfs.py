@@ -1,5 +1,6 @@
 """NTFS signals. Parsing is pure; the Win32 calls sit behind an API object."""
 
+import os
 import sys
 from pathlib import Path
 
@@ -61,7 +62,11 @@ def test_file_id_is_a_stable_64_bit_hex():
 
 
 class _Api:
-    """Stand-in for the Win32 calls. The collector's translation is what is asserted."""
+    """Stand-in for the Win32 calls. The collector's translation is what is asserted.
+
+    On Windows pywin32 is real and applies NTFS signals: NtfsUnavailable is only
+    raised where the calls cannot run. Skip the adapter checks on Windows.
+    """
 
     def __init__(self, raw: RawNtfs) -> None:
         self._raw = raw
@@ -134,6 +139,10 @@ def test_posix_collector_records_a_symlink_target_without_following_it(tmp_path:
 
 
 def test_importing_ntfs_does_not_load_win32_and_the_adapter_refuses_to_start():
+    # On Windows pywin32 is real: the adapter applies NTFS signals. NtfsUnavailable
+    # applies only where the Win32 calls cannot run. Apply on POSIX only.
+    if os.name == 'nt':
+        pytest.skip('NTFS calls apply real metadata on Windows: run on POSIX only')
     assert "win32file" not in sys.modules
     assert "win32security" not in sys.modules
     with pytest.raises(NtfsUnavailable):
@@ -141,5 +150,8 @@ def test_importing_ntfs_does_not_load_win32_and_the_adapter_refuses_to_start():
 
 
 def test_module_import_still_has_not_loaded_win32():
+    # On Windows pywin32 is real: the adapter applies NTFS signals. Apply on POSIX only.
+    if os.name == 'nt':
+        pytest.skip('NTFS calls apply real metadata on Windows: run on POSIX only')
     # Constructing the adapter must not leave a half-imported win32 behind on Linux.
     assert "win32file" not in sys.modules
