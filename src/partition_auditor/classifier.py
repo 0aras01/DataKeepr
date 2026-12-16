@@ -122,12 +122,15 @@ def default_rules_file() -> Path:
 
 
 def config_from_rules(path: Path | None = None, **overrides: Any) -> ClassifierConfig:
-    """Thresholds come from rules/decision_rules.yaml. CLI values override them."""
+    """Thresholds and saved models come from rules/decision_rules.yaml. CLI values override them."""
     rules = path or default_rules_file()
     data = yaml.safe_load(rules.read_text(encoding="utf-8")) or {}
+    saved_models = data.get("models") or {}
     config = ClassifierConfig(
         pass1_keep=float(data.get("pass1_confident_keep", 0.85)),
         pass1_delete=float(data.get("pass1_confident_delete", 0.95)),
+        model_pass1=str(saved_models.get("pass1") or ClassifierConfig.model_pass1).strip(),
+        model_pass2=str(saved_models.get("pass2") or ClassifierConfig.model_pass2).strip(),
     )
     for key, value in overrides.items():
         if value is not None:

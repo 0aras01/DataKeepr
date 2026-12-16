@@ -4,10 +4,14 @@ The walker uses os.scandir and never follows symlinks, junctions or a directory
 whose volume id differs from the source root. File bytes are read through a
 read-only descriptor. On Linux that descriptor is opened with O_NOATIME when
 the process is allowed to, so the read does not stamp the file's access time.
+On Windows paths are normalised with `\\\\?\\` before filesystem calls so paths
+longer than MAX_PATH (260 chars) are scanned safely without modifying stored paths.
 """
 
 from __future__ import annotations
 
+import concurrent.futures
+import ctypes
 import errno
 import hashlib
 import os
@@ -25,6 +29,7 @@ from .ntfs import (
     PosixMetadataCollector,
     WindowsMetadataCollector,
     default_metadata_collector,
+    extended_path,
     metadata_from_stat,
 )
 from .recycle import parse_recycle_i
@@ -32,6 +37,9 @@ from .walk_policy import WalkPolicy, default_walk_policy, needs_content_open, sh
 
 _HEADER_BYTES = 4096
 _READ_CHUNK = 1024 * 1024
+_QUICK_HASH_SAMPLE_BYTES = 64 * 1024
+_QUICK_HASH_FULL_THRESHOLD = _QUICK_HASH_SAMPLE_BYTES * 4  # 256 KiB
+_DEFAULT_IO_WORKERS = 4
 
 Collector = PosixMetadataCollector | WindowsMetadataCollector
 ScandirFn = Callable[[str], Iterator[os.DirEntry[str]]]
@@ -40,18 +48,19 @@ VolumeOf = Callable[[str], int]
 
 def open_read_only(path: str) -> BinaryIO:
     """Open `path` for reading. Never uses a write flag."""
-    flags = os.O_RDONLY
+    io_path = extended_path(path)
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
     noatime = getattr(os, "O_NOATIME", 0)
     if noatime:
         try:
-            fd = os.open(path, flags | noatime)
+            fd = os.open(io_path, flags | noatime)
         except OSError as exc:
             # EPERM: O_NOATIME is restricted to the owner. EACCES is a real denial.
             if exc.errno != errno.EPERM:
                 raise
-            fd = os.open(path, flags)
+            fd = os.open(io_path, flags)
     else:
-        fd = os.open(path, flags)
+        fd = os.open(io_path, flags)
     return os.fdopen(fd, "rb", closefd=True)
 
 
@@ -69,8 +78,13 @@ def entry_disposition(entry: os.DirEntry[str], root_dev: int, volume_of: VolumeO
         return "denied"
     except OSError:
         return "error"
-    if volume_of(entry.path) != root_dev:
-        return "other_volume"
+    try:
+        if volume_of(entry.path) != root_dev:
+            return "other_volume"
+    except PermissionError:
+        return "denied"
+    except OSError:
+        return "error"
     if stat.S_ISDIR(st.st_mode):
         return "dir"
     return "file"
@@ -88,27 +102,32 @@ def iter_records(
     read_content: bool = True,
     policy: WalkPolicy | None = None,
     force_content: bool = False,
+    io_workers: int = 1,
 ) -> Iterator[FileRecord]:
     """Yield a record for the source root and every entry under it.
 
     `skip_paths` are files already stored by an earlier pass. They are not
     opened again. Directories are still listed so a resumed scan can see new
-    children. Paths are the absolute paths os.scandir returns; nothing is resolved
-    through a link.
+    children. Paths are the clean paths relative to `source`; `\\\\?\\` is
+    applied only when calling OS I/O APIs.
 
     `read_content=False` never opens file bytes (metadata / path inventory only).
     `policy` defers opens under bulk trees and for known binary extensions when
     `read_content=True` (single walk, dual-phase content signals).
+    `io_workers > 1` parallelises content reads in bounded batches while
+    preserving deterministic yield order.
     """
     root = os.path.abspath(source)
     meta_source = collector or default_metadata_collector()
     opener = open_binary or open_read_only
     volumes = volume_of or _device
-    listing = scandir or os.scandir
+    listing = scandir or _default_scandir
     root_dev = volumes(root)
     skip = skip_paths or set()
     walk_policy = policy or default_walk_policy()
-    yield from _walk(
+    workers = max(1, int(io_workers))
+
+    raw_iter = _walk(
         root,
         root,
         meta_source,
@@ -121,11 +140,70 @@ def iter_records(
         read_content,
         walk_policy,
         force_content,
+        defer_signal_reads=(workers > 1),
+    )
+    if workers <= 1:
+        yield from raw_iter
+        return
+
+    yield from _resolve_parallel_signals(
+        raw_iter,
+        sha256=sha256,
+        opener=opener,
+        workers=workers,
     )
 
 
+def _default_scandir(directory: str) -> Iterator[os.DirEntry[str]]:
+    return os.scandir(extended_path(directory))
+
+
+def _strip_extended_prefix(path: str) -> str:
+    if path.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + path[8:]
+    if path.startswith("\\\\?\\"):
+        return path[4:]
+    return path
+
+
 def _device(path: str) -> int:
-    return os.lstat(path).st_dev
+    io_path = extended_path(path)
+    st = os.lstat(io_path)
+    if st.st_dev:
+        return st.st_dev
+    if os.name == "nt":
+        win_vol = _windows_volume_serial(io_path)
+        if win_vol is not None:
+            return win_vol
+    return st.st_dev
+
+
+def _windows_volume_serial(io_path: str) -> int | None:
+    """Resolve volume serial on Windows so NTFS volume mount points are detected."""
+    try:
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        buf_len = max(len(io_path) + 16, 260)
+        vol_mount = ctypes.create_unicode_buffer(buf_len)
+        if not kernel32.GetVolumePathNameW(ctypes.c_wchar_p(io_path), vol_mount, buf_len):
+            return None
+        serial = ctypes.c_uint32(0)
+        max_comp = ctypes.c_uint32(0)
+        fs_flags = ctypes.c_uint32(0)
+        ok = kernel32.GetVolumeInformationW(
+            vol_mount,
+            None,
+            0,
+            ctypes.byref(serial),
+            ctypes.byref(max_comp),
+            ctypes.byref(fs_flags),
+            None,
+            0,
+        )
+        if not ok:
+            return None
+        return int(serial.value)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _is_junction(entry: os.DirEntry[str]) -> bool:
@@ -151,6 +229,8 @@ def _walk(
     read_content: bool,
     policy: WalkPolicy,
     force_content: bool = False,
+    *,
+    defer_signal_reads: bool = False,
 ) -> Iterator[FileRecord]:
     list_error: str | None = None
     entries: list[os.DirEntry[str]] = []
@@ -182,6 +262,7 @@ def _walk(
             read_content,
             policy,
             force_content,
+            defer_signal_reads=defer_signal_reads,
         )
 
 
@@ -198,17 +279,19 @@ def _visit(
     read_content: bool,
     policy: WalkPolicy,
     force_content: bool = False,
+    *,
+    defer_signal_reads: bool = False,
 ) -> Iterator[FileRecord]:
-    path = entry.path
+    clean_path = _strip_extended_prefix(entry.path)
     kind = entry_disposition(entry, root_dev, volume_of)
     if kind == "dir":
         if should_prune_dir(entry.name, policy):
-            rec = _directory_record(path, root, collector, None)
+            rec = _directory_record(clean_path, root, collector, None)
             rec.evidence["walk_pruned"] = True
             yield rec
             return
         yield from _walk(
-            path,
+            clean_path,
             root,
             collector,
             sha256,
@@ -220,28 +303,40 @@ def _visit(
             read_content,
             policy,
             force_content,
+            defer_signal_reads=defer_signal_reads,
         )
         return
-    if path in skip:
+    if clean_path in skip:
         return
     if kind == "reparse":
-        yield _reparse_record(entry, root, collector)
+        yield _reparse_record(entry, clean_path, root, collector)
         return
     if kind == "denied":
-        yield _unstatable_record(entry, root, "UNSCANNED_ACCESS_DENIED")
+        yield _unstatable_record(clean_path, entry.name, root, "UNSCANNED_ACCESS_DENIED")
         return
     if kind == "error":
-        yield _unstatable_record(entry, root, "UNSCANNED_READ_ERROR")
+        yield _unstatable_record(clean_path, entry.name, root, "UNSCANNED_READ_ERROR")
         return
     if kind == "other_volume":
-        yield _other_volume_record(entry, root, collector)
+        yield _other_volume_record(entry, clean_path, root, collector)
         return
-    yield _file_record(entry, root, collector, sha256, opener, read_content, policy, force_content)
+    yield _file_record(
+        entry,
+        clean_path,
+        root,
+        collector,
+        sha256,
+        opener,
+        read_content,
+        policy,
+        force_content,
+        defer_signal_reads=defer_signal_reads,
+    )
 
 
 def _directory_record(directory: str, root: str, collector: Collector, list_error: str | None) -> FileRecord:
     try:
-        st: os.stat_result | None = os.lstat(directory)
+        st: os.stat_result | None = os.lstat(extended_path(directory))
     except OSError:
         st = None
     meta, error = _enrich(collector, directory, st)
@@ -251,40 +346,41 @@ def _directory_record(directory: str, root: str, collector: Collector, list_erro
     return _make_record(root, directory, meta, scan_error=list_error or error)
 
 
-def _reparse_record(entry: os.DirEntry[str], root: str, collector: Collector) -> FileRecord:
+def _reparse_record(entry: os.DirEntry[str], clean_path: str, root: str, collector: Collector) -> FileRecord:
     try:
         st: os.stat_result | None = entry.stat(follow_symlinks=False)
     except OSError:
         st = None
-    meta, error = _enrich(collector, entry.path, st)
+    meta, error = _enrich(collector, clean_path, st)
     meta.is_reparse_point = True
     meta.is_dir = False
     if not meta.link_target:
         try:
-            meta.link_target = os.readlink(entry.path)
+            meta.link_target = os.readlink(extended_path(clean_path))
         except OSError:
             meta.link_target = None
-    return _make_record(root, entry.path, meta, scan_error=error or "UNSCANNED_REPARSE_POINT")
+    return _make_record(root, clean_path, meta, scan_error=error or "UNSCANNED_REPARSE_POINT")
 
 
-def _other_volume_record(entry: os.DirEntry[str], root: str, collector: Collector) -> FileRecord:
+def _other_volume_record(entry: os.DirEntry[str], clean_path: str, root: str, collector: Collector) -> FileRecord:
     try:
         st: os.stat_result | None = entry.stat(follow_symlinks=False)
     except OSError:
         st = None
-    meta, error = _enrich(collector, entry.path, st)
-    record = _make_record(root, entry.path, meta, scan_error=error or "UNSCANNED_UNSUPPORTED")
+    meta, error = _enrich(collector, clean_path, st)
+    record = _make_record(root, clean_path, meta, scan_error=error or "UNSCANNED_UNSUPPORTED")
     record.evidence["reason"] = "other_volume"
     return record
 
 
-def _unstatable_record(entry: os.DirEntry[str], root: str, scan_error: str) -> FileRecord:
+def _unstatable_record(clean_path: str, name: str, root: str, scan_error: str) -> FileRecord:
     meta = FsMetadata()
-    return _make_record(root, entry.path, meta, scan_error=scan_error, name=entry.name)
+    return _make_record(root, clean_path, meta, scan_error=scan_error, name=name)
 
 
 def _file_record(
     entry: os.DirEntry[str],
+    clean_path: str,
     root: str,
     collector: Collector,
     sha256: bool,
@@ -292,24 +388,26 @@ def _file_record(
     read_content: bool,
     policy: WalkPolicy,
     force_content: bool = False,
+    *,
+    defer_signal_reads: bool = False,
 ) -> FileRecord:
     try:
         st: os.stat_result | None = entry.stat(follow_symlinks=False)
     except OSError:
         st = None
-    meta, error = _enrich(collector, entry.path, st)
+    meta, error = _enrich(collector, clean_path, st)
     if error or meta.is_reparse_point:
         if meta.is_reparse_point and not error:
             error = "UNSCANNED_REPARSE_POINT"
-        return _make_record(root, entry.path, meta, scan_error=error, name=entry.name)
-    rel = _rel(root, entry.path)
+        return _make_record(root, clean_path, meta, scan_error=error, name=entry.name)
+    rel = _rel(root, clean_path)
     ext = _extension(entry.name)
     policy_open = needs_content_open(rel, entry.name, ext, policy)
     open_bytes = read_content and (force_content or policy_open)
     if not open_bytes:
         record = _make_record(
             root,
-            entry.path,
+            clean_path,
             meta,
             scan_error=None,
             name=entry.name,
@@ -318,30 +416,73 @@ def _file_record(
         if read_content:
             record.evidence["content_deferred"] = True
         return record
-    try:
-        header, quick, digest = _read_signals(entry.path, sha256=sha256, opener=opener)
-    except PermissionError:
-        return _make_record(root, entry.path, meta, scan_error="UNSCANNED_ACCESS_DENIED", name=entry.name)
-    except OSError:
-        return _make_record(root, entry.path, meta, scan_error="UNSCANNED_READ_ERROR", name=entry.name)
-    magic, mismatch = detect_type(header, ext)
-    record = _make_record(
-        root,
-        entry.path,
-        meta,
-        scan_error=None,
-        name=entry.name,
-        magic_type=magic,
-        ext_mismatch=mismatch,
-        entropy=shannon_entropy(header),
-        quick_hash=quick,
-        sha256=digest,
-    )
+
+    record = _make_record(root, clean_path, meta, scan_error=None, name=entry.name)
     # A hash forced past the walk policy is still not a content candidate.
     if force_content and not policy_open:
         record.evidence["content_deferred"] = True
-    _annotate_recycle(record, header)
+
+    if defer_signal_reads:
+        record.evidence["_pending_signal_read"] = True
+        return record
+
+    _populate_file_signals(record, sha256=sha256, opener=opener)
     return record
+
+
+def _populate_file_signals(record: FileRecord, *, sha256: bool, opener: Callable[[str], BinaryIO]) -> None:
+    record.evidence.pop("_pending_signal_read", None)
+    try:
+        header, quick, digest = _read_signals(record.path, size=record.size, sha256=sha256, opener=opener)
+    except PermissionError:
+        record.scan_error = "UNSCANNED_ACCESS_DENIED"
+        return
+    except OSError:
+        record.scan_error = "UNSCANNED_READ_ERROR"
+        return
+    magic, mismatch = detect_type(header, record.ext)
+    record.magic_type = magic
+    record.ext_mismatch = mismatch
+    record.entropy = shannon_entropy(header)
+    record.quick_hash = quick
+    record.sha256 = digest
+    _annotate_recycle(record, header)
+
+
+def _resolve_parallel_signals(
+    records: Iterator[FileRecord],
+    *,
+    sha256: bool,
+    opener: Callable[[str], BinaryIO],
+    workers: int,
+) -> Iterator[FileRecord]:
+    batch_limit = max(workers * 8, 32)
+    buffer: list[FileRecord] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="dk-io") as pool:
+        for rec in records:
+            buffer.append(rec)
+            if len(buffer) >= batch_limit:
+                yield from _flush_signal_batch(buffer, pool=pool, sha256=sha256, opener=opener)
+                buffer.clear()
+        if buffer:
+            yield from _flush_signal_batch(buffer, pool=pool, sha256=sha256, opener=opener)
+
+
+def _flush_signal_batch(
+    buffer: list[FileRecord],
+    *,
+    pool: concurrent.futures.ThreadPoolExecutor,
+    sha256: bool,
+    opener: Callable[[str], BinaryIO],
+) -> Iterator[FileRecord]:
+    futures = [
+        pool.submit(_populate_file_signals, rec, sha256=sha256, opener=opener)
+        for rec in buffer
+        if rec.evidence.get("_pending_signal_read")
+    ]
+    for fut in futures:
+        fut.result()
+    yield from buffer
 
 
 def _magic_from_ext(ext: str) -> str | None:
@@ -371,11 +512,46 @@ def _enrich(collector: Collector, path: str, st: os.stat_result | None) -> tuple
         return meta, "UNSCANNED_READ_ERROR"
 
 
-def _read_signals(path: str, *, sha256: bool, opener: Callable[[str], BinaryIO]) -> tuple[bytes, str, str | None]:
+def _read_signals(
+    path: str,
+    *,
+    size: int | None = None,
+    sha256: bool,
+    opener: Callable[[str], BinaryIO],
+) -> tuple[bytes, str, str | None]:
+    """Read header and compute quick_hash (and optional full sha256).
+
+    When `sha256` is False and the file is larger than 256 KiB, `quick_hash`
+    hashes size + head/middle/tail 64 KiB windows instead of streaming the
+    entire file, avoiding multi-gigabyte I/O on large media/ISO/backup files.
+    """
     hasher = xxhash.xxh64()
     digest = hashlib.sha256() if sha256 else None
     header = bytearray()
     with opener(path) as handle:
+        known_size = size
+        if known_size is None:
+            try:
+                known_size = os.fstat(handle.fileno()).st_size
+            except (OSError, AttributeError, ValueError):
+                known_size = None
+
+        if not sha256 and known_size is not None and known_size > _QUICK_HASH_FULL_THRESHOLD:
+            head = handle.read(_QUICK_HASH_SAMPLE_BYTES)
+            header += head[:_HEADER_BYTES]
+            hasher.update(known_size.to_bytes(8, "little", signed=False))
+            hasher.update(head)
+
+            mid_offset = max(_QUICK_HASH_SAMPLE_BYTES, (known_size // 2) - (_QUICK_HASH_SAMPLE_BYTES // 2))
+            handle.seek(mid_offset)
+            hasher.update(handle.read(_QUICK_HASH_SAMPLE_BYTES))
+
+            tail_offset = max(mid_offset + _QUICK_HASH_SAMPLE_BYTES, known_size - _QUICK_HASH_SAMPLE_BYTES)
+            if tail_offset < known_size:
+                handle.seek(tail_offset)
+                hasher.update(handle.read(_QUICK_HASH_SAMPLE_BYTES))
+            return bytes(header), hasher.hexdigest(), None
+
         while True:
             chunk = handle.read(_READ_CHUNK)
             if not chunk:

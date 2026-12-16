@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import sys
 import threading
 from dataclasses import dataclass
 from pathlib import Path
 
 from .classifier import config_from_rules, resolve_api_key
-from .controller import ScanControl, run_scan
+from .controller import ConsoleLog, ScanControl, run_scan
 from .db import Database
 from .safety import OutputInsideSource, ScanSourceError, assert_output_outside_source
 
@@ -20,6 +21,7 @@ _DEFAULT_SETTINGS = {
     "model_pass2": "",
     "batch_size": 20,
     "timeout": 60,
+    "io_workers": 4,
 }
 
 
@@ -44,6 +46,7 @@ class ScanSettings:
     api_key: str | None
     batch_size: int
     timeout: float
+    io_workers: int = 4
 
     def public(self) -> dict:
         timeout = self.timeout
@@ -58,6 +61,7 @@ class ScanSettings:
             "model_pass2": self.model_pass2 or "",
             "batch_size": self.batch_size,
             "timeout": timeout,
+            "io_workers": self.io_workers,
         }
 
 
@@ -84,6 +88,9 @@ def parse_scan_settings(body: dict, *, default_output: Path) -> ScanSettings:
     timeout = _number(body, "timeout", 60)
     if timeout <= 0:
         raise ScanRequestError("timeout must be greater than 0")
+    io_workers = _integer(body, "io_workers", 4)
+    if not 1 <= io_workers <= 32:
+        raise ScanRequestError("io_workers must be from 1 to 32")
     try:
         assert_output_outside_source(source, output)
     except (ScanSourceError, OutputInsideSource) as exc:
@@ -100,6 +107,7 @@ def parse_scan_settings(body: dict, *, default_output: Path) -> ScanSettings:
         api_key=api_key,
         batch_size=batch_size,
         timeout=timeout,
+        io_workers=io_workers,
     )
 
 
@@ -179,6 +187,7 @@ class ScanSession:
     def pause(self) -> dict:
         control = self._require_active("no scan is running")
         control.request_pause()
+        print("scan pause", file=sys.stderr, flush=True)
         control.wait_until_blocked()
         return self.status(self._output or Path("."))
 
@@ -186,6 +195,7 @@ class ScanSession:
         control = self._require_active("no scan is paused")
         if not control.request_continue():
             raise ScanRequestError("no scan is paused", status=409)
+        print("scan continue", file=sys.stderr, flush=True)
         return self.status(self._output or Path("."))
 
     def stop(self) -> dict:
@@ -194,6 +204,7 @@ class ScanSession:
                 raise ScanRequestError("no scan is running", status=409)
             control = self._control
             thread = self._thread
+        print("scan stop", file=sys.stderr, flush=True)
         control.request_stop()
         if thread is not None:
             thread.join()
@@ -207,6 +218,7 @@ class ScanSession:
             thread = self._thread
         if not alive or control is None or thread is None:
             return
+        print("scan stop", file=sys.stderr, flush=True)
         control.request_stop()
         thread.join()
 
@@ -254,13 +266,11 @@ class ScanSession:
         state = "finished"
         error = None
         try:
-            self._runner(
-                settings.source,
-                settings.output,
-                resume=settings.resume,
-                sha256_mode=settings.sha256,
-                enable_ai=not settings.no_ai,
-                ai_config=config_from_rules(
+            kwargs = {
+                "resume": settings.resume,
+                "sha256_mode": settings.sha256,
+                "enable_ai": not settings.no_ai,
+                "ai_config": config_from_rules(
                     base_url=settings.base_url,
                     api_key=resolve_api_key(settings.api_key),
                     model_pass1=settings.model,
@@ -268,13 +278,22 @@ class ScanSession:
                     batch_size=settings.batch_size,
                     timeout=settings.timeout,
                 ),
-                control=control,
+                "control": control,
+                "log": ConsoleLog(sys.stderr),
+            }
+            if settings.io_workers != 4:
+                kwargs["io_workers"] = settings.io_workers
+            self._runner(
+                settings.source,
+                settings.output,
+                **kwargs,
             )
         except KeyboardInterrupt:
             state = "stopped"
         except Exception as exc:  # noqa: BLE001 — a failed scan is reported; it must not kill the page
             state = "failed"
             error = str(exc)
+            print(f"scan failed: {error}", file=sys.stderr, flush=True)
         finally:
             try:
                 self._set_terminal(state, control, error)

@@ -3,6 +3,11 @@ delete_confidence_threshold: 0.90     # List 2 requires >= this AND every hard o
 near_threshold_band: [0.70, 0.90]     # shown in a separate report section for optional manual review
 pass1_confident_keep: 0.85            # pass 1 may finish a file as KEEP at/above this
 pass1_confident_delete: 0.95          # pass 1 may finish a file as DELETE candidate at/above this
+# Saved model ids for the two passes (RUN1/RUN2). CLI --model/--model-pass2 and the
+# scan-page fields override these when filled in; keep ids stable (AI cache keys on them).
+models:
+  pass1: unsloth/Qwen3.5-2B-GGUF
+  pass2: Qwen/Qwen3-8B-GGUF
 # Sub-categories of List 1.
 list1_subcategories: [KEEP_HIGH_VALUE, REVIEW_POSSIBLE_VALUE, REVIEW_UNSCANNED, REVIEW_DUPLICATE]
 # Register 3 statuses.
