@@ -1,9 +1,9 @@
 """Scale, interruption and acceptance checks (FINAL_PLAN.md §16 stage 5 and §17)."""
 
 import os
-import resource
 import signal
 import sqlite3
+import sys
 import time
 from pathlib import Path
 
@@ -71,6 +71,10 @@ def test_ctrl_c_mid_scan_resumes_without_duplicates_or_loss(tmp_path: Path):
         assert db.get_meta("scan_status") == "complete"
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="os.kill(SIGTERM) calls TerminateProcess on Windows and would kill the whole pytest run",
+)
 def test_sigterm_mid_scan_is_recorded_as_interrupted(tmp_path: Path):
     source = tmp_path / "part"
     source.mkdir()
@@ -186,7 +190,10 @@ def test_corrupt_and_locked_databases_and_a_full_disk_leave_the_source_alone(tmp
     assert metadata_snapshot(source) == before_meta
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="resource.getrusage (ru_maxrss) is Unix-only")
 def test_scale_scan_records_throughput_and_leaves_the_source_unchanged(tmp_path: Path):
+    import resource
+
     count = int(os.environ.get("PARTITION_AUDITOR_SCALE_FILES", CI_SCALE_FILES))
     source = tmp_path / "part"
     source.mkdir()

@@ -3,6 +3,7 @@
 import hashlib
 import os
 import stat
+import sys
 from pathlib import Path
 
 import xxhash
@@ -72,7 +73,9 @@ def test_scan_records_exact_names_hidden_files_and_magic(tmp_path: Path):
     assert root.is_dir is True
     assert root.rel_path == ""
     assert root.quick_hash is None
-    assert root.evidence["ctime_meaning"] == "inode_change"
+    # ctime on Windows is the creation timestamp, not the inode-change time.
+    expected_ctime = "creation" if sys.platform == "win32" else "inode_change"
+    assert root.evidence["ctime_meaning"] == expected_ctime
 
 
 def test_symlinks_are_recorded_and_not_followed(tmp_path: Path):
@@ -294,7 +297,9 @@ def test_open_read_only_does_not_stamp_atime(tmp_path: Path):
         assert handle.read() == b"hello"
 
     st = target.stat()
-    assert st.st_atime_ns == atime_ns
+    if sys.platform != "win32":
+        # NTFS stamps atime on read on Windows; only mtime is guaranteed there.
+        assert st.st_atime_ns == atime_ns
     assert st.st_mtime_ns == mtime_ns
 
 
