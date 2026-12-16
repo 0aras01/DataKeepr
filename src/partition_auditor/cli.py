@@ -30,7 +30,7 @@ def main(argv: list[str] | None = None) -> int:
     models.add_argument("--base-url", default="http://127.0.0.1:8888/v1")
     models.add_argument("--api-key", default=None)
     models.add_argument("--timeout", type=float, default=30)
-    ui = sub.add_parser("ui", help="Local page to copy KEEP/REVIEW files. Binds to 127.0.0.1 only.")
+    ui = sub.add_parser("ui", help="Local page to run a scan and copy KEEP/REVIEW files. Binds to 127.0.0.1 only.")
     ui.add_argument("--out", required=True, help="Existing audit directory")
     ui.add_argument("--port", type=int, default=8765)
     args = parser.parse_args(argv)

@@ -1,0 +1,439 @@
+"""Browser controls for starting, pausing, stopping and watching a scan."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import threading
+import time
+import urllib.error
+import urllib.request
+from contextlib import contextmanager
+from pathlib import Path
+
+import pytest
+
+from partition_auditor.controller import run_scan
+from partition_auditor.db import Database
+from partition_auditor.ntfs import PosixMetadataCollector
+from partition_auditor.scanner import open_read_only
+from partition_auditor.ui import BIND_HOST, make_server
+from tests.fs_snapshot import content_snapshot, metadata_snapshot
+
+SECRET = "super-secret-scan-key"
+
+
+class _Gate:
+    """Block inside the first file read until the UI pauses or stops the scan."""
+
+    def __init__(self) -> None:
+        self.opened: list[str] = []
+        self.first = threading.Event()
+        self.seen: dict = {}
+        self._lock = threading.Lock()
+        self._arm = True
+
+    def runner(self, source, output, **kwargs):
+        self.seen = dict(kwargs)
+        control = kwargs["control"]
+
+        def opener(path: str):
+            with self._lock:
+                self.opened.append(os.path.basename(path))
+                arm = self._arm
+                if arm:
+                    self._arm = False
+            if arm:
+                self.first.set()
+                deadline = time.monotonic() + 10
+                while not (control.pause_requested() or control.stop_requested()):
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("scan was not paused or stopped")
+                    time.sleep(0.01)
+            return open_read_only(path)
+
+        kwargs["open_binary"] = opener
+        return run_scan(source, output, **kwargs)
+
+
+@contextmanager
+def _served(server):
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+
+
+def _request(server, method: str, path: str, body: dict | None = None, timeout: float = 30):
+    url = f"http://{BIND_HOST}:{server.server_address[1]}{path}"
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    headers = {"Content-Type": "application/json"} if data is not None else {}
+    request = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read()
+            return response.status, _decode(raw)
+    except urllib.error.HTTPError as exc:
+        return exc.code, _decode(exc.read())
+
+
+def _decode(raw: bytes):
+    text = raw.decode("utf-8")
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return text
+
+
+def _wait_terminal(server, timeout: float = 30) -> dict:
+    deadline = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < deadline:
+        code, payload = _request(server, "GET", "/api/scan")
+        assert code == 200
+        last = payload
+        if payload["state"] in {"finished", "failed", "stopped"}:
+            return payload
+        time.sleep(0.05)
+    pytest.fail(f"timed out waiting for the scan to finish: {last}")
+
+
+def _wait_state(server, state: str, timeout: float = 30) -> dict:
+    deadline = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < deadline:
+        code, payload = _request(server, "GET", "/api/scan")
+        assert code == 200
+        last = payload
+        if payload["state"] == state:
+            return payload
+        if payload["state"] in {"failed", "stopped", "finished"}:
+            pytest.fail(f"scan reached {payload['state']}: {payload}")
+        time.sleep(0.05)
+    pytest.fail(f"timed out waiting for {state}: {last}")
+
+
+def _tree(tmp_path: Path) -> tuple[Path, Path]:
+    source = tmp_path / "part"
+    source.mkdir()
+    for name in ("a.txt", "b.txt", "c.txt"):
+        (source / name).write_text(name, encoding="utf-8")
+    return source, tmp_path / "audit"
+
+
+def _settings(source: Path, output: Path, **overrides) -> dict:
+    body = {
+        "source": str(source),
+        "output": str(output),
+        "sha256": "lists",
+        "resume": True,
+        "no_ai": True,
+        "base_url": "http://127.0.0.1:9/v1",
+        "model": "custom-a",
+        "model_pass2": "custom-b",
+        "api_key": SECRET,
+        "batch_size": 7,
+        "timeout": 5,
+    }
+    body.update(overrides)
+    return body
+
+
+def test_scan_page_stays_on_localhost_and_keeps_the_copy_controls(tmp_path: Path):
+    output = tmp_path / "audit"
+    server = make_server(output, 0)
+    try:
+        host, _port = server.server_address
+        assert host == BIND_HOST == "127.0.0.1"
+    finally:
+        server.server_close()
+    server = make_server(output, 0)
+    with _served(server):
+        code, page = _request(server, "GET", "/")
+        assert code == 200
+        assert "scan-start" in page
+        assert "scan-pause" in page
+        assert "scan-continue" in page
+        assert "scan-stop" in page
+        assert "Copy selected" in page
+        assert 'querySelectorAll(".file, .folder")' in page
+        assert 'querySelectorAll("input[type=checkbox]")' not in page
+        code, payload = _request(server, "GET", "/api/scan")
+        assert code == 200
+        assert payload["state"] == "idle"
+        assert payload["phase"] is None
+        assert payload["files_processed"] == 0
+        assert payload["errors"] == 0
+        assert payload["error"] is None
+        assert payload["output"] == str(output)
+        assert "api_key" not in payload
+        assert payload["settings"]["sha256"] == "lists"
+        assert payload["settings"]["resume"] is True
+        assert payload["settings"]["no_ai"] is False
+        for action in ("pause", "continue", "stop"):
+            status, body = _request(server, "POST", f"/api/scan/{action}", {})
+            assert status == 409
+            assert "error" in body
+
+
+def test_bad_settings_do_not_touch_the_source(tmp_path: Path):
+    source, output = _tree(tmp_path)
+    before_meta = metadata_snapshot(source)
+    before_content = content_snapshot(source)
+    server = make_server(tmp_path / "other", 0)
+    with _served(server):
+        status, body = _request(server, "POST", "/api/scan/start", _settings(source, source / "audit"))
+        assert status == 400
+        assert "inside" in body["error"].lower()
+        status, body = _request(server, "POST", "/api/scan/start", _settings(tmp_path / "missing", output))
+        assert status == 400
+        status, body = _request(
+            server, "POST", "/api/scan/start", _settings(source, output, sha256="everything")
+        )
+        assert status == 400
+        status, body = _request(server, "POST", "/api/scan/start", _settings(source, output, batch_size=0))
+        assert status == 400
+        status, body = _request(server, "POST", "/api/scan/start", _settings(source, output, timeout=-1))
+        assert status == 400
+        status, body = _request(server, "POST", "/api/scan/start", {"output": str(output)})
+        assert status == 400
+    assert metadata_snapshot(source) == before_meta
+    assert content_snapshot(source) == before_content
+    assert not (source / "audit").exists()
+    assert not (output / "database").exists()
+
+
+def test_pause_continue_and_a_second_start_is_refused(tmp_path: Path):
+    source, output = _tree(tmp_path)
+    before_meta = metadata_snapshot(source)
+    before_content = content_snapshot(source)
+    gate = _Gate()
+    server = make_server(output, 0, scan_runner=gate.runner)
+    with _served(server):
+        status, body = _request(server, "POST", "/api/scan/start", _settings(source, output))
+        assert status == 200
+        assert body["state"] == "running"
+        assert gate.first.wait(5)
+        status, _refused = _request(server, "POST", "/api/scan/start", _settings(source, output))
+        assert status == 409
+        status, paused = _request(server, "POST", "/api/scan/pause", {})
+        assert status == 200
+        assert paused["state"] == "paused"
+        assert paused["phase"] == "inventory"
+        assert paused["files_processed"] == 1
+        assert paused["errors"] == 0
+        assert len(gate.opened) == 1
+        assert "api_key" not in json.dumps(paused)
+        assert paused["settings"]["model"] == "custom-a"
+        assert paused["settings"]["model_pass2"] == "custom-b"
+        assert paused["settings"]["batch_size"] == 7
+        assert paused["settings"]["timeout"] == 5
+        assert paused["settings"]["base_url"] == "http://127.0.0.1:9/v1"
+        assert paused["settings"]["no_ai"] is True
+        config = gate.seen["ai_config"]
+        assert gate.seen["sha256_mode"] == "lists"
+        assert gate.seen["resume"] is True
+        assert gate.seen["enable_ai"] is False
+        assert config.model_pass1 == "custom-a"
+        assert config.model_pass2 == "custom-b"
+        assert config.base_url == "http://127.0.0.1:9/v1"
+        assert config.batch_size == 7
+        assert config.timeout == 5
+        assert config.api_key == SECRET
+        status, running = _request(server, "POST", "/api/scan/continue", {})
+        assert status == 200
+        assert running["state"] == "running"
+        finished = _wait_state(server, "finished")
+        assert finished["files_processed"] == 3
+        assert finished["phase"] is None
+        assert finished["error"] is None
+    assert sorted(gate.opened) == ["a.txt", "b.txt", "c.txt"]
+    assert metadata_snapshot(source) == before_meta
+    assert content_snapshot(source) == before_content
+    _assert_secret_absent(output)
+
+
+def test_stop_leaves_a_resumable_scan_and_start_finishes_it(tmp_path: Path):
+    source, output = _tree(tmp_path)
+    before_meta = metadata_snapshot(source)
+    before_content = content_snapshot(source)
+    gate = _Gate()
+    server = make_server(output, 0, scan_runner=gate.runner)
+    with _served(server):
+        assert _request(server, "POST", "/api/scan/start", _settings(source, output))[0] == 200
+        assert gate.first.wait(5)
+        status, stopped = _request(server, "POST", "/api/scan/stop", {})
+        assert status == 200
+        assert stopped["state"] == "stopped"
+        assert stopped["phase"] == "inventory"
+        assert stopped["files_processed"] == 1
+        assert stopped["error"] is None
+        with Database(output / "database" / "file_audit.sqlite") as db:
+            assert db.get_meta("scan_status") == "interrupted"
+        assert len(gate.opened) == 1
+        status, again = _request(server, "POST", "/api/scan/start", _settings(source, output, resume=True))
+        assert status == 200
+        assert again["state"] in {"running", "finished"}
+        finished = _wait_state(server, "finished")
+        assert finished["files_processed"] == 3
+    assert len(gate.opened) == 3
+    assert len(set(gate.opened)) == 3
+    assert metadata_snapshot(source) == before_meta
+    assert content_snapshot(source) == before_content
+    log = (output / "logs" / "scan.log").read_text(encoding="utf-8")
+    assert "interrupted" in log
+    _assert_secret_absent(output)
+
+
+def test_start_reports_finished_progress_errors_and_the_copy_list(tmp_path: Path):
+    source = tmp_path / "part"
+    source.mkdir()
+    payload = b"hello-audit"
+    (source / "note.txt").write_bytes(payload)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside", encoding="utf-8")
+    (source / "jump.txt").symlink_to(outside)
+    output = tmp_path / "audit"
+    before_meta = metadata_snapshot(source)
+    before_content = content_snapshot(source)
+    server = make_server(tmp_path / "unused", 0)
+    with _served(server):
+        body = _settings(source, output, sha256="all", resume=False, api_key=SECRET)
+        status, started = _request(server, "POST", "/api/scan/start", body)
+        assert status == 200
+        assert started["state"] in {"running", "finished"}
+        finished = _wait_state(server, "finished")
+        assert finished["files_processed"] == 2
+        assert finished["errors"] >= 1
+        assert any(item["error"] == "UNSCANNED_REPARSE_POINT" for item in finished["error_samples"])
+        assert finished["source"] == os.path.abspath(source)
+        assert finished["output"] == str(output)
+        assert "api_key" not in finished
+        assert not (output / "classification.md").exists()
+        code, listing = _request(server, "GET", "/api/files?list=all")
+        assert code == 200
+        names = {Path(item["path"]).name for item in listing["files"]}
+        assert "note.txt" in names
+        destination = tmp_path / "rescue"
+        code, copied = _request(
+            server,
+            "POST",
+            "/api/copy",
+            {"destination": str(destination), "paths": [os.path.join(os.path.abspath(source), "note.txt")]},
+        )
+        assert code == 200
+        assert "copied" in copied
+    with Database(output / "database" / "file_audit.sqlite") as db:
+        stored = db.get_file(os.path.join(os.path.abspath(source), "note.txt"))
+        assert stored is not None
+        assert stored.sha256 == hashlib.sha256(payload).hexdigest()
+        assert db.get_meta("sha256_mode") == "all"
+        assert db.get_meta("scan_status") == "complete"
+    assert metadata_snapshot(source) == before_meta
+    assert content_snapshot(source) == before_content
+    changed = b"changed"
+    (source / "note.txt").write_bytes(changed)
+    after_edit_meta = metadata_snapshot(source)
+    after_edit_content = content_snapshot(source)
+    server = make_server(output, 0)
+    with _served(server):
+        status, resumed = _request(
+            server,
+            "POST",
+            "/api/scan/start",
+            _settings(source, output, sha256="all", resume=False, no_ai=True),
+        )
+        assert status == 200
+        assert resumed["state"] in {"running", "finished"}
+        _wait_state(server, "finished")
+    with Database(output / "database" / "file_audit.sqlite") as db:
+        stored = db.get_file(os.path.join(os.path.abspath(source), "note.txt"))
+        assert stored is not None
+        assert stored.sha256 == hashlib.sha256(changed).hexdigest()
+    assert metadata_snapshot(source) == after_edit_meta
+    assert content_snapshot(source) == after_edit_content
+    assert (destination / "note.txt").read_bytes() == payload
+    _assert_secret_absent(output)
+
+
+def test_a_fault_is_failed_and_a_later_start_can_resume(tmp_path: Path):
+    source, output = _tree(tmp_path)
+    before_meta = metadata_snapshot(source)
+    before_content = content_snapshot(source)
+
+    class Boom(PosixMetadataCollector):
+        def enrich(self, path: str, st):
+            if os.path.basename(path) == "b.txt":
+                raise RuntimeError("fault")
+            return super().enrich(path, st)
+
+    armed = {"on": True}
+
+    def runner(source, output, **kwargs):
+        if armed["on"]:
+            armed["on"] = False
+            kwargs["collector"] = Boom()
+        return run_scan(source, output, **kwargs)
+
+    server = make_server(output, 0, scan_runner=runner)
+    with _served(server):
+        status, started = _request(server, "POST", "/api/scan/start", _settings(source, output))
+        assert status == 200
+        assert started["state"] in {"running", "failed"}
+        failed = _wait_terminal(server)
+        assert failed["state"] == "failed"
+        assert "fault" in (failed["error"] or "")
+        status, again = _request(server, "POST", "/api/scan/start", _settings(source, output, resume=True))
+        assert status == 200
+        assert again["state"] in {"running", "finished"}
+        finished = _wait_state(server, "finished")
+        assert finished["files_processed"] == 3
+        assert finished["error"] is None
+    assert metadata_snapshot(source) == before_meta
+    assert content_snapshot(source) == before_content
+    with Database(output / "database" / "file_audit.sqlite") as db:
+        assert db.get_meta("scan_status") == "complete"
+        names = {rec.name for rec in db.iter_files() if not rec.is_dir}
+        assert names == {"a.txt", "b.txt", "c.txt"}
+    _assert_secret_absent(output)
+
+
+def test_progress_reports_an_earlier_finished_or_interrupted_scan(tmp_path: Path):
+    source, output = _tree(tmp_path)
+    run_scan(source, output, enable_ai=False)
+    server = make_server(output, 0)
+    with _served(server):
+        _code, payload = _request(server, "GET", "/api/scan")
+        assert payload["state"] == "finished"
+        assert payload["files_processed"] == 3
+        assert payload["source"] == os.path.abspath(source)
+
+    interrupted = tmp_path / "stopped"
+    seen = {"n": 0}
+
+    def stop(_rec) -> None:
+        seen["n"] += 1
+        if seen["n"] == 3:
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        run_scan(source, interrupted, enable_ai=False, on_record=stop)
+    server = make_server(interrupted, 0)
+    with _served(server):
+        _code, payload = _request(server, "GET", "/api/scan")
+        assert payload["state"] == "stopped"
+        assert payload["files_processed"] >= 1
+        assert payload["error"] is None
+
+
+def _assert_secret_absent(output: Path) -> None:
+    for path in output.rglob("*"):
+        if path.is_file():
+            assert SECRET.encode() not in path.read_bytes()

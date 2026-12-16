@@ -360,8 +360,17 @@ def blocked_delete(record, payload: dict) -> bool:
     return bool(payload.get("uncertainties"))
 
 
-def classify_records(db, config: ClassifierConfig, client: ChatClient, *, output: Path | None = None) -> Path | None:
+def classify_records(
+    db,
+    config: ClassifierConfig,
+    client: ChatClient,
+    *,
+    output: Path | None = None,
+    on_progress=None,
+) -> Path | None:
     """Classify pending files. Manual-review formats never call the model and never get list 2."""
+    if on_progress is not None:
+        on_progress()
     records = list(db.iter_files())
     siblings = sibling_summaries(records)
     for rec in records:
@@ -370,9 +379,13 @@ def classify_records(db, config: ClassifierConfig, client: ChatClient, *, output
         apply_manual_review(rec)
         db.upsert_file(rec)
     pending = [rec for rec in records if _needs_model(rec, config)]
-    uncertain = _run_pass(db, pending, config, client, siblings, pass_no=1, model=config.model_pass1)
+    uncertain = _run_pass(
+        db, pending, config, client, siblings, pass_no=1, model=config.model_pass1, on_progress=on_progress
+    )
     if uncertain:
-        _run_pass(db, uncertain, config, client, siblings, pass_no=2, model=config.model_pass2)
+        _run_pass(
+            db, uncertain, config, client, siblings, pass_no=2, model=config.model_pass2, on_progress=on_progress
+        )
     for rec in db.iter_files():
         if not rec.is_dir and is_manual_review(rec.ext, rec.magic_type):
             apply_manual_review(rec)
@@ -406,7 +419,7 @@ def _already_complete(rec, config: ClassifierConfig) -> bool:
     return not rec.quick_hash or ai.get("quick_hash") == rec.quick_hash
 
 
-def _run_pass(db, records, config, client, siblings, *, pass_no: int, model: str) -> list:
+def _run_pass(db, records, config, client, siblings, *, pass_no: int, model: str, on_progress=None) -> list:
     """Return files that still need the other pass. Unreachable stops this pass."""
     uncertain: list = []
     queue = []
@@ -423,6 +436,8 @@ def _run_pass(db, records, config, client, siblings, *, pass_no: int, model: str
             queue.append(rec)
     batches = list(_chunks(queue, config.batch_size))
     for index, batch in enumerate(batches):
+        if on_progress is not None:
+            on_progress()
         parsed = _ask(batch, model, pass_no, config, client, siblings)
         if parsed is None:
             for rec in batch:

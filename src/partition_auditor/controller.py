@@ -9,6 +9,8 @@ from __future__ import annotations
 import os
 import signal
 import sqlite3
+import threading
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -31,6 +33,120 @@ Collector = PosixMetadataCollector | WindowsMetadataCollector
 
 class ScanDatabaseError(ValueError):
     """The output database belongs to a different source."""
+
+
+class ScanControl:
+    """Cooperative pause and stop, checked between committed records and phases.
+
+    Stop raises KeyboardInterrupt so the scan records the same interrupted,
+    resumable state as Ctrl+C. Pause blocks the worker until continue or stop.
+    The control object only touches memory. It never writes to the source.
+    """
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._pause = False
+        self._stop = False
+        self._blocked = False
+        self._finished = False
+        self.phase: str | None = None
+        self.phases: list[str] = []
+        self.files_processed = 0
+        self.errors = 0
+        self.error_samples: list[dict[str, str]] = []
+        self.current_path: str | None = None
+
+    def prime(self, *, files: int, errors: int) -> None:
+        with self._cond:
+            self.files_processed = files
+            self.errors = errors
+
+    def pause_requested(self) -> bool:
+        with self._cond:
+            return self._pause
+
+    def stop_requested(self) -> bool:
+        with self._cond:
+            return self._stop
+
+    def request_pause(self) -> bool:
+        with self._cond:
+            if self._finished or self._stop:
+                return False
+            self._pause = True
+            self._cond.notify_all()
+            return True
+
+    def request_continue(self) -> bool:
+        with self._cond:
+            if not self._pause:
+                return False
+            self._pause = False
+            self._blocked = False
+            self._cond.notify_all()
+            return True
+
+    def request_stop(self) -> bool:
+        with self._cond:
+            if self._finished:
+                return False
+            self._stop = True
+            self._pause = False
+            self._cond.notify_all()
+            return True
+
+    def wait_until_blocked(self, timeout: float | None = None) -> bool:
+        with self._cond:
+            deadline = None if timeout is None else time.monotonic() + timeout
+            while not self._blocked and not self._finished and not self._stop:
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    return False
+                self._cond.wait(remaining)
+            return self._blocked
+
+    def finish(self) -> None:
+        with self._cond:
+            self._finished = True
+            self._blocked = False
+            self._cond.notify_all()
+
+    def checkpoint(self, phase: str, record=None, *, count_error: bool = True) -> None:
+        """Record progress, then pause or stop at this safe point."""
+        with self._cond:
+            if phase != self.phase:
+                self.phase = phase
+                self.phases.append(phase)
+            if record is not None:
+                self.current_path = record.path
+                if not record.is_dir:
+                    self.files_processed += 1
+                if count_error and record.scan_error:
+                    self.errors += 1
+                    if len(self.error_samples) < 20:
+                        self.error_samples.append({"path": record.path, "error": record.scan_error})
+            while self._pause and not self._stop:
+                self._blocked = True
+                self._cond.notify_all()
+                self._cond.wait()
+            self._blocked = False
+            if self._stop:
+                self._cond.notify_all()
+                raise KeyboardInterrupt
+
+    def snapshot(self) -> dict:
+        with self._cond:
+            return {
+                "phase": self.phase,
+                "phases": list(self.phases),
+                "files_processed": self.files_processed,
+                "errors": self.errors,
+                "error_samples": [dict(item) for item in self.error_samples],
+                "current_path": self.current_path,
+                "blocked": self._blocked,
+                "pause_requested": self._pause,
+                "stop_requested": self._stop,
+            }
 
 
 @dataclass(frozen=True)
@@ -57,6 +173,7 @@ def run_scan(
     ai_config: ClassifierConfig | None = None,
     ai_client=None,
     on_record=None,
+    control: ScanControl | None = None,
 ) -> ScanSummary:
     """Inventory `source` and write the database and reports under `output` only."""
     if sha256_mode not in {"all", "lists"}:
@@ -75,8 +192,7 @@ def run_scan(
         raise ScanDatabaseError(
             f"output database cannot be opened ({exc}). It may be corrupt, locked, or the output disk may be full."
         ) from exc
-    previous_term = signal.getsignal(signal.SIGTERM)
-    signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
+    previous_term = _capture_term_handler()
     try:
         try:
             existing = db.get_meta("source_real")
@@ -91,6 +207,12 @@ def run_scan(
             if db.get_meta("scan_started") is None:
                 db.set_meta("scan_started", _now())
             skip = {rec.path for rec in db.iter_files()} if resume else set()
+            if control is not None:
+                if resume:
+                    control.prime(files=db.count("is_dir = 0"), errors=db.count("scan_error IS NOT NULL"))
+                else:
+                    control.prime(files=0, errors=0)
+                control.checkpoint("inventory")
             for rec in iter_records(
                 source_abs,
                 collector=collector,
@@ -101,19 +223,38 @@ def run_scan(
                 if on_record is not None:
                     on_record(rec)
                 db.upsert_file(rec)
-            enrich_content(db, output_path)
+                if control is not None:
+                    control.checkpoint("inventory", rec, count_error=rec.path not in skip)
+            _checkpoint(control, "content")
+            enrich_content(
+                db,
+                output_path,
+                on_item=None if control is None else (lambda _rec: control.checkpoint("content")),
+            )
+            _checkpoint(control, "installation")
             write_installation(db, output_path)
+            _checkpoint(control, "manual_review")
             _apply_manual_review(db)
             if enable_ai:
+                _checkpoint(control, "classification")
                 config = ai_config or ClassifierConfig()
-                classify_records(db, config, ai_client or UrllibChatClient(config), output=output_path)
+                classify_records(
+                    db,
+                    config,
+                    ai_client or UrllibChatClient(config),
+                    output=output_path,
+                    on_progress=None if control is None else (lambda: control.checkpoint("classification")),
+                )
+                _checkpoint(control, "manual_review")
                 _apply_manual_review(db)
+            _checkpoint(control, "decisions")
             records = list(db.iter_files())
             locations = [row["install_location"] for row in db.list_installed_apps() if row["install_location"]]
             decide_all(records, DecisionContext(rules=load_rules(), install_locations=locations))
             for rec in records:
                 if not rec.is_dir:
                     db.upsert_file(rec)
+            _checkpoint(control, "reports")
             write_decision_reports(records, output_path, source=source_abs, rules_note="rules/*.yaml")
             csv_path, md_path, _log_path = write_inventory(db, output_path, source=source_abs, status="complete")
             db.set_meta("scan_status", "complete")
@@ -136,8 +277,11 @@ def run_scan(
             _mark_interrupted(db, output_path, source_abs)
             raise
     finally:
-        signal.signal(signal.SIGTERM, previous_term)
+        if previous_term is not _NO_SIGNAL:
+            signal.signal(signal.SIGTERM, previous_term)
         db.close()
+        if control is not None:
+            control.finish()
 
     return ScanSummary(
         source=source_abs,
@@ -149,6 +293,28 @@ def run_scan(
         csv_path=str(csv_path),
         markdown_path=str(md_path),
     )
+
+
+_NO_SIGNAL = object()
+
+
+def _capture_term_handler():
+    """Install the SIGTERM handler on the main thread only.
+
+    signal.signal cannot be called from the UI worker that runs a scan. A scan
+    started from the browser stops through ScanControl instead. The CLI scan
+    still runs on the main thread and keeps the Ctrl+C / SIGTERM behaviour.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        return _NO_SIGNAL
+    previous = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
+    return previous
+
+
+def _checkpoint(control: ScanControl | None, phase: str) -> None:
+    if control is not None:
+        control.checkpoint(phase)
 
 
 def _raise_keyboard_interrupt(signum, frame) -> None:
