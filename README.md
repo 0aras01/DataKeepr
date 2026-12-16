@@ -47,6 +47,35 @@ partition-auditor ui --out E:\audit --port 8765
 ```
 
 The browser opens at `http://127.0.0.1:8765/`. List 1 (KEEP/REVIEW) is shown first. Filter by verdict, category, pool, path, extension, and size, or switch to the near-threshold set and the other lists. Select files, a whole folder, or everything currently filtered. Choose a destination that is not inside the scanned partition. Copies keep the relative path and timestamps, and each file is checked with SHA-256. Run the copy again to skip files that are already identical. Progress is shown on the page. The log is `E:\audit\copy_log.csv` and `E:\audit\copy_manifest.json`. Files that could not be copied are listed there with the error.
+## Running on Windows 11
+
+Do a dry run on a small folder before the old Windows partition. The program only reads that folder. All reports go to a different disk.
+
+```text
+uv venv --python 3.12 .venv
+.venv\Scripts\activate
+uv pip install -e ".[dev]"
+partition-auditor scan C:\Temp\audit-sample --out E:\audit-sample --no-ai
+```
+
+Open `E:\audit-sample\report.html`. Check that List 1 contains the personal files you expect and that List 2 does not. When that looks right, scan the real partition. Point `--out` at a disk that is not the one being scanned, and leave enough free space for the database and reports.
+
+```text
+partition-auditor scan D:\ --out E:\audit --base-url http://127.0.0.1:8888/v1 --model qwen3-4b --model-pass2 qwen3-8b
+```
+
+Ctrl+C or closing the window stops the run and marks it interrupted. Start the same command again to resume: files already stored are not read a second time, and the finished database matches a run that was not stopped. `kill -9` cannot flush the last file, but the next resume still continues from the last committed record. If `E:\audit\database\file_audit.sqlite` is corrupt or locked, or the output disk is full, the scan stops with an error and does not change `D:\`.
+
+A larger synthetic benchmark is opt-in and is not part of the normal test run:
+
+```text
+set PARTITION_AUDITOR_SCALE_FILES=100000
+.venv\Scripts\python -m pytest tests/test_scale.py -q
+```
+
+## Tests
+
+OCR and video metadata are optional. Install [Tesseract](https://github.com/UB-Mannheim/tesseract/wiki) on Windows with the Polish and English language data, put `tesseract.exe` on `PATH`, then `uv pip install -e ".[ocr]"`. Install FFmpeg the same way if you want `ffprobe` duration and codec info. When either program is missing, the scan still finishes and `extraction.md` says so. Model selection and `list-models` belong to a later stage.
 
 ## Tests
 

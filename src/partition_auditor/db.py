@@ -82,11 +82,15 @@ class Database:
     # -- lifecycle -------------------------------------------------------------------
     def open(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(self.path, isolation_level=None)  # autocommit; explicit txns below
+        self._conn = sqlite3.connect(self.path, isolation_level=None, timeout=2.0)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
-        self._conn.executescript(_SCHEMA)
+        try:
+            self._conn.executescript(_SCHEMA)
+        except sqlite3.DatabaseError:
+            self.close()
+            raise
 
     def close(self) -> None:
         if self._conn is not None:
@@ -105,6 +109,15 @@ class Database:
         if self._conn is None:
             raise RuntimeError("database not opened")
         return self._conn
+
+    def rollback_open_transaction(self) -> None:
+        """Drop a transaction left open by an interrupt. Safe to call when none is open."""
+        if self._conn is None:
+            return
+        try:
+            self._conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
 
     def journal_mode(self) -> str:
         return str(self.conn.execute("PRAGMA journal_mode").fetchone()[0])
@@ -135,8 +148,11 @@ class Database:
                         (rowid, r.path, r.name, r.content_sample or "", r.summary or ""),
                     )
             conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
+        except BaseException:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
             raise
 
     def get_file(self, path: str) -> FileRecord | None:
