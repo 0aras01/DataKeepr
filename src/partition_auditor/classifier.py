@@ -858,6 +858,10 @@ def _write_report(db, output: Path) -> Path:
         "| Path | Verdict | List | Confidence | Reason |",
         "| --- | --- | --- | --- | --- |",
     ]
+    judged = db.get_meta("folders_judged")
+    if judged is not None:
+        with_role = db.get_meta("folders_with_role") or "0"
+        lines[4:4] = [f"Folder pass: {with_role} of {judged} folders got a role; the rest have no folder context.", ""]
     for rec in db.iter_files():
         if rec.is_dir or rec.verdict is None:
             continue

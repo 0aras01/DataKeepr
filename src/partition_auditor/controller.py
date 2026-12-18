@@ -21,7 +21,8 @@ from . import __version__
 from .classifier import ClassifierConfig, UrllibChatClient, check_endpoint, classify_records
 from .content import enrich_content
 from .db import Database
-from .engine import DecisionContext, decide_all, load_rules
+from .engine import DecisionContext, decide_all, decided_without_model, load_rules
+from .folders import run_folder_pass
 from .installation import write_installation
 from .inventory import write_inventory, write_inventory_status
 from .manual_review import apply_manual_review, is_manual_review
@@ -419,7 +420,30 @@ def run_scan(
             t0 = time.perf_counter()
             _checkpoint(control, "installation")
             write_installation(db, output_path)
+            locations = [row["install_location"] for row in db.list_installed_apps() if row["install_location"]]
             timings["installation"] = time.perf_counter() - t0
+
+            skip: set[str] = set()
+            if enable_ai and mode == "full":
+                # FINAL_PLAN §2: files the engine decides by rule never reach the model.
+                skip = decided_without_model(
+                    list(db.iter_files()), DecisionContext(rules=load_rules(), install_locations=locations)
+                )
+                _log_phase(log, "folders")
+                t0 = time.perf_counter()
+                _checkpoint(control, "folders")
+                with_role, judged = run_folder_pass(
+                    db,
+                    config,
+                    client,
+                    skip_paths=skip,
+                    on_progress=(
+                        None if control is None and log is None else _classify_progress(control, log, "folders")
+                    ),
+                )
+                db.set_meta("folders_judged", str(judged))
+                db.set_meta("folders_with_role", str(with_role))
+                timings["folders"] = time.perf_counter() - t0
 
             _log_phase(log, "classify")
             t0 = time.perf_counter()
@@ -433,6 +457,7 @@ def run_scan(
                     client,
                     output=output_path,
                     on_progress=None if control is None and log is None else _classify_progress(control, log),
+                    skip_paths=skip,
                 )
                 _checkpoint(control, "manual_review")
                 _apply_manual_review(db)
@@ -442,7 +467,6 @@ def run_scan(
             t0 = time.perf_counter()
             _checkpoint(control, "decisions")
             records = list(db.iter_files())
-            locations = [row["install_location"] for row in db.list_installed_apps() if row["install_location"]]
             decide_all(records, DecisionContext(rules=load_rules(), install_locations=locations))
             _upsert_batches(db, [rec for rec in records if not rec.is_dir])
             timings["decide"] = time.perf_counter() - t0
@@ -549,12 +573,12 @@ def _enrich_progress(control: ScanControl | None, log: ConsoleLog | None, total:
     return progress
 
 
-def _classify_progress(control: ScanControl | None, log: ConsoleLog | None):
+def _classify_progress(control: ScanControl | None, log: ConsoleLog | None, phase: str = "classification"):
     """Model batches report `(done, total)` for the pass that is running."""
 
     def progress(done: int, total: int) -> None:
         if control is not None:
-            control.checkpoint("classification")
+            control.checkpoint(phase)
             control.set_phase_progress(done, total)
         if log is not None:
             log.tick(files=done, errors=0, total=total)

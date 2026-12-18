@@ -136,3 +136,43 @@ def test_folder_pass_raises_when_the_endpoint_stops_answering(tmp_path: Path):
     with pytest.raises(LLMUnreachable, match="folder pass"):
         run_folder_pass(db, ClassifierConfig(max_retries=1, retry_backoff=0), Down())
     db.close()
+
+
+def test_scan_runs_the_folder_pass_first_and_files_carry_the_role(tmp_path: Path):
+    from partition_auditor.controller import run_scan
+    from tests.test_classifier import _payload
+
+    source = tmp_path / "part"
+    (source / "Photos").mkdir(parents=True)
+    (source / "Photos" / "trip.dat").write_bytes(b"\x00\x01raw")
+    kinds: list[str] = []
+
+    class Client:
+        def complete(self, *, model, messages, timeout):
+            body = json.loads(messages[1]["content"])
+            if "folders" in body:
+                kinds.append("folders")
+                results = [
+                    {"path": item["path"], "role": "user_content", "what": "trip notes", "unique": []}
+                    for item in body["folders"]
+                ]
+            else:
+                kinds.append("files")
+                results = [
+                    _payload(item["path"], verdict="DELETE", confidence=0.99, category="cache")
+                    for item in body["files"]
+                ]
+            return json.dumps({"results": results})
+
+    config = ClassifierConfig(max_retries=0, retry_backoff=0)
+    run_scan(source, tmp_path / "out", enable_ai=True, ai_client=Client(), ai_config=config)
+    assert kinds[0] == "folders"
+    assert "files" in kinds
+    with Database(tmp_path / "out" / "database" / "file_audit.sqlite") as db:
+        rec = next(r for r in db.iter_files() if r.name == "trip.dat")
+        assert db.get_meta("folders_judged") == "1"
+    assert rec.evidence["folder_role"]["role"] == "user_content"
+    assert rec.list_ == "1"
+    assert any("folder holds user content (trip notes)" in reason for reason in rec.reasons)
+    report = (tmp_path / "out" / "classification.md").read_text(encoding="utf-8")
+    assert "Folder pass: 1 of 1 folders got a role" in report
