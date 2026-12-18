@@ -1,9 +1,13 @@
 """Folder pass (Docs/superpowers/specs/2026-12-18-folder-pass-design.md). No network."""
 
+import json
 from pathlib import Path
 
+import pytest
+
+from partition_auditor.classifier import ClassifierConfig, LLMRequestRejected, LLMUnreachable
 from partition_auditor.db import Database
-from partition_auditor.folders import folder_inputs, validate_folder_answer
+from partition_auditor.folders import folder_inputs, run_folder_pass, validate_folder_answer
 from partition_auditor.models import make_record
 
 
@@ -48,3 +52,87 @@ def test_folder_answer_validation():
     assert validate_folder_answer({"path": "D:\\other", "role": "mixed"}, "D:\\g") is None
     assert validate_folder_answer({"path": "D:\\g", "role": "personal"}, "D:\\g") is None
     assert validate_folder_answer(["not", "a", "dict"], "D:\\g") is None
+
+
+class FolderClient:
+    """Answers every folder with the same role."""
+
+    def __init__(self, *, role: str = "user_content", unique=()) -> None:
+        self.role = role
+        self.unique = list(unique)
+        self.calls: list[str] = []
+
+    def complete(self, *, model, messages, timeout):
+        self.calls.append(model)
+        folders = json.loads(messages[1]["content"])["folders"]
+        results = [
+            {"path": item["path"], "role": self.role, "what": "trip photos", "unique": self.unique}
+            for item in folders
+        ]
+        return json.dumps({"results": results})
+
+
+def test_folder_pass_stores_roles_and_reuses_the_cache(tmp_path: Path):
+    photo = _rec("Trip/IMG_1.dat", size=5)
+    deep = _rec("Trip/raw/x.dat", size=5)
+    raw = _rec("Trip/raw", is_dir=True)
+    db = _db(tmp_path, photo, deep, raw)
+    client = FolderClient(unique=["IMG_1.dat"])
+    config = ClassifierConfig(model_pass2="strong", max_retries=0, retry_backoff=0)
+    assert run_folder_pass(db, config, client) == (2, 2)
+    assert client.calls == ["strong"]  # both folders fit in one request
+    stored = db.get_file(photo.path)
+    assert stored.evidence["folder_role"] == {"role": "user_content", "what": "trip photos", "named_unique": True}
+    inner = db.get_file(deep.path)
+    assert inner.evidence["folder_role"]["named_unique"] is False
+    assert inner.evidence["ancestor_roles"] == [{"path": "D:\\Trip", "role": "user_content", "what": "trip photos"}]
+    assert run_folder_pass(db, config, client) == (2, 2)
+    assert client.calls == ["strong"]  # unchanged folders come from the cache
+    db.close()
+
+
+def test_skipped_files_do_not_make_their_folder_judged(tmp_path: Path):
+    system = _rec("Windows/edb.log")
+    db = _db(tmp_path, system)
+    client = FolderClient()
+    assert run_folder_pass(db, ClassifierConfig(), client, skip_paths={system.path}) == (0, 0)
+    assert client.calls == []
+    db.close()
+
+
+def test_unusable_or_refused_folder_answers_leave_no_role(tmp_path: Path):
+    first = _rec("A/x.dat")
+    second = _rec("B/y.dat")
+    db = _db(tmp_path, first, second)
+
+    class Client:
+        def __init__(self) -> None:
+            self.sizes: list[int] = []
+
+        def complete(self, *, model, messages, timeout):
+            folders = json.loads(messages[1]["content"])["folders"]
+            self.sizes.append(len(folders))
+            if len(folders) > 1:
+                raise LLMRequestRejected("HTTP Error 400: context too long")
+            if folders[0]["path"] == "D:\\A":
+                raise LLMRequestRejected("HTTP Error 400: still too long")
+            return json.dumps({"results": [{"path": "D:\\B", "role": "nonsense"}]})
+
+    client = Client()
+    assert run_folder_pass(db, ClassifierConfig(max_retries=0, retry_backoff=0), client) == (0, 2)
+    assert client.sizes == [2, 1, 1]
+    assert "folder_role" not in db.get_file(first.path).evidence
+    assert "folder_role" not in db.get_file(second.path).evidence
+    db.close()
+
+
+def test_folder_pass_raises_when_the_endpoint_stops_answering(tmp_path: Path):
+    db = _db(tmp_path, _rec("A/x.dat"))
+
+    class Down:
+        def complete(self, *, model, messages, timeout):
+            raise LLMUnreachable("connection refused")
+
+    with pytest.raises(LLMUnreachable, match="folder pass"):
+        run_folder_pass(db, ClassifierConfig(max_retries=1, retry_backoff=0), Down())
+    db.close()

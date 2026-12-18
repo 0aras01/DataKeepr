@@ -6,13 +6,25 @@ The role is context for every file in the folder and a brake on model DELETEs
 
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from collections import Counter
 
+from .classifier import (
+    ClassifierConfig,
+    LLMRequestRejected,
+    LLMTimeout,
+    LLMUnreachable,
+    parse_results,
+    wants_model,
+)
+
 ROLES = frozenset({"user_content", "reproducible", "mixed", "unknown"})
 MAX_FILES = 150
 MAX_SUBFOLDERS = 50
+FOLDERS_PER_REQUEST = 5
+_CACHE_PREFIX = "folder:"
 
 _SYSTEM = (
     "You describe folders on an old Windows disk for Partition Auditor. The owner wants to rescue "
@@ -94,3 +106,144 @@ def folder_messages(items: list[dict]) -> list[dict[str, str]]:
         {"role": "system", "content": _SYSTEM},
         {"role": "user", "content": json.dumps({"folders": items}, ensure_ascii=False)},
     ]
+
+
+def run_folder_pass(
+    db,
+    config: ClassifierConfig,
+    client,
+    *,
+    skip_paths: frozenset[str] | set[str] = frozenset(),
+    on_progress=None,
+) -> tuple[int, int]:
+    """Judge every folder that directly holds a file going to the model, then store each
+    file's folder role in its evidence. Returns (folders with a role, folders judged).
+
+    Raises LLMUnreachable when the endpoint stops answering; a rerun resumes from the cache.
+    """
+    records = list(db.iter_files())
+    wanted: dict[str, str] = {}
+    for rec in records:
+        if rec.path not in skip_paths and wants_model(rec):
+            folder_path = rec.path[: len(rec.path) - len(rec.name)].rstrip("\\/")
+            wanted.setdefault(folder_of(rec.rel_path), folder_path)
+    inputs = folder_inputs(records, wanted)
+    model = config.model_pass2
+    roles: dict[str, dict] = {}
+    queue: list[tuple[str, dict, str]] = []
+    for rel, item in inputs.items():
+        digest = hashlib.sha1(json.dumps(item, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+        key = _CACHE_PREFIX + digest
+        cached = db.get_ai_cache(key, model, config.prompt_version)
+        if isinstance(cached, dict):
+            roles[rel] = cached
+        else:
+            queue.append((rel, item, key))
+    total = len(inputs)
+    done = len(roles)
+    if on_progress is not None:
+        on_progress(done, total)
+    for start in range(0, len(queue), FOLDERS_PER_REQUEST):
+        chunk = queue[start : start + FOLDERS_PER_REQUEST]
+        answers = _ask([item for _, item, _ in chunk], model, config, client)
+        if answers is None:
+            raise LLMUnreachable(
+                f"model endpoint did not answer during the folder pass (model {model}); "
+                f"{total - done} of {total} folders are left — run the scan again to resume, "
+                "or rerun with --no-ai to scan without AI."
+            )
+        for rel, item, key in chunk:
+            role = answers.get(item["path"])
+            if role is not None:
+                roles[rel] = role
+                db.put_ai_cache(key, model, config.prompt_version, role)
+        done += len(chunk)
+        if on_progress is not None:
+            on_progress(done, total)
+    db.upsert_files(attach_roles(records, roles))
+    return len(roles), total
+
+
+def _ask(items: list[dict], model: str, config: ClassifierConfig, client) -> dict[str, dict] | None:
+    """Folder path -> role. None = the endpoint stopped answering.
+
+    A refused or timed-out request is split into single folders; a single folder the
+    server still refuses gets no role, one that still times out counts as unreachable
+    (the same rules as the file passes).
+    """
+    messages = folder_messages(items)
+    roles: dict[str, dict] = {}
+    attempts = config.max_retries + 1
+    for attempt in range(attempts):
+        try:
+            text = client.complete(model=model, messages=messages, timeout=config.timeout)
+        except (LLMRequestRejected, LLMTimeout) as exc:
+            if len(items) > 1:
+                return _ask_each(items, model, config, client)
+            return None if isinstance(exc, LLMTimeout) else {}
+        except LLMUnreachable:
+            if attempt + 1 >= attempts:
+                return None
+            if config.retry_backoff > 0:
+                time.sleep(config.retry_backoff * (2**attempt))
+            continue
+        parsed, error = parse_results(text)
+        if error:
+            continue
+        for item in items:
+            role = validate_folder_answer(parsed.get(item["path"]), item["path"])
+            if role is not None:
+                roles[item["path"]] = role
+        if len(roles) == len(items):
+            break
+    return roles
+
+
+def _ask_each(items: list[dict], model: str, config: ClassifierConfig, client) -> dict[str, dict] | None:
+    merged: dict[str, dict] = {}
+    for item in items:
+        sub = _ask([item], model, config, client)
+        if sub is None:
+            return None
+        merged.update(sub)
+    return merged
+
+
+def attach_roles(records, roles: dict[str, dict]) -> list:
+    """Store each file's folder role and up to two ancestor roles in its evidence.
+
+    Returns the records whose evidence changed (a folder without a role clears it).
+    """
+    changed = []
+    for rec in records:
+        if rec.is_dir:
+            continue
+        folder = folder_of(rec.rel_path)
+        role = roles.get(folder)
+        own = None
+        if role is not None:
+            own = {"role": role["role"], "what": role["what"], "named_unique": rec.name.casefold() in role["unique"]}
+        ancestors = [
+            {"path": roles[up]["path"], "role": roles[up]["role"], "what": roles[up]["what"]}
+            for up in _ancestors(folder)
+            if up in roles
+        ][:2]
+        if (rec.evidence.get("folder_role"), rec.evidence.get("ancestor_roles")) == (own, ancestors or None):
+            continue
+        _set(rec.evidence, "folder_role", own)
+        _set(rec.evidence, "ancestor_roles", ancestors or None)
+        changed.append(rec)
+    return changed
+
+
+def _ancestors(folder: str):
+    while folder:
+        folder = folder_of(folder)
+        yield folder
+
+
+def _set(evidence: dict, key: str, value) -> None:
+    if value is None:
+        evidence.pop(key, None)
+    else:
+        evidence[key] = value
