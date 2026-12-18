@@ -921,3 +921,17 @@ def test_files_the_engine_decides_without_the_model_are_not_sent(tmp_path: Path)
     sent = json.loads(client.calls[0]["messages"][1]["content"])["files"]
     assert [item["path"] for item in sent] == [note.path]
     db.close()
+
+
+def test_file_prompt_carries_the_folder_roles():
+    from partition_auditor.classifier import PROMPT_VERSION, build_messages
+
+    rec = make_record(path=r"D:\Trip\a.dat", rel_path="Trip/a.dat", name="a.dat", ext="dat", size=1)
+    rec.evidence["folder_role"] = {"role": "user_content", "what": "trip photos", "named_unique": True}
+    rec.evidence["ancestor_roles"] = [{"path": "D:\\", "role": "mixed", "what": "old system disk"}]
+    messages = build_messages([rec], pass_no=1, siblings={})
+    item = json.loads(messages[1]["content"])["files"][0]
+    assert item["folder_role"]["named_unique"] is True
+    assert item["ancestor_roles"][0]["role"] == "mixed"
+    assert "folder_role" in messages[0]["content"]
+    assert PROMPT_VERSION == 2

@@ -26,7 +26,7 @@ import yaml
 from .engine import reusable_reason
 from .manual_review import MANUAL_REVIEW_REASON, apply_manual_review, is_manual_review
 
-PROMPT_VERSION = 1
+PROMPT_VERSION = 2
 
 CATEGORIES = frozenset(
     {
@@ -478,6 +478,10 @@ def build_messages(records, *, pass_no: int, siblings: dict[str, str]) -> list[d
         "installed again (category system, cache or download) must not be KEEP. "
         "When a file is hard to classify, use the sibling_folder and parent_folder context "
         "and decide consistently with the neighbouring files. "
+        "folder_role describes the file's folder as a whole and ancestor_roles the folders above it: "
+        "use them to tell the owner's unique data from content that can be installed, downloaded or "
+        "built again, but judge this file on its own evidence. named_unique means the folder review "
+        "named this file as unique user data. "
         "Files in a Downloads folder can still be personal or unique — look for personal "
         "signals before proposing DELETE, and use REVIEW when unsure. "
         "contains_personal_data, contains_financial_or_legal_information or contains_unique_user_content "
@@ -521,6 +525,8 @@ def _file_context(rec, siblings: dict[str, str]) -> dict[str, Any]:
         },
         "sibling_folder": siblings.get(parent, ""),
         "parent_folder": siblings.get(grand, ""),
+        "folder_role": rec.evidence.get("folder_role"),
+        "ancestor_roles": rec.evidence.get("ancestor_roles") or [],
     }
 
 
