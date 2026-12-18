@@ -191,6 +191,26 @@ def decide_all(records: list[FileRecord], context: DecisionContext) -> None:
             rec.subcategory = rec.subcategory or "REVIEW_POSSIBLE_VALUE"
 
 
+def decided_without_model(records: list[FileRecord], context: DecisionContext) -> set[str]:
+    """Paths whose decision never reads the model's answer (FINAL_PLAN §2).
+
+    Mirrors the order in _decide_one: Register 3 and the recycle bin, then driver
+    packages (a model KEEP matters there, so they still go to the model), then pool A.
+    """
+    context.driver_packages = _recognise_driver_packages(records, context.rules)
+    return {rec.path for rec in records if not rec.is_dir and _ignores_model(rec, context)}
+
+
+def _ignores_model(rec: FileRecord, context: DecisionContext) -> bool:
+    if rec.scan_error or rec.is_reparse_point or rec.is_offline:
+        return True
+    if _under_name(_rel(rec), context.rules.recycle_bin):
+        return True
+    if _driver_package_for(rec, context) is not None:
+        return False
+    return _pool_a(rec, context)
+
+
 def list2_blockers(rec: FileRecord, rules: RuleSet) -> list[str]:
     """Conditions that forbid List 2. Empty means every safety check passed."""
     blockers: list[str] = []

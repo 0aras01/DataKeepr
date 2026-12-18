@@ -607,3 +607,13 @@ def test_scan_writes_the_three_reports_and_does_not_modify_the_source(tmp_path: 
     thumbs = list((out / "thumbnails").glob("*.jpg")) if (out / "thumbnails").exists() else []
     assert thumbs
     assert content_snapshot(source) == before_content
+
+
+def test_pool_a_files_are_decided_without_the_model():
+    from partition_auditor.engine import decided_without_model
+
+    system_log = _file("Windows/System32/catroot2/edb.log", owner_sid="S-1-5-18")
+    note = _file("Users/Jan/Desktop/notes.txt")
+    skip = decided_without_model([system_log, note], _ctx())
+    assert system_log.path in skip
+    assert note.path not in skip

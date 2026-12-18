@@ -904,3 +904,20 @@ def test_scan_with_ai_disabled_still_flags_a_rar(tmp_path: Path):
         assert note is not None
         assert note.list_ == "1"
         assert note.verdict == "REVIEW"
+
+
+def test_files_the_engine_decides_without_the_model_are_not_sent(tmp_path: Path):
+    system = make_record(
+        path=r"D:\Windows\System32\catroot2\edb.log",
+        rel_path="Windows/System32/catroot2/edb.log",
+        name="edb.log",
+        ext="log",
+        size=4,
+    )
+    note = make_record(path=r"D:\notes.txt", rel_path="notes.txt", name="notes.txt", ext="txt", size=4)
+    db = _store(tmp_path, system, note)
+    client = FakeClient([_response([_payload(note.path, confidence=0.97)])])
+    classify_records(db, ClassifierConfig(pass1_keep=0.85), client, output=tmp_path, skip_paths={system.path})
+    sent = json.loads(client.calls[0]["messages"][1]["content"])["files"]
+    assert [item["path"] for item in sent] == [note.path]
+    db.close()

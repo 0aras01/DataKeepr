@@ -568,8 +568,10 @@ def classify_records(
     *,
     output: Path | None = None,
     on_progress=None,
+    skip_paths: frozenset[str] | set[str] = frozenset(),
 ) -> Path | None:
     """Classify pending files. Manual-review formats never call the model and never get list 2.
+    `skip_paths` are files the engine decides by rule; they are never sent to the model.
 
     `on_progress(done, total)` is called at the start and after each model batch
     with the number of files finished in the pass that is running.
@@ -583,7 +585,7 @@ def classify_records(
             continue
         apply_manual_review(rec)
         db.upsert_file(rec)
-    pending = [rec for rec in records if _needs_model(rec, config)]
+    pending = [rec for rec in records if rec.path not in skip_paths and _needs_model(rec, config)]
     uncertain = _run_pass(
         db, pending, config, client, siblings, pass_no=1, model=config.model_pass1, on_progress=on_progress
     )
@@ -603,16 +605,19 @@ def classify_records(
     return _write_report(db, output)
 
 
-def _needs_model(rec, config: ClassifierConfig) -> bool:
+def wants_model(rec) -> bool:
+    """Files the model is asked about at all, before checking for a finished answer."""
     if rec.is_dir or rec.is_reparse_point:
         return False
     if rec.scan_error in _SKIP_AI_ERRORS:
         return False
     if rec.magic_type in {"pe", "elf"} or rec.ext in {"exe", "dll", "sys"}:
         return False
-    if is_manual_review(rec.ext, rec.magic_type):
-        return False
-    return not _already_complete(rec, config)
+    return not is_manual_review(rec.ext, rec.magic_type)
+
+
+def _needs_model(rec, config: ClassifierConfig) -> bool:
+    return wants_model(rec) and not _already_complete(rec, config)
 
 
 def _already_complete(rec, config: ClassifierConfig) -> bool:
