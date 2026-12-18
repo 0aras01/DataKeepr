@@ -18,18 +18,18 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from . import __version__
-from .classifier import ClassifierConfig, UrllibChatClient, classify_records
+from .classifier import ClassifierConfig, UrllibChatClient, check_endpoint, classify_records
 from .content import enrich_content
 from .db import Database
 from .engine import DecisionContext, decide_all, load_rules
 from .installation import write_installation
-from .inventory import write_inventory
+from .inventory import write_inventory, write_inventory_status
 from .manual_review import apply_manual_review, is_manual_review
 from .models import FileRecord
 from .ntfs import PosixMetadataCollector, WindowsMetadataCollector
 from .report import write_decision_reports
 from .safety import assert_output_outside_source
-from .scanner import iter_records
+from .scanner import count_files, iter_records
 from .walk_policy import WalkPolicy, default_walk_policy
 
 Collector = PosixMetadataCollector | WindowsMetadataCollector
@@ -69,21 +69,37 @@ class ConsoleLog:
             self._phase_started = time.monotonic()
             self._last = self._phase_started
             self._total = total
-            print(f"phase {name}", file=self._stream, flush=True)
+            suffix = f" files={total}" if total is not None else ""
+            print(f"phase {name}{suffix}", file=self._stream, flush=True)
 
-    def tick(self, *, files: int, errors: int, path: str | None = None) -> None:
+    def total(self, files: int) -> None:
+        """Print the counted size of the source before the walk starts."""
+        self.line(f"source files={files}")
+
+    def tick(
+        self,
+        *,
+        files: int,
+        errors: int,
+        path: str | None = None,
+        total: int | None = None,
+    ) -> None:
         now = time.monotonic()
         with self._lock:
             if now - self._last < self._interval:
                 return
             self._last = now
+            if total is not None:
+                self._total = total
             elapsed = max(now - self._phase_started, 1e-9)
             rate = files / elapsed
             eta = _eta(files, self._total, rate)
             where = f"  {_short_path(path)}" if path else ""
             phase = self._phase or "scan"
+            bar = _progress_bar(files, self._total)
+            counted = f"{files}/{self._total}" if self._total else str(files)
             print(
-                f"{phase}  {files} files  {errors} errors  {rate:.1f}/s  {elapsed:.0f}s{eta}{where}",
+                f"{phase}  {bar}{counted} files  {errors} errors  {rate:.1f}/s  {elapsed:.0f}s{eta}{where}",
                 file=self._stream,
                 flush=True,
             )
@@ -113,6 +129,9 @@ class ScanControl:
         self.phase: str | None = None
         self.phases: list[str] = []
         self.files_processed = 0
+        self.files_total: int | None = None
+        self.phase_done = 0
+        self.phase_total: int | None = None
         self.errors = 0
         self.error_samples: list[dict[str, str]] = []
         self.current_path: str | None = None
@@ -121,6 +140,17 @@ class ScanControl:
         with self._cond:
             self.files_processed = files
             self.errors = errors
+
+    def set_total(self, files_total: int | None) -> None:
+        """Size of the source as counted before the walk."""
+        with self._cond:
+            self.files_total = files_total
+
+    def set_phase_progress(self, done: int, total: int | None) -> None:
+        """Units finished and expected within the current phase (content, classification)."""
+        with self._cond:
+            self.phase_done = done
+            self.phase_total = total
 
     def pause_requested(self) -> bool:
         with self._cond:
@@ -178,6 +208,8 @@ class ScanControl:
             if phase != self.phase:
                 self.phase = phase
                 self.phases.append(phase)
+                self.phase_done = 0
+                self.phase_total = None
             if record is not None:
                 self._note_locked(record, count_error=count_error)
             self._wait_locked()
@@ -208,10 +240,20 @@ class ScanControl:
 
     def snapshot(self) -> dict:
         with self._cond:
+            if self.phase == "inventory":
+                # The walk counts files as it goes; the total came from count_files().
+                phase_done = self.files_processed
+                phase_total = self.files_total
+            else:
+                phase_done = self.phase_done
+                phase_total = self.phase_total
             return {
                 "phase": self.phase,
                 "phases": list(self.phases),
                 "files_processed": self.files_processed,
+                "files_total": self.files_total,
+                "phase_done": phase_done,
+                "phase_total": phase_total,
                 "errors": self.errors,
                 "error_samples": [dict(item) for item in self.error_samples],
                 "current_path": self.current_path,
@@ -266,6 +308,11 @@ def run_scan(
     assert_output_outside_source(source, output)
     source_abs = os.path.abspath(source)
     source_real = str(Path(source).resolve())
+    config = ai_config or ClassifierConfig()
+    client = ai_client or UrllibChatClient(config)
+    if enable_ai and mode == "full" and ai_client is None:
+        # Fail fast: an unreachable model stops the scan before anything is written.
+        check_endpoint(config)
     output_path = Path(output)
     output_path.mkdir(parents=True, exist_ok=True)
     database_path = output_path / "database" / "file_audit.sqlite"
@@ -299,7 +346,6 @@ def run_scan(
                     control.prime(files=db.count("is_dir = 0"), errors=db.count("scan_error IS NOT NULL"))
                 else:
                     control.prime(files=0, errors=0)
-                control.checkpoint("inventory")
             if log is not None:
                 log.start(source=source_abs, output=str(output_path), mode=mode)
 
@@ -308,7 +354,19 @@ def run_scan(
             else:
                 effective_workers = max(1, int(io_workers))
 
-            _log_phase(log, "walk")
+            _log_phase(log, "count")
+            t0 = time.perf_counter()
+            _checkpoint(control, "counting")
+            files_total = count_files(source_abs, policy=policy)
+            db.set_meta("files_total", str(files_total))
+            if control is not None:
+                control.set_total(files_total)
+            if log is not None:
+                log.total(files_total)
+            timings["count"] = time.perf_counter() - t0
+
+            baseline = db.count("is_dir = 0") if resume else 0
+            _log_phase(log, "walk", total=files_total)
             t0 = time.perf_counter()
             deferred = _walk_into_db(
                 db,
@@ -324,6 +382,7 @@ def run_scan(
                 control=control,
                 io_workers=effective_workers,
                 log=log,
+                files_baseline=baseline,
             )
             timings["walk"] = time.perf_counter() - t0
             db.set_meta("content_deferred_files", str(deferred))
@@ -338,7 +397,7 @@ def run_scan(
                     output_path,
                     opener=open_binary,
                     on_item=None if control is None else (lambda _rec: control.checkpoint("content")),
-                    on_progress=None if log is None else _content_progress(log),
+                    on_progress=None if control is None and log is None else _enrich_progress(control, log, file_total),
                 )
                 timings["enrich"] = time.perf_counter() - t0
             else:
@@ -356,13 +415,12 @@ def run_scan(
             _apply_manual_review(db)
             if enable_ai and mode == "full":
                 _checkpoint(control, "classification")
-                config = ai_config or ClassifierConfig()
                 classify_records(
                     db,
                     config,
-                    ai_client or UrllibChatClient(config),
+                    client,
                     output=output_path,
-                    on_progress=None if control is None else (lambda: control.checkpoint("classification")),
+                    on_progress=None if control is None and log is None else _classify_progress(control, log),
                 )
                 _checkpoint(control, "manual_review")
                 _apply_manual_review(db)
@@ -459,19 +517,32 @@ def _checkpoint(control: ScanControl | None, phase: str) -> None:
         control.checkpoint(phase)
 
 
-def _content_progress(log: ConsoleLog):
-    """Count extracted files without forcing a per-file database commit."""
+def _enrich_progress(control: ScanControl | None, log: ConsoleLog | None, total: int):
+    """Per-record counter for the content phase, without committing per file."""
     seen = 0
-    errors = 0
 
     def progress(rec) -> None:
-        nonlocal seen, errors
+        nonlocal seen
         if rec.is_dir:
             return
         seen += 1
-        if rec.scan_error:
-            errors += 1
-        log.tick(files=seen, errors=errors, path=rec.path)
+        if control is not None:
+            control.set_phase_progress(seen, total)
+        if log is not None:
+            log.tick(files=seen, errors=0, path=rec.path)
+
+    return progress
+
+
+def _classify_progress(control: ScanControl | None, log: ConsoleLog | None):
+    """Model batches report `(done, total)` for the pass that is running."""
+
+    def progress(done: int, total: int) -> None:
+        if control is not None:
+            control.checkpoint("classification")
+            control.set_phase_progress(done, total)
+        if log is not None:
+            log.tick(files=done, errors=0, total=total)
 
     return progress
 
@@ -479,6 +550,16 @@ def _content_progress(log: ConsoleLog):
 def _log_phase(log: ConsoleLog | None, name: str, *, total: int | None = None) -> None:
     if log is not None:
         log.phase(name, total=total)
+
+
+def _progress_bar(done: int, total: int | None, width: int = 20) -> str:
+    """ASCII bar for the console. Empty when the total is unknown."""
+    if not total or total <= 0:
+        return ""
+    fraction = min(1.0, max(0.0, done / total))
+    filled = round(fraction * width)
+    percent = round(fraction * 100)
+    return f"[{'#' * filled}{'-' * (width - filled)}] {percent:3d}%  "
 
 
 def _eta(files: int, total: int | None, rate: float) -> str:
@@ -534,12 +615,17 @@ def _resume_skip(db: Database, *, resume: bool, mode: str, sha256_mode: str) -> 
 
 
 def _mark_interrupted(db: Database, output: Path, source: str) -> None:
-    db.rollback_open_transaction()
-    try:
-        db.set_meta("scan_status", "interrupted")
-        write_inventory(db, output, source=source, status="interrupted")
-    except (sqlite3.Error, OSError):
-        return
+    """Record the interrupt; a further Ctrl+C must not abort this bookkeeping."""
+    while True:
+        try:
+            db.rollback_open_transaction()
+            db.set_meta("scan_status", "interrupted")
+            write_inventory_status(db, output, source=source, status="interrupted")
+            return
+        except KeyboardInterrupt:
+            continue
+        except (sqlite3.Error, OSError):
+            return
 
 
 def _walk_into_db(
@@ -557,6 +643,7 @@ def _walk_into_db(
     control: ScanControl | None = None,
     io_workers: int = 1,
     log: ConsoleLog | None = None,
+    files_baseline: int = 0,
 ) -> int:
     """Return how many non-dir files deferred content opens.
 
@@ -604,7 +691,7 @@ def _walk_into_db(
             if rec.scan_error and rec.path not in skip_paths:
                 seen_errors += 1
             if log is not None:
-                log.tick(files=seen_files, errors=seen_errors, path=rec.path)
+                log.tick(files=files_baseline + seen_files, errors=seen_errors, path=rec.path)
         if control is not None:
             control.note_record(rec, count_error=rec.path not in skip_paths)
         hold = control is not None and (control.pause_requested() or control.stop_requested())

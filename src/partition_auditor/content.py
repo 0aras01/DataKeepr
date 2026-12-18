@@ -20,9 +20,11 @@ from pathlib import Path
 from typing import BinaryIO
 from xml.etree import ElementTree as ET
 
+from .authenticode import authenticode_status
 from .manual_review import MANUAL_REVIEW_REASON, is_manual_review
 from .readonly_io import connect_immutable
 from .scanner import open_read_only
+from .walk_policy import default_walk_policy, under_meta_only_dir
 
 SAMPLE_CHARS = 2048
 MAX_PDF_PAGES = 5
@@ -48,6 +50,7 @@ _TEXT_EXT = {
     "yml",
     "toml",
     "nfo",
+    "inf",
 }
 _OFFICE_EXT = {"docx", "xlsx", "pptx", "odt", "ods", "odp"}
 _IMAGE_EXT = {"jpg", "jpeg", "png", "gif", "tif", "tiff", "webp"}
@@ -216,23 +219,27 @@ def enrich_content(db, output: Path, *, opener: Callable[[str], BinaryIO] | None
             on_item(rec)
         if on_progress is not None:
             on_progress(rec)
-        if not _should_extract(rec):
-            continue
-        result = extract_file(
-            rec.path,
-            rel_path=rec.rel_path,
-            ext=rec.ext,
-            magic=rec.magic_type,
-            size=rec.size,
-            opener=opener,
-        )
-        rec.extraction_status = result.status
-        rec.content_sample = result.sample
-        rec.summary = result.summary
-        if result.language:
-            rec.language = result.language
-        rec.evidence.update(result.evidence)
-        batch.append(rec)
+        if _should_extract(rec):
+            result = extract_file(
+                rec.path,
+                rel_path=rec.rel_path,
+                ext=rec.ext,
+                magic=rec.magic_type,
+                size=rec.size,
+                opener=opener,
+            )
+            rec.extraction_status = result.status
+            rec.content_sample = result.sample
+            rec.summary = result.summary
+            if result.language:
+                rec.language = result.language
+            rec.evidence.update(result.evidence)
+            batch.append(rec)
+        elif _should_check_signature(rec):
+            info = authenticode_status(rec.path)
+            if info is not None:
+                rec.evidence["authenticode"] = info
+                batch.append(rec)
         if len(batch) >= batch_size:
             db.upsert_files(batch)
             batch.clear()
@@ -261,6 +268,24 @@ def enrich_content(db, output: Path, *, opener: Callable[[str], BinaryIO] | None
     lines.append("")
     report.write_text("\n".join(lines), encoding="utf-8")
     return report
+
+
+_WALK_POLICY = default_walk_policy()
+
+
+def _should_check_signature(rec) -> bool:
+    """Only plain .exe: a valid Authenticode signature makes it a published program.
+
+    Bulk trees (WinSxS, Windows\\Installer, node_modules) are skipped — they are
+    rule-based delete candidates and never asked about.
+    """
+    if rec.is_dir or rec.is_reparse_point or rec.scan_error:
+        return False
+    if rec.ext != "exe" or (rec.magic_type or "").casefold() != "pe":
+        return False
+    if "authenticode" in (rec.evidence or {}):
+        return False
+    return not under_meta_only_dir(rec.rel_path, _WALK_POLICY)
 
 
 def _should_extract(rec) -> bool:
@@ -300,7 +325,12 @@ def _plain(data: bytes, evidence: dict) -> Extraction:
     evidence["extractor"] = "text"
     if data.startswith(b"\xef\xbb\xbf"):
         data = data[3:]
-    text = data.decode("utf-8", "replace")
+    if data.startswith(b"\xff\xfe"):
+        text = data[2:].decode("utf-16-le", "replace")
+    elif data.startswith(b"\xfe\xff"):
+        text = data[2:].decode("utf-16-be", "replace")
+    else:
+        text = data.decode("utf-8", "replace")
     if text.count("\ufffd") > max(3, len(text) // 5):
         evidence["reason"] = "not valid text"
         return _finish(None, evidence=evidence, status="metadata_only", summary="not valid text")

@@ -31,6 +31,7 @@ img.thumb { max-width: 120px; max-height: 80px; }
 <body>
 <h1>Partition Auditor</h1>
 <p>{{ headline }}</p>
+{% if ai_warning %}<p><strong>{{ ai_warning }}</strong></p>{% endif %}
 <p>Source <code>{{ source }}</code>. Nothing on that partition was modified.</p>
 <ul>
 <li>List 1 KEEP / REVIEW: {{ counts["1"] }}</li>
@@ -110,11 +111,41 @@ def write_decision_reports(
         compact=compact,
     )
     _duplicates(output / "duplicate_groups.md", files)
+    packages: dict[str, dict] = {}
+    for rec in files:
+        info = rec.evidence.get("driver_package")
+        if info and rec.list_ == "2":
+            entry = packages.setdefault(
+                info["folder"],
+                {
+                    "vendor": info.get("vendor", ""),
+                    "class": info.get("class", ""),
+                    "folder_display": info.get("folder_display", ""),
+                    "files": 0,
+                    "bytes": 0,
+                },
+            )
+            entry["files"] += 1
+            entry["bytes"] += rec.size or 0
+    _driver_packages_report(output / "driver_packages.md", packages)
+    ai_unreachable = sum(1 for rec in files if (rec.ai or {}).get("error") == "unreachable")
+    ai_invalid = sum(
+        1 for rec in files if (rec.ai or {}).get("valid") is False and not (rec.ai or {}).get("error")
+    )
+    ai_warning = ""
+    if ai_unreachable or ai_invalid:
+        ai_warning = (
+            f"Warning: the model could not classify {ai_unreachable + ai_invalid} files "
+            f"({ai_unreachable} unreachable endpoint, {ai_invalid} invalid responses). "
+            "They stay REVIEW — resume the scan with the endpoint running."
+        )
     counts = {"1": len(keep), "2": len(delete), "3": len(unscanned)}
     headline = (
         f"{counts['1']} files to rescue or review, {counts['2']} deletion candidates above 90%, "
         f"{counts['3']} unscanned or unreadable."
     )
+    if ai_warning:
+        headline += " " + ai_warning
     (output / "report.md").write_text(
         "\n".join(
             [
@@ -124,6 +155,12 @@ def write_decision_reports(
                 "",
                 f"- Source: `{source}`",
                 f"- Rules: {rules_note}",
+                (
+                    f"- Driver package folders recognised: {len(packages)} "
+                    "(whole folders proposed for deletion, see driver_packages.md)"
+                    if packages
+                    else "- Driver package folders recognised: 0"
+                ),
                 (
                     "- Model confidence and safety-rule satisfaction are separate. "
                     "List 2 requires both confidence ≥ 0.90 and every safety rule."
@@ -140,6 +177,8 @@ def write_decision_reports(
                 "counts": counts,
                 "near_threshold": len(near),
                 "compact": compact,
+                "driver_packages": len(packages),
+                "ai": {"unreachable": ai_unreachable, "invalid": ai_invalid},
             },
             indent=2,
         ),
@@ -161,6 +200,7 @@ def write_decision_reports(
     env.globals["table"] = lambda rows: Markup(_html_table(rows, thumbs, compact=compact))
     html = env.from_string(_HTML).render(
         headline=headline,
+        ai_warning=ai_warning,
         source=source,
         counts=counts,
         keep=keep if not compact else keep[:500],
@@ -212,6 +252,30 @@ def _markdown_list(
         if rec.summary:
             lines.append("")
             lines.append(rec.summary)
+        lines.append("")
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def _driver_packages_report(path: Path, packages: dict[str, dict]) -> None:
+    lines = [
+        "# Driver packages",
+        "",
+        "Folders recognised as redistributable driver packages (an .inf next to .cat/.sys/.dll, "
+        "or an installer wrapper above one). Every non-personal file inside is a List 2 candidate; "
+        "personal-type files keep their own review path. Nothing is deleted automatically.",
+        "",
+    ]
+    if not packages:
+        lines.append("No driver packages recognised.")
+    for folder, info in sorted(packages.items()):
+        vendor = info["vendor"] or "unknown vendor"
+        device_class = f", class {info['class']}" if info.get("class") else ""
+        display = info.get("folder_display") or folder
+        lines.append(f"## `{display}`")
+        lines.append("")
+        lines.append(f"- Vendor: {vendor}{device_class}  ")
+        lines.append(f"- Files proposed for deletion: {info['files']}  ")
+        lines.append(f"- Total size: {info['bytes']} bytes  ")
         lines.append("")
     path.write_text("\n".join(lines), encoding="utf-8")
 

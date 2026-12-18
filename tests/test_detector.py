@@ -55,6 +55,14 @@ def test_wave_is_preferred_over_generic_riff():
     assert mismatch is False
 
 
+def test_msi_transform_and_patch_are_ole_not_a_mismatch():
+    header = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 8
+    for ext in ("mst", "msp", "msi"):
+        magic, mismatch = detect_type(header, ext, rules_path=RULES)
+        assert magic == "ole", ext
+        assert mismatch is False, ext
+
+
 def test_unknown_bytes_have_no_type():
     magic, mismatch = detect_type(b"hello world", "txt", rules_path=RULES)
     assert magic is None

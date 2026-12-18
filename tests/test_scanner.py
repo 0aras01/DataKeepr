@@ -9,7 +9,7 @@ from pathlib import Path
 import xxhash
 
 from partition_auditor.ntfs import PosixMetadataCollector
-from partition_auditor.scanner import entry_disposition, iter_records, open_read_only
+from partition_auditor.scanner import _reparse_record, entry_disposition, iter_records, open_read_only
 from tests.fs_snapshot import content_snapshot, metadata_snapshot
 
 
@@ -315,3 +315,66 @@ def test_reading_the_tree_does_not_change_it(tmp_path: Path):
 
     assert metadata_snapshot(source) == before_meta
     assert content_snapshot(source) == before_content
+
+
+def test_reparse_record_survives_readlink_value_error(tmp_path: Path, monkeypatch):
+    """Windows raises ValueError for reparse points os.readlink does not understand."""
+    source = _src(tmp_path)
+    target = source / "cloud.docx"
+    target.write_bytes(b"x")
+
+    def boom(_path):
+        raise ValueError("not a symbolic link")
+
+    monkeypatch.setattr(os, "readlink", boom)
+    with os.scandir(source) as entries:
+        entry = next(entries)
+    record = _reparse_record(entry, str(target), str(source), PosixMetadataCollector())
+    assert record.is_reparse_point is True
+    assert "link_target" not in record.evidence
+    assert record.scan_error == "UNSCANNED_REPARSE_POINT"
+
+
+def test_windows_reserved_device_name_file_is_scanned(tmp_path: Path):
+    """A `nul` file written on another OS or via \\\\?\\ must not abort the walk."""
+    if sys.platform != "win32":
+        return
+    source = _src(tmp_path)
+    target = "\\\\?\\" + str(source) + "\\nul"
+    with open(target, "wb") as handle:
+        handle.write(b"reserved")
+    records = list(iter_records(source))
+    rec = next(r for r in records if r.name.casefold() == "nul")
+    assert rec.rel_path == "nul"
+    assert rec.scan_error is None
+    assert rec.size == len(b"reserved")
+
+
+def test_count_files_matches_the_walk(tmp_path: Path):
+    from partition_auditor.scanner import count_files
+
+    source = _src(tmp_path)
+    (source / "a.txt").write_text("a", encoding="utf-8")
+    (source / "sub").mkdir()
+    (source / "sub" / "b.pdf").write_bytes(b"%PDF-1.4\n")
+    (source / "link.txt").symlink_to(source / "a.txt")
+    walked = [rec for rec in iter_records(source) if not rec.is_dir]
+    assert count_files(source) == len(walked) == 3
+
+
+def test_count_files_honours_the_prune_policy(tmp_path: Path):
+    from partition_auditor.scanner import count_files
+    from partition_auditor.walk_policy import WalkPolicy
+
+    source = _src(tmp_path)
+    (source / "keep.txt").write_text("k", encoding="utf-8")
+    skip = source / "node_modules"
+    skip.mkdir()
+    (skip / "x.js").write_text("1", encoding="utf-8")
+    assert count_files(source) == 2
+    policy = WalkPolicy(
+        meta_only_dir_names=frozenset(),
+        prune_dir_names=frozenset({"node_modules"}),
+        meta_only_extensions=frozenset(),
+    )
+    assert count_files(source, policy=policy) == 1

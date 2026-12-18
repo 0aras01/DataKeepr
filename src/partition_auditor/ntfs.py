@@ -205,7 +205,7 @@ class PosixMetadataCollector:
         if meta.is_reparse_point:
             try:
                 meta.link_target = os.readlink(path)
-            except OSError:
+            except (OSError, ValueError):
                 meta.link_target = None
         return meta
 
@@ -222,9 +222,11 @@ class WindowsMetadataCollector:
 
 
 def _safe_readlink(path: str) -> str | None:
+    """Link target or None. Windows raises ValueError for reparse points that are
+    not symlinks or junctions (cloud placeholders, AppX links, WOF files)."""
     try:
         return os.readlink(path)
-    except OSError:
+    except (OSError, ValueError):
         return None
 
 

@@ -10,7 +10,7 @@ import xxhash
 
 from partition_auditor import __version__
 from partition_auditor.cli import main
-from partition_auditor.controller import ConsoleLog, ScanDatabaseError, run_scan
+from partition_auditor.controller import ConsoleLog, ScanControl, ScanDatabaseError, run_scan
 from partition_auditor.db import Database
 from partition_auditor.ntfs import PosixMetadataCollector
 from partition_auditor.scanner import open_read_only
@@ -199,6 +199,29 @@ def test_scan_logs_a_rate_and_the_current_file(tmp_path: Path, capsys: pytest.Ca
     assert "keep.txt" in err
 
 
+def test_scan_counts_the_source_before_the_walk(tmp_path: Path):
+    source, output = _tree(tmp_path)
+    control = ScanControl()
+    run_scan(source, output, enable_ai=False, mode="fast", control=control)
+    assert control.files_total == 3  # umowa.pdf, keep.txt and the symlink record
+    assert control.snapshot()["files_total"] == 3
+    with Database(output / "database" / "file_audit.sqlite") as db:
+        assert db.get_meta("files_total") == "3"
+
+
+def test_console_progress_draws_a_bar_with_a_total(capsys: pytest.CaptureFixture[str]):
+    log = ConsoleLog(sys.stderr, interval=0)
+    log.total(4)
+    log.phase("walk", total=4)
+    log.tick(files=2, errors=0)
+    err = capsys.readouterr().err
+    assert "source files=4" in err
+    assert "phase walk files=4" in err
+    assert "50%" in err
+    assert "2/4 files" in err
+    assert "[##########----------]" in err
+
+
 def test_enrich_progress_includes_an_eta(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
     source, output = _tree(tmp_path)
     run_scan(source, output, enable_ai=False, mode="full", log=ConsoleLog(sys.stderr, interval=0))
@@ -209,13 +232,27 @@ def test_enrich_progress_includes_an_eta(tmp_path: Path, capsys: pytest.CaptureF
 
 def test_cli_scan_and_rejected_output(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
     source, output = _tree(tmp_path)
-    assert main(["scan", str(source), "--out", str(output)]) == 0
+    assert main(["scan", str(source), "--out", str(output), "--no-ai"]) == 0
     assert (output / "files.csv").is_file()
-    code = main(["scan", str(source), "--out", str(source / "out")])
+    code = main(["scan", str(source), "--out", str(source / "out"), "--no-ai"])
     captured = capsys.readouterr()
     assert code == 2
     assert "inside" in captured.err.lower()
     assert not (source / "out").exists()
+
+
+def test_cli_scan_reports_an_unreachable_model_and_exits_1(tmp_path: Path, capsys, monkeypatch):
+    import partition_auditor.classifier as classifier_mod
+
+    monkeypatch.setattr(classifier_mod.time, "sleep", lambda s: None)
+    source, output = _tree(tmp_path)
+    code = main(["scan", str(source), "--out", str(output), "--base-url", "http://127.0.0.1:9/v1"])
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "AI endpoint error" in captured.err
+    assert "after 3 attempts" in captured.err
+    assert "--no-ai" in captured.err
+    assert not output.exists()
 
 
 def test_cli_help_lists_commands_and_one_command(capsys: pytest.CaptureFixture[str]):
@@ -240,3 +277,65 @@ def test_cli_help_lists_commands_and_one_command(capsys: pytest.CaptureFixture[s
     with pytest.raises(SystemExit) as exc:
         main(["help", "nope"])
     assert exc.value.code == 2
+
+
+def test_interrupted_scan_logs_status_without_rebuilding_bulk_inventory(tmp_path: Path):
+    source, output = _tree(tmp_path)
+
+    def stop(rec) -> None:
+        if rec.name == "keep.txt":
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        run_scan(source, output, enable_ai=False, on_record=stop)
+    with Database(output / "database" / "file_audit.sqlite") as db:
+        assert db.get_meta("scan_status") == "interrupted"
+        files = db.count("is_dir = 0")
+    assert files >= 1
+    log = (output / "logs" / "scan.log").read_text(encoding="utf-8")
+    assert "status=interrupted" in log
+    assert f"files={files} " in log
+    assert not (output / "files.csv").exists()
+    assert not (output / "inventory.md").exists()
+
+
+def test_second_interrupt_during_bookkeeping_still_marks_the_scan_interrupted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from partition_auditor import controller
+
+    source, output = _tree(tmp_path)
+    real_status = controller.write_inventory_status
+    calls = {"n": 0}
+
+    def interrupt_once(db, out, *, source, status):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise KeyboardInterrupt
+        return real_status(db, out, source=source, status=status)
+
+    monkeypatch.setattr(controller, "write_inventory_status", interrupt_once)
+
+    def stop(_rec) -> None:
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        run_scan(source, output, enable_ai=False, on_record=stop)
+    assert calls["n"] == 2
+    with Database(output / "database" / "file_audit.sqlite") as db:
+        assert db.get_meta("scan_status") == "interrupted"
+    assert "status=interrupted" in (output / "logs" / "scan.log").read_text(encoding="utf-8")
+
+
+def test_cli_scan_interrupted_exits_cleanly(tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch):
+    from partition_auditor import cli
+
+    def interrupt(*_args, **_kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "run_scan", interrupt)
+    code = main(["scan", str(tmp_path / "part"), "--out", str(tmp_path / "audit"), "--no-ai"])
+    assert code == 130
+    err = capsys.readouterr().err
+    assert "interrupted" in err
+    assert "Traceback" not in err

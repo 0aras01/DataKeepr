@@ -141,6 +141,285 @@ def test_extension_mismatch_never_reaches_list_2():
     assert rec.list_ == "1"
 
 
+def _ai_result(**overrides):
+    payload = {
+        "verdict": "KEEP",
+        "confidence": 0.95,
+        "reasons": ["model"],
+        "uncertainties": [],
+        "category": "system",
+        "origin_assessment": "probably_system",
+        "contains_personal_data": False,
+        "contains_financial_or_legal_information": False,
+        "contains_unique_user_content": False,
+    }
+    payload.update(overrides)
+    return {"valid": True, "result": payload}
+
+
+def test_reusable_model_keep_becomes_a_delete_candidate():
+    rec = _file("Program Files/Foo/misc.bin")
+    rec.ai = _ai_result(category="system", origin_assessment="probably_system")
+    decide_all([rec], _ctx())
+    assert rec.pool == "C"
+    assert rec.verdict == "DELETE"
+    assert rec.list_ == "2"
+    assert any("obtainable again" in reason for reason in rec.reasons)
+
+
+def test_personal_signal_overrides_the_reusable_category():
+    rec = _file("Users/Jan/misc.bin")
+    rec.ai = _ai_result(category="system", contains_personal_data=True)
+    decide_all([rec], _ctx())
+    assert rec.verdict == "KEEP"
+    assert rec.list_ == "1"
+    assert rec.subcategory == "KEEP_HIGH_VALUE"
+
+
+def test_reusable_model_keep_with_a_blocker_stays_review():
+    rec = _file("Users/Jan/Downloads/setup.bin", zone_id=3)
+    rec.ai = _ai_result(category="download", origin_assessment="probably_download", confidence=0.8)
+    decide_all([rec], _ctx())
+    assert rec.list_ == "1"
+    assert rec.verdict == "REVIEW"
+    assert rec.list_ != "2"
+
+
+def test_pool_b_keep_is_demoted_when_the_model_says_reusable():
+    rec = _file("Users/Jan/Documents/instrukcja.pdf", magic_type="pdf")
+    rec.ai = _ai_result(category="download", origin_assessment="probably_download")
+    decide_all([rec], _ctx())
+    assert rec.pool == "B"
+    assert rec.verdict == "REVIEW"
+    assert rec.list_ == "1"
+    assert rec.subcategory == "REVIEW_POSSIBLE_VALUE"
+    assert "pool B" in rec.reasons[0]
+
+
+def test_pool_b_keep_survives_when_the_model_claims_personal_data():
+    rec = _file("Users/Jan/Documents/umowa.pdf", magic_type="pdf")
+    rec.ai = _ai_result(category="download", contains_unique_user_content=True)
+    decide_all([rec], _ctx())
+    assert rec.pool == "B"
+    assert rec.verdict == "KEEP"
+    assert rec.subcategory == "KEEP_HIGH_VALUE"
+
+
+def test_old_file_is_never_automatically_deleted_by_the_model():
+    import time as _time
+
+    old = _time.time() - 16 * 365.25 * 86400
+    rec = _file("Program Files/Foo/misc.bin", mtime=old, ctime=old)
+    rec.ai = _ai_result(verdict="DELETE", category="cache", origin_assessment="probably_cache")
+    decide_all([rec], _ctx())
+    assert rec.list_ == "1"
+    assert rec.verdict == "REVIEW"
+    assert any("older than" in reason for reason in rec.reasons)
+
+
+def test_recent_confident_model_delete_still_reaches_list_2():
+    rec = _file("Program Files/Foo/misc.bin", mtime=1700000000.0, ctime=1700000000.0)
+    rec.ai = _ai_result(verdict="DELETE", category="cache", origin_assessment="probably_cache")
+    decide_all([rec], _ctx())
+    assert rec.list_ == "2"
+    assert rec.verdict == "DELETE"
+
+
+def test_label_image_formats_are_never_deleted_on_the_model_word():
+    """A courier label / document scan saved as PNG, WEBP, TIFF, GIF or BMP — or
+    with no extension at all — is personal-type, not a download to delete."""
+    cases = [
+        ("Skan/etykieta_DPD.png", "png"),
+        ("Skan/etykieta_DPD.webp", "riff"),
+        ("Skan/etykieta_DPD.tif", None),
+        ("Skan/etykieta_DPD.tiff", None),
+        ("Skan/etykieta_DPD.gif", "gif"),
+        ("Skan/etykieta_DPD.bmp", None),
+        ("Skan/etykieta_DPD", "jpeg"),
+    ]
+    records = []
+    for rel, magic in cases:
+        rec = _file(rel, magic_type=magic, mtime=1700000000.0, ctime=1700000000.0)
+        rec.ai = _ai_result(
+            verdict="DELETE", confidence=0.97, category="download", origin_assessment="probably_download"
+        )
+        records.append(rec)
+    decide_all(records, _ctx())
+    for rec in records:
+        assert rec.list_ == "1", rec.path
+        assert rec.verdict == "REVIEW", rec.path
+        assert rec.evidence.get("safety_rules_satisfied") is False, rec.path
+
+
+def test_signed_executable_is_a_list_2_candidate():
+    rec = _file("Test1/AnyDesk.exe", magic_type="pe", mtime=1700000000.0, ctime=1700000000.0)
+    rec.evidence["authenticode"] = {"status": "valid", "code": "0x00000000"}
+    decide_all([rec], _ctx())
+    assert rec.list_ == "2"
+    assert rec.verdict == "DELETE"
+    assert rec.confidence == 1.0
+    assert rec.evidence["rule"] == "signed_executable"
+    assert "Authenticode" in rec.reasons[0]
+
+
+def test_unsigned_or_tampered_executable_stays_review():
+    for status in ("unsigned", "invalid"):
+        rec = _file("Test1/tool.exe", magic_type="pe", mtime=1700000000.0, ctime=1700000000.0)
+        rec.evidence["authenticode"] = {"status": status, "code": "0x800B0100"}
+        decide_all([rec], _ctx())
+        assert rec.list_ == "1", status
+        assert rec.verdict == "REVIEW", status
+        assert rec.evidence["rule"] == "unsigned_executable", status
+        assert any("digital signature" in reason for reason in rec.reasons), status
+
+
+def test_signed_executable_in_a_protected_area_stays_review():
+    rec = _file("Users/Jan/Downloads/setup.exe", magic_type="pe", mtime=1700000000.0, ctime=1700000000.0)
+    rec.evidence["authenticode"] = {"status": "valid", "code": "0x00000000"}
+    decide_all([rec], _ctx())
+    assert rec.list_ == "1"
+    assert rec.verdict == "REVIEW"
+    assert rec.evidence.get("demoted_from_list_2") is True
+
+
+def test_executable_without_signature_evidence_keeps_its_review_path():
+    rec = _file("Test1/tool.exe", magic_type="pe")
+    decide_all([rec], _ctx())
+    assert rec.list_ == "1"
+    assert rec.reasons
+
+
+def test_old_rule_based_system_file_stays_on_list_2():
+    import time as _time
+
+    old = _time.time() - 20 * 365.25 * 86400
+    dll = _file("Windows/System32/kernel32.dll", magic_type="pe", mtime=old, ctime=old)
+    decide_all([dll], _ctx())
+    assert dll.pool == "A"
+    assert dll.list_ == "2"
+    assert dll.verdict == "DELETE"
+
+
+def _driver_pkg(prefix: str = "DRIVERS/Pkg", **extra):
+    """A realistic driver package: wrapper root + Win32 folder with inf/cat/sys/hex."""
+    files = [
+        _file(f"{prefix}/Autorun.inf"),
+        _file(f"{prefix}/Setup.exe", magic_type="pe"),
+        _file(f"{prefix}/Win32/net.inf", content_sample='[Version]\nProviderName="Intel"\nClass=Display\n'),
+        _file(f"{prefix}/Win32/net.cat"),
+        _file(f"{prefix}/Win32/drv.sys", magic_type="pe"),
+        _file(f"{prefix}/Win32/fw.hex"),
+        _file(f"{prefix}/Custom/lang.ctm"),
+    ]
+    for rel, kwargs in extra.items():
+        files.append(_file(f"{prefix}/{rel}", **kwargs))
+    return files
+
+
+def test_driver_package_folder_reaches_list_2_without_ai():
+    files = _driver_pkg()
+    decide_all(files, _ctx())
+    by_name = {rec.name: rec for rec in files}
+    for name in ("net.inf", "net.cat", "drv.sys", "fw.hex", "lang.ctm", "Setup.exe", "Autorun.inf"):
+        rec = by_name[name]
+        assert rec.pool == "A", name
+        assert rec.list_ == "2", name
+        assert rec.verdict == "DELETE", name
+        assert any("driver package" in reason for reason in rec.reasons), name
+        assert rec.evidence.get("driver_package"), name
+
+
+def test_driver_package_vendor_comes_from_the_inf_sample():
+    files = _driver_pkg()
+    decide_all(files, _ctx())
+    sys_rec = next(rec for rec in files if rec.name == "drv.sys")
+    assert "Intel" in sys_rec.evidence["driver_package"]["vendor"]
+
+
+def test_driver_package_vendor_resolves_provider_tokens_from_strings():
+    files = _driver_pkg()
+    inf = next(rec for rec in files if rec.name == "net.inf")
+    inf.content_sample = (
+        '[Version]\nClass=Bluetooth\nProvider=%BRCM%\n\n[Strings]\nBRCM="Broadcom"\n'
+    )
+    decide_all(files, _ctx())
+    sys_rec = next(rec for rec in files if rec.name == "drv.sys")
+    assert sys_rec.evidence["driver_package"]["vendor"] == "Broadcom"
+
+
+def test_driver_package_vendor_accepts_plain_provider():
+    files = _driver_pkg()
+    inf = next(rec for rec in files if rec.name == "net.inf")
+    inf.content_sample = "[Version]\nProvider=Realtek\nClass=Net\n"
+    decide_all(files, _ctx())
+    sys_rec = next(rec for rec in files if rec.name == "drv.sys")
+    assert sys_rec.evidence["driver_package"]["vendor"] == "Realtek"
+
+
+def test_personal_files_inside_a_driver_package_stay_out_of_list_2():
+    files = _driver_pkg(**{"Custom/EULA/license.rtf": {}, "svcpack/logo.jpg": {"magic_type": "jpeg"}})
+    decide_all(files, _ctx())
+    for name in ("license.rtf", "logo.jpg"):
+        rec = next(r for r in files if r.name == name)
+        assert rec.list_ == "1", name
+        assert rec.list_ != "2", name
+
+
+def test_driver_package_rule_never_fires_in_a_protected_area():
+    for prefix in ("Users/Jan/Downloads/Pkg", "Backup/Pkg"):
+        files = _driver_pkg(prefix)
+        decide_all(files, _ctx())
+        assert all(rec.list_ != "2" for rec in files), prefix
+
+
+def test_inf_without_binaries_is_not_a_driver_package():
+    files = [_file("Tools/misc/settings.inf"), _file("Tools/misc/notes.txt")]
+    decide_all(files, _ctx())
+    assert all(rec.list_ != "2" for rec in files)
+
+
+def test_personal_ai_signal_excludes_a_file_from_its_driver_package():
+    files = _driver_pkg()
+    cat = next(rec for rec in files if rec.name == "net.cat")
+    cat.ai = _ai_result(verdict="KEEP", contains_personal_data=True)
+    decide_all(files, _ctx())
+    assert cat.list_ == "1"
+    assert cat.verdict == "KEEP"
+
+
+def test_extension_mismatch_inside_a_driver_package_stays_out_of_list_2():
+    files = _driver_pkg(**{"Win32/odd.sys": {"magic_type": "jpeg", "ext_mismatch": True}})
+    decide_all(files, _ctx())
+    odd = next(rec for rec in files if rec.name == "odd.sys")
+    assert odd.list_ != "2"
+
+
+def test_scan_of_a_driver_tree_writes_a_package_report(tmp_path: Path):
+    source = tmp_path / "part"
+    pkg = source / "Pkg" / "Win32"
+    pkg.mkdir(parents=True)
+    (source / "Pkg" / "Autorun.inf").write_text("[autorun]\nopen=Setup.exe\n", encoding="utf-8")
+    (source / "Pkg" / "Setup.exe").write_bytes(b"MZ" + b"\x00" * 32)
+    (pkg / "net.inf").write_text('[Version]\nProviderName="Intel"\nClass=Display\n', encoding="utf-8")
+    (pkg / "net.cat").write_bytes(b"\x30\x82\x00\x10catalog")
+    (pkg / "drv.sys").write_bytes(b"MZ" + b"\x00" * 32)
+    (pkg / "fw.hex").write_text(":100100002146013601214701360121480136012149013601214A013601214B013601214C013601214D013601214E013601214F0136012150013600000001FF\n", encoding="utf-8")
+    summary = run_scan(source, tmp_path / "out", enable_ai=False)
+    out = tmp_path / "out"
+    package_report = (out / "driver_packages.md").read_text(encoding="utf-8")
+    assert "Pkg" in package_report
+    assert "Intel" in package_report
+    import json as _json
+
+    data = _json.loads((out / "summary.json").read_text(encoding="utf-8"))
+    assert data.get("driver_packages", 0) >= 1
+    with Database(summary.database) as db:
+        for name in ("drv.sys", "fw.hex", "net.cat", "Setup.exe"):
+            rec = db.get_file(str(source / "Pkg" / ("Win32/" + name if name != "Setup.exe" else name)))
+            assert rec is not None, name
+            assert rec.list_ == "2", name
+
+
 def test_duplicate_of_a_kept_file_stays_on_list_1():
     keep = _file("Users/Jan/Documents/umowa.pdf", magic_type="pdf", quick_hash="same")
     copy = _file("Users/Jan/Downloads/umowa-copy.pdf", magic_type="pdf", quick_hash="same")

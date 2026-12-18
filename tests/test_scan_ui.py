@@ -345,6 +345,8 @@ def test_start_reports_finished_progress_errors_and_the_copy_list(tmp_path: Path
         assert started["state"] in {"running", "finished"}
         finished = _wait_state(server, "finished")
         assert finished["files_processed"] == 2
+        assert finished["files_total"] == 2
+        assert finished["phase_total"] == 2
         assert finished["errors"] >= 1
         assert any(item["error"] == "UNSCANNED_REPARSE_POINT" for item in finished["error_samples"])
         assert finished["source"] == os.path.abspath(source)

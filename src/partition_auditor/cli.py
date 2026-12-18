@@ -69,7 +69,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Pass 2 model id, used only for files still uncertain. Empty uses the rules-file default.",
     )
     scan.add_argument("--api-key", default=None, help="Overrides PARTITION_AUDITOR_API_KEY and the Unsloth key file")
-    scan.add_argument("--batch-size", type=int, default=20, help="Files per model request (1-50, default 20)")
+    scan.add_argument("--batch-size", type=int, default=10, help="Files per model request (1-50, default 10)")
     scan.add_argument("--timeout", type=float, default=60, help="Seconds to wait for each model request (default 60)")
     scan.add_argument("--no-ai", action="store_true", help="Skip the model. Rules still run; manual-review formats stay flagged.")
     scan.add_argument(
@@ -173,6 +173,12 @@ def main(argv: list[str] | None = None) -> int:
             mode="fast" if args.fast else "full",
             log=ConsoleLog(sys.stderr),
         )
+    except KeyboardInterrupt:
+        print("scan interrupted; run the same command again to resume", file=sys.stderr)
+        return 130
+    except LLMUnreachable as exc:
+        print(f"AI endpoint error: {exc}", file=sys.stderr)
+        return 1
     except (OutputInsideSource, ScanSourceError, ScanDatabaseError) as exc:
         print(exc, file=sys.stderr)
         return 2

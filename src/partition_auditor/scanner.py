@@ -154,6 +154,52 @@ def iter_records(
     )
 
 
+def count_files(
+    source: Path | str,
+    *,
+    scandir: ScandirFn | None = None,
+    policy: WalkPolicy | None = None,
+) -> int:
+    """Count the non-directory records `iter_records` will yield, reading no metadata.
+
+    Only directory listings are read, so the count is cheap next to the walk. It
+    follows the walk rules: symlinks, junctions and other-volume points count as
+    one record and are not entered; pruned directories contribute nothing; a
+    directory that cannot be listed contributes nothing.
+    """
+    root = os.path.abspath(source)
+    listing = scandir or _default_scandir
+    walk_policy = policy or default_walk_policy()
+    total = 0
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        iterator = None
+        try:
+            iterator = listing(directory)
+            entries = list(iterator)
+        except (PermissionError, OSError):
+            continue
+        finally:
+            close = getattr(iterator, "close", None)
+            if callable(close):
+                close()
+        for entry in entries:
+            try:
+                if entry.is_symlink() or _is_junction(entry):
+                    total += 1
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    if not should_prune_dir(entry.name, walk_policy):
+                        pending.append(_strip_extended_prefix(entry.path))
+                    continue
+            except OSError:
+                total += 1
+                continue
+            total += 1
+    return total
+
+
 def _default_scandir(directory: str) -> Iterator[os.DirEntry[str]]:
     return os.scandir(extended_path(directory))
 
@@ -357,7 +403,8 @@ def _reparse_record(entry: os.DirEntry[str], clean_path: str, root: str, collect
     if not meta.link_target:
         try:
             meta.link_target = os.readlink(extended_path(clean_path))
-        except OSError:
+        except (OSError, ValueError):
+            # Windows raises ValueError for reparse points readlink does not know.
             meta.link_target = None
     return _make_record(root, clean_path, meta, scan_error=error or "UNSCANNED_REPARSE_POINT")
 
@@ -629,6 +676,21 @@ def _annotate_recycle(record: FileRecord, header: bytes) -> None:
 
 
 def _rel(root: str, path: str) -> str:
+    """Relative POSIX-style path, compared as strings.
+
+    os.path.relpath() calls abspath(), and on Windows abspath() rewrites names
+    reserved by the DOS device layer (CON, PRN, AUX, NUL, COM1..9, LPT1..9,
+    also with an extension) to ``\\\\.\\nul``. A partition copied from Linux or
+    written through ``\\\\?\\`` can contain such files; relpath() then sees a
+    different "mount" and raises ValueError, aborting the whole scan.
+    """
+    base = root.rstrip("\\/")
+    prefix = base + os.sep
+    trimmed_path = path.rstrip("\\/")
+    if trimmed_path.casefold() == base.casefold():
+        return ""
+    if path[:len(prefix)].casefold() == prefix.casefold():
+        return path[len(prefix):].replace("\\", "/")
     rel = os.path.relpath(path, root)
     if rel == ".":
         return ""

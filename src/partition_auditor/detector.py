@@ -31,7 +31,7 @@ _AGREEING_EXTENSIONS: dict[str, frozenset[str]] = {
     "xz": frozenset({"xz"}),
     "pe": frozenset({"exe", "dll", "sys", "scr", "ocx", "cpl", "drv", "efi", "com"}),
     "elf": frozenset({"so", "elf", "out", "bin"}),
-    "ole": frozenset({"doc", "xls", "ppt", "msi", "pst", "msg"}),
+    "ole": frozenset({"doc", "xls", "ppt", "msi", "mst", "msp", "pst", "msg"}),
     "sqlite": frozenset({"sqlite", "sqlite3", "db"}),
     "riff": frozenset({"wav", "avi", "webp"}),
     "riff_wave": frozenset({"wav"}),

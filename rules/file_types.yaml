@@ -1,6 +1,6 @@
 # File types (FINAL_PLAN.md §6.2). Extensions are a hint; magic bytes decide (detector.py).
 personal_extensions:
-  multimedia: [jpg, jpeg, heic, heif, raw, nef, cr2, crw, arw, dng, orf, rw2, mov, mp4, avi, mkv, flac, mp3, wav, m4a, aac, ogg, wma, wmv, 3gp, mts]
+  multimedia: [jpg, jpeg, jfif, jpe, png, gif, bmp, tif, tiff, webp, avif, heic, heif, raw, nef, cr2, crw, arw, dng, orf, rw2, mov, mp4, avi, mkv, flac, mp3, wav, m4a, aac, ogg, wma, wmv, 3gp, mts]
   documents:   [doc, docx, xlsx, xls, xlsm, pdf, pptx, ppt, odt, ods, odp, rtf, epub, mobi, azw3, srt, djvu, one, pages, numbers]
   design:      [psd, ai, xd, sketch, fig, blend, obj, stl, indd, afdesign, aep, prproj, svg]
   code:        [sln, csproj, fsproj, vbproj, py, js, ts, jsx, tsx, java, c, cpp, cc, h, hpp, php, rb, go, rs, ipynb, sql, sh, ps1, bat, cmd, kt, swift, m, mm, cs]

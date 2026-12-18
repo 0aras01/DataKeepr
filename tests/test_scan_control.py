@@ -5,6 +5,8 @@ import threading
 import time
 from pathlib import Path
 
+import pytest
+
 from partition_auditor.classifier import ClassifierConfig, LLMUnreachable
 from partition_auditor.controller import ScanControl, run_scan
 from partition_auditor.db import Database
@@ -142,6 +144,7 @@ def test_pipeline_phases_follow_the_scan(tmp_path: Path):
     quiet = ScanControl()
     run_scan(source, output, enable_ai=False, control=quiet)
     assert quiet.phases == [
+        "counting",
         "inventory",
         "content",
         "installation",
@@ -156,23 +159,22 @@ def test_pipeline_phases_follow_the_scan(tmp_path: Path):
 
     other = tmp_path / "audit-ai"
     heard = ScanControl()
-    run_scan(
-        source,
-        other,
-        enable_ai=True,
-        control=heard,
-        ai_client=Down(),
-        ai_config=ClassifierConfig(max_retries=0, timeout=1),
-    )
+    with pytest.raises(LLMUnreachable):
+        run_scan(
+            source,
+            other,
+            enable_ai=True,
+            control=heard,
+            ai_client=Down(),
+            ai_config=ClassifierConfig(max_retries=0, retry_backoff=0, timeout=1),
+        )
     assert heard.phases == [
+        "counting",
         "inventory",
         "content",
         "installation",
         "manual_review",
         "classification",
-        "manual_review",
-        "decisions",
-        "reports",
     ]
 
 

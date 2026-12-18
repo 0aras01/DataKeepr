@@ -3,9 +3,12 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from partition_auditor.classifier import (
     ClassifierConfig,
     LLMUnreachable,
+    check_endpoint,
     classify_records,
     config_from_rules,
     parse_model_list,
@@ -247,18 +250,17 @@ def test_extension_mismatch_delete_becomes_review(tmp_path: Path):
     db.close()
 
 
-def test_unreachable_model_is_review_and_can_be_retried(tmp_path: Path):
+def test_unreachable_model_raises_and_a_rerun_resumes(tmp_path: Path):
     path = r"D:\a.txt"
     rec = make_record(path=path, rel_path="a.txt", name="a.txt", ext="txt", quick_hash="u", size=1)
     db = _store(tmp_path, rec)
     client = FakeClient([LLMUnreachable("connection refused"), _response([_payload(path)])])
     config = ClassifierConfig(max_retries=0)
-    classify_records(db, config, client, output=tmp_path)
+    with pytest.raises(LLMUnreachable, match="after 1 attempts"):
+        classify_records(db, config, client, output=tmp_path)
     stored = db.get_file(path)
-    assert stored.verdict == "REVIEW"
-    assert stored.subcategory == "REVIEW_UNSCANNED"
-    assert stored.list_ == "1"
-    assert stored.ai["error"] == "unreachable"
+    assert stored.verdict is None
+    assert stored.ai is None
     classify_records(db, config, client, output=tmp_path)
     stored = db.get_file(path)
     assert stored.verdict == "KEEP"
@@ -339,6 +341,295 @@ def test_manual_review_formats_are_not_opened_or_sent_to_the_model(tmp_path: Pat
     assert MANUAL_REVIEW_REASON in stored.reasons
     assert stored.list_ != "2"
     db.close()
+
+
+def test_missing_cosmetic_fields_are_filled_not_rejected(tmp_path: Path):
+    path = r"D:\notes.txt"
+    rec = make_record(path=path, rel_path="notes.txt", name="notes.txt", ext="txt", quick_hash="c1", size=10)
+    db = _store(tmp_path, rec)
+    payload = _payload(path)
+    for key in ("detected_type", "language", "summary", "reasons"):
+        del payload[key]
+    assert validate_response(payload, path) == []
+    client = FakeClient([_response([payload])])
+    classify_records(db, ClassifierConfig(pass1_keep=0.85), client, output=tmp_path)
+    stored = db.get_file(path)
+    assert stored.ai["valid"] is True
+    assert stored.verdict == "KEEP"
+    assert stored.summary
+    assert stored.reasons
+    db.close()
+
+
+def test_missing_decision_fields_are_still_rejected():
+    path = r"D:\notes.txt"
+    payload = _payload(path)
+    del payload["verdict"]
+    assert validate_response(payload, path)
+
+
+def test_null_cosmetic_fields_are_filled_not_rejected(tmp_path: Path):
+    """The small model answers `"language": null` for photos without text; the
+    verdict must survive instead of becoming 'AI response failed validation'."""
+    path = r"D:\Test1\label.jpg"
+    rec = make_record(path=path, rel_path="label.jpg", name="label.jpg", ext="jpg", quick_hash="n1", size=10)
+    db = _store(tmp_path, rec)
+    payload = _payload(path, contains_personal_data=True, contains_unique_user_content=True)
+    for key in ("detected_type", "language", "summary", "reasons", "uncertainties", "origin_assessment"):
+        payload[key] = None
+    assert validate_response(payload, path) == []
+    client = FakeClient([_response([payload])])
+    classify_records(db, ClassifierConfig(pass1_keep=0.85), client, output=tmp_path)
+    stored = db.get_file(path)
+    assert stored.ai["valid"] is True
+    assert stored.verdict == "KEEP"
+    assert stored.ai["result"]["uncertainties"] == []
+    assert stored.ai["result"]["language"] == ""
+    assert stored.ai["result"]["origin_assessment"] == "unknown"
+    db.close()
+
+
+def test_classification_reports_batch_progress(tmp_path: Path):
+    paths = [rf"D:\notes{i}.txt" for i in range(3)]
+    records = [
+        make_record(path=path, rel_path=f"notes{i}.txt", name=f"notes{i}.txt", ext="txt", quick_hash=f"h{i}", size=10)
+        for i, path in enumerate(paths)
+    ]
+    db = _store(tmp_path, *records)
+    items = [_payload(path, contains_personal_data=True, contains_unique_user_content=True) for path in paths]
+    client = FakeClient([_response(items)])
+    seen: list[tuple[int, int]] = []
+    classify_records(
+        db,
+        ClassifierConfig(pass1_keep=0.85, batch_size=10),
+        client,
+        output=tmp_path,
+        on_progress=lambda done, total: seen.append((done, total)),
+    )
+    assert seen[0] == (0, 0)
+    assert seen[-1] == (3, 3)
+    db.close()
+
+
+def test_echoed_input_is_rejected_with_a_clear_error(tmp_path: Path):
+    path = r"D:\notes.txt"
+    echo = {"path": path, "name": "notes.txt", "extension": "txt", "size": 10, "mtime": 1.0, "content_sample": ""}
+    errors = validate_response(echo, path)
+    assert any("echo" in error for error in errors)
+    rec = make_record(path=path, rel_path="notes.txt", name="notes.txt", ext="txt", quick_hash="e1", size=10)
+    db = _store(tmp_path, rec)
+    client = FakeClient([_response([echo])])
+    classify_records(db, ClassifierConfig(max_retries=0), client, output=tmp_path)
+    stored = db.get_file(path)
+    assert stored.verdict == "REVIEW"
+    assert stored.list_ == "1"
+    assert any("echo" in error for error in stored.ai["validation_errors"])
+    db.close()
+
+
+def test_pass1_prompt_includes_examples():
+    from partition_auditor.classifier import build_messages
+
+    rec = make_record(path=r"D:\a.txt", rel_path="a.txt", name="a.txt", ext="txt", size=1)
+    messages = build_messages([rec], pass_no=1, siblings={})
+    assert "Example KEEP" in messages[0]["content"]
+
+
+def test_client_requests_json_object_and_falls_back_when_unsupported(monkeypatch):
+    import urllib.error
+    import urllib.request
+
+    from partition_auditor.classifier import UrllibChatClient
+
+    captured: list[dict] = []
+
+    class FakeResponse:
+        def read(self):
+            return json.dumps({"choices": [{"message": {"content": "{}"}}]}).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(request, timeout=None):
+        captured.append(json.loads(request.data))
+        if len(captured) == 1:
+            raise urllib.error.HTTPError(request.full_url, 400, "Bad Request", {}, None)
+        return FakeResponse()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    client = UrllibChatClient(ClassifierConfig())
+    messages = [{"role": "user", "content": "x"}]
+    client.complete(model="m", messages=messages, timeout=5)
+    assert captured[0]["response_format"] == {"type": "json_object"}
+    assert "response_format" not in captured[1]
+    client.complete(model="m", messages=messages, timeout=5)
+    assert "response_format" not in captured[2]
+
+
+def test_default_batch_size_is_small_model_friendly():
+    assert ClassifierConfig().batch_size == 10
+
+
+def test_invalid_batch_is_retried_in_smaller_chunks(tmp_path: Path):
+    records = [
+        make_record(path=f"D:\\{name}", rel_path=name, name=name, ext="txt", quick_hash=name, size=1)
+        for name in ("a.txt", "b.txt", "c.txt", "d.txt", "e.txt", "f.txt")
+    ]
+    db = _store(tmp_path, *records)
+    echo = _response([{"path": rec.path, "name": rec.name, "size": 1} for rec in records])
+    chunks = [
+        _response([_payload(records[0].path), _payload(records[1].path)]),
+        _response([_payload(records[2].path), _payload(records[3].path)]),
+        _response([_payload(records[4].path), _payload(records[5].path)]),
+    ]
+    client = FakeClient([echo, *chunks])
+    config = ClassifierConfig(batch_size=6, retry_batch_size=2, max_retries=0, pass1_keep=0.85)
+    classify_records(db, config, client, output=tmp_path)
+    assert len(client.calls) == 4
+    for rec in records:
+        stored = db.get_file(rec.path)
+        assert stored.ai["valid"] is True, rec.path
+        assert stored.verdict == "KEEP", rec.path
+    db.close()
+
+
+def test_network_error_is_retried_with_backoff(tmp_path: Path, monkeypatch):
+    import partition_auditor.classifier as classifier_mod
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(classifier_mod.time, "sleep", lambda s: sleeps.append(s))
+    path = r"D:\a.txt"
+    rec = make_record(path=path, rel_path="a.txt", name="a.txt", ext="txt", quick_hash="n1", size=1)
+    db = _store(tmp_path, rec)
+    client = FakeClient([LLMUnreachable("refused"), LLMUnreachable("refused"), _response([_payload(path)])])
+    config = ClassifierConfig(max_retries=2, retry_backoff=1.0, pass1_keep=0.85)
+    classify_records(db, config, client, output=tmp_path)
+    stored = db.get_file(path)
+    assert stored.verdict == "KEEP"
+    assert sleeps == [1.0, 2.0]
+    db.close()
+
+
+def test_unreachable_batch_stops_the_pass_and_leaves_files_pending(tmp_path: Path):
+    rec1 = make_record(path=r"D:\a.txt", rel_path="a.txt", name="a.txt", ext="txt", quick_hash="a", size=1)
+    rec2 = make_record(path=r"D:\b.txt", rel_path="b.txt", name="b.txt", ext="txt", quick_hash="b", size=1)
+    db = _store(tmp_path, rec1, rec2)
+    client = FakeClient([LLMUnreachable("refused"), _response([_payload(rec2.path)])])
+    config = ClassifierConfig(batch_size=1, max_retries=0, retry_backoff=0, pass1_keep=0.85)
+    with pytest.raises(LLMUnreachable, match="2 of 2 files"):
+        classify_records(db, config, client, output=tmp_path)
+    assert len(client.calls) == 1
+    first = db.get_file(rec1.path)
+    second = db.get_file(rec2.path)
+    assert first.ai is None
+    assert second.ai is None
+    db.close()
+
+
+def test_model_is_tried_three_times_before_classification_fails(tmp_path: Path, monkeypatch):
+    import partition_auditor.classifier as classifier_mod
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(classifier_mod.time, "sleep", lambda s: sleeps.append(s))
+    rec = make_record(path=r"D:\a.txt", rel_path="a.txt", name="a.txt", ext="txt", quick_hash="a", size=1)
+    db = _store(tmp_path, rec)
+    client = FakeClient([LLMUnreachable("refused")] * 5)
+    config = ClassifierConfig(batch_size=1, max_retries=2, retry_backoff=0.5)
+    with pytest.raises(LLMUnreachable, match="after 3 attempts"):
+        classify_records(db, config, client, output=tmp_path)
+    assert len(client.calls) == 3
+    assert sleeps == [0.5, 1.0]
+    assert db.get_file(rec.path).ai is None
+    db.close()
+
+
+def test_scan_fails_and_stays_resumable_when_the_model_client_is_unreachable(tmp_path: Path):
+    source = tmp_path / "part"
+    source.mkdir()
+    (source / "a.txt").write_text("hello a", encoding="utf-8")
+    (source / "b.txt").write_text("hello b", encoding="utf-8")
+
+    class DeadClient:
+        def complete(self, *, model, messages, timeout):
+            raise LLMUnreachable("connection refused")
+
+    config = ClassifierConfig(max_retries=0, retry_backoff=0)
+    with pytest.raises(LLMUnreachable):
+        run_scan(source, tmp_path / "out", enable_ai=True, ai_config=config, ai_client=DeadClient())
+    with Database(tmp_path / "out" / "database" / "file_audit.sqlite") as db:
+        assert db.get_meta("scan_status") == "interrupted"
+        assert db.get_meta("scan_finished") is None
+
+
+def test_check_endpoint_is_tried_three_times_then_raises(tmp_path: Path, monkeypatch):
+    import partition_auditor.classifier as classifier_mod
+
+    calls = {"n": 0}
+    sleeps: list[float] = []
+
+    def fake_list_models(config, *, timeout=None):
+        calls["n"] += 1
+        raise LLMUnreachable("connection refused")
+
+    monkeypatch.setattr(classifier_mod, "list_models", fake_list_models)
+    monkeypatch.setattr(classifier_mod.time, "sleep", lambda s: sleeps.append(s))
+    with pytest.raises(LLMUnreachable) as caught:
+        check_endpoint(ClassifierConfig(retry_backoff=0.5))
+    assert calls["n"] == 3
+    assert sleeps == [0.5, 1.0]
+    assert "after 3 attempts" in str(caught.value)
+    assert "--no-ai" in str(caught.value)
+
+
+def test_check_endpoint_passes_on_the_second_try(monkeypatch):
+    import partition_auditor.classifier as classifier_mod
+
+    calls = {"n": 0}
+
+    def fake_list_models(config, *, timeout=None):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise LLMUnreachable("connection refused")
+        return ["qwen3-4b"]
+
+    monkeypatch.setattr(classifier_mod, "list_models", fake_list_models)
+    monkeypatch.setattr(classifier_mod.time, "sleep", lambda s: None)
+    check_endpoint(ClassifierConfig())
+    assert calls["n"] == 2
+
+
+def test_scan_with_ai_enabled_does_not_touch_the_output_when_the_endpoint_is_down(tmp_path: Path, monkeypatch):
+    import partition_auditor.classifier as classifier_mod
+
+    def fake_list_models(config, *, timeout=None):
+        raise LLMUnreachable("connection refused")
+
+    monkeypatch.setattr(classifier_mod, "list_models", fake_list_models)
+    monkeypatch.setattr(classifier_mod.time, "sleep", lambda s: None)
+    source = tmp_path / "part"
+    source.mkdir()
+    (source / "a.txt").write_text("hello", encoding="utf-8")
+    out = tmp_path / "out"
+    with pytest.raises(LLMUnreachable):
+        run_scan(source, out, enable_ai=True, ai_config=ClassifierConfig())
+    assert not out.exists()
+
+
+def test_scan_without_ai_never_probes_the_endpoint(tmp_path: Path, monkeypatch):
+    import partition_auditor.classifier as classifier_mod
+
+    def boom(*args, **kwargs):
+        raise AssertionError("the endpoint must not be probed without AI")
+
+    monkeypatch.setattr(classifier_mod, "list_models", boom)
+    source = tmp_path / "part"
+    source.mkdir()
+    (source / "a.txt").write_text("hello", encoding="utf-8")
+    summary = run_scan(source, tmp_path / "out", enable_ai=False, mode="fast")
+    assert summary.files == 1
 
 
 def test_scan_with_ai_disabled_still_flags_a_rar(tmp_path: Path):

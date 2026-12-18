@@ -64,6 +64,10 @@ main { padding: 1rem 1.2rem 2.5rem; max-width: 1180px; }
 .pill.stopped { background: #e5e7eb; color: #374151; }
 .pathline, .message { margin: 0.3rem 0 0; overflow-wrap: anywhere; }
 .pathline:empty, .message:empty { display: none; }
+.bar-wrap { height: 8px; margin: 0.5rem 0 0; background: var(--soft); border-radius: 999px; overflow: hidden; }
+.bar { height: 100%; width: 0; background: var(--accent); border-radius: 999px; transition: width 0.3s ease; }
+.bar.busy { width: 30%; border-radius: 999px; animation: bar-slide 1.2s ease-in-out infinite alternate; }
+@keyframes bar-slide { from { margin-left: 0; } to { margin-left: 70%; } }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 0.85rem; margin: 0.75rem 0; }
 .fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0.7rem; }
 label { display: flex; flex-direction: column; gap: 0.25rem; font-size: 0.82rem; color: var(--muted); }
@@ -124,10 +128,11 @@ summary { cursor: pointer; color: var(--accent); }
   <div class="status" aria-live="polite">
     <strong id="scan-state" class="pill idle">idle</strong>
     <span>Phase <strong id="scan-phase">—</strong></span>
-    <span>Files <strong id="scan-files">0</strong></span>
+    <span>Files <strong id="scan-files">0</strong><span id="scan-total"></span></span>
     <span>Errors <strong id="scan-errors">0</strong></span>
     <span id="scan-pace"></span>
   </div>
+  <div class="bar-wrap" role="progressbar" aria-label="Scan progress" aria-valuemin="0" aria-valuemax="100" id="scan-bar-wrap"><div id="scan-bar" class="bar"></div></div>
   <p id="scan-current" class="pathline"></p>
   <p id="scan-message" class="message"></p>
 </header>
@@ -162,7 +167,7 @@ summary { cursor: pointer; color: var(--accent); }
         <label>Model <input id="scan-model" placeholder="qwen3-4b" spellcheck="false"></label>
         <label>Pass 2 <input id="scan-model-pass2" placeholder="qwen3-8b" spellcheck="false"></label>
         <label>API key <input id="scan-api-key" type="password" autocomplete="off"></label>
-        <label>Batch <input id="scan-batch-size" type="number" min="1" max="50" value="20"></label>
+        <label>Batch <input id="scan-batch-size" type="number" min="1" max="50" value="10"></label>
         <label>Timeout <input id="scan-timeout" type="number" min="1" step="any" value="60"></label>
       </div>
       <p id="ai-note" class="lede" hidden>AI is off. The model settings are ignored.</p>
@@ -314,7 +319,7 @@ summary { cursor: pointer; color: var(--accent); }
 <script>
 const PAGE = 80;
 const STORE = "partition-auditor-ui";
-const phaseNames = {inventory:"Inventory", content:"Content", installation:"Installation", manual_review:"Manual review", classification:"Classification", decisions:"Decisions", reports:"Reports"};
+const phaseNames = {counting:"Counting", inventory:"Inventory", content:"Content", installation:"Installation", manual_review:"Manual review", classification:"Classification", decisions:"Decisions", reports:"Reports"};
 const listNames = {"1":"List 1 KEEP/REVIEW", near:"Near threshold", "2":"List 2", "3":"Register 3", all:"All files"};
 const scanInputs = ["scan-source","scan-output","scan-sha256","scan-resume","scan-no-ai","scan-base-url","scan-model","scan-model-pass2","scan-api-key","scan-batch-size","scan-timeout"];
 let files = [];
@@ -781,6 +786,34 @@ function renderPhases(current) {
     host.appendChild(span);
   });
 }
+function renderScanProgress(state, payload) {
+  const bar = document.getElementById("scan-bar");
+  const wrap = document.getElementById("scan-bar-wrap");
+  const active = state === "running" || state === "paused";
+  const total = Number(payload.phase_total || 0);
+  const done = Number(payload.phase_done || 0);
+  if (active && total > 0) {
+    const pct = Math.max(0, Math.min(100, Math.round((done / total) * 100)));
+    bar.classList.remove("busy");
+    bar.style.width = pct + "%";
+    wrap.setAttribute("aria-valuenow", String(pct));
+  } else if (active) {
+    bar.classList.add("busy");
+    bar.style.width = "";
+    wrap.removeAttribute("aria-valuenow");
+  } else if (state === "finished") {
+    bar.classList.remove("busy");
+    bar.style.width = "100%";
+    wrap.setAttribute("aria-valuenow", "100");
+  } else if (state === "idle" || state === "failed") {
+    bar.classList.remove("busy");
+    bar.style.width = "0";
+    wrap.removeAttribute("aria-valuenow");
+  } else {
+    bar.classList.remove("busy");
+    wrap.removeAttribute("aria-valuenow");
+  }
+}
 function syncLocked(active) {
   document.getElementById("scan-start").disabled = active;
   document.getElementById("scan-pause").disabled = document.getElementById("scan-state").textContent !== "running";
@@ -821,7 +854,9 @@ async function refreshScan() {
   pill.className = "pill " + state;
   setText("scan-phase", phaseNames[payload.phase] || payload.phase || "—");
   setText("scan-files", String(payload.files_processed ?? 0));
+  setText("scan-total", payload.files_total ? " / " + payload.files_total : "");
   setText("scan-errors", String(payload.errors ?? 0));
+  renderScanProgress(state, payload);
   setText("scan-current", payload.current_path ? ("Current file: " + payload.current_path) : "");
   if (payload.error) setText("scan-message", payload.error);
   const list = document.getElementById("scan-error-list");

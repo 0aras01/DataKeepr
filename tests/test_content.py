@@ -239,6 +239,22 @@ def test_scan_writes_extraction_report_without_touching_the_source(tmp_path: Pat
         assert "inside.txt" in (bundled.content_sample or "")
 
 
+def test_driver_inf_is_extracted_as_text(tmp_path: Path):
+    inf = tmp_path / "net.inf"
+    inf.write_text('[Version]\nProviderName="Intel"\nClass=Display\n', encoding="utf-8")
+    result = extract_file(str(inf), rel_path="net.inf", ext="inf", magic=None, size=inf.stat().st_size)
+    assert result.status == "full"
+    assert "ProviderName" in (result.sample or "")
+
+
+def test_utf16_bom_text_is_extracted(tmp_path: Path):
+    inf = tmp_path / "net.inf"
+    inf.write_bytes('[Version]\nProvider=Broadcom\n'.encode("utf-16"))  # BOM + UTF-16LE
+    result = extract_file(str(inf), rel_path="net.inf", ext="inf", magic=None, size=inf.stat().st_size)
+    assert result.status == "full"
+    assert "Provider=Broadcom" in (result.sample or "")
+
+
 def test_second_pass_does_not_reopen_extracted_files(tmp_path: Path):
     from partition_auditor.content import enrich_content
 

@@ -138,6 +138,20 @@ def test_posix_collector_records_a_symlink_target_without_following_it(tmp_path:
     assert meta.size == link.lstat().st_size
 
 
+def test_safe_readlink_returns_none_for_a_regular_file_and_for_value_error(tmp_path: Path, monkeypatch):
+    from partition_auditor.ntfs import _safe_readlink
+
+    regular = tmp_path / "a.txt"
+    regular.write_text("x", encoding="utf-8")
+    assert _safe_readlink(str(regular)) is None
+
+    def boom(_path):
+        raise ValueError("not a symbolic link")
+
+    monkeypatch.setattr(os, "readlink", boom)
+    assert _safe_readlink(str(regular)) is None
+
+
 def test_importing_ntfs_does_not_load_win32_and_the_adapter_refuses_to_start():
     # On Windows pywin32 is real: the adapter applies NTFS signals. NtfsUnavailable
     # applies only where the Win32 calls cannot run. Apply on POSIX only.

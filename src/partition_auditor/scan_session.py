@@ -118,6 +118,9 @@ def database_status(output: Path | str) -> dict:
         "state": "idle",
         "phase": None,
         "files_processed": 0,
+        "files_total": None,
+        "phase_done": 0,
+        "phase_total": None,
         "errors": 0,
         "error": None,
         "error_samples": [],
@@ -134,6 +137,8 @@ def database_status(output: Path | str) -> dict:
         files = database.count("is_dir = 0")
         errors = database.count("scan_error IS NOT NULL")
         samples = _samples(database)
+        total_raw = database.get_meta("files_total")
+        total = int(total_raw) if total_raw and total_raw.isdigit() else None
     finally:
         database.close()
     state = {"complete": "finished", "interrupted": "stopped", "running": "stopped"}.get(status or "", "idle")
@@ -142,6 +147,9 @@ def database_status(output: Path | str) -> dict:
     empty.update(
         state=state,
         files_processed=files,
+        files_total=total,
+        phase_done=files,
+        phase_total=total,
         errors=errors,
         error_samples=samples,
         source=source,
@@ -236,6 +244,9 @@ class ScanSession:
                 "state": "paused" if snap["blocked"] else "running",
                 "phase": snap["phase"],
                 "files_processed": snap["files_processed"],
+                "files_total": snap["files_total"],
+                "phase_done": snap["phase_done"],
+                "phase_total": snap["phase_total"],
                 "errors": snap["errors"],
                 "error": None,
                 "error_samples": snap["error_samples"],
@@ -307,6 +318,9 @@ class ScanSession:
             "state": state,
             "phase": None if state == "finished" else snap["phase"],
             "files_processed": disk["files_processed"],
+            "files_total": disk.get("files_total") or snap["files_total"],
+            "phase_done": disk["files_processed"],
+            "phase_total": disk.get("files_total") or snap["files_total"],
             "errors": disk["errors"],
             "error": error,
             "error_samples": disk["error_samples"],
