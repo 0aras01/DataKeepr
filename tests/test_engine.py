@@ -617,3 +617,30 @@ def test_pool_a_files_are_decided_without_the_model():
     skip = decided_without_model([system_log, note], _ctx())
     assert system_log.path in skip
     assert note.path not in skip
+
+
+def test_model_delete_in_a_user_content_folder_is_held_for_review():
+    rec = _file("Trip/raw0001.dat")
+    rec.ai = _ai_result(verdict="DELETE", confidence=0.99, category="cache", reasons=["looks like cache"])
+    rec.evidence["folder_role"] = {"role": "user_content", "what": "trip photos", "named_unique": False}
+    decide_all([rec], _ctx())
+    assert rec.list_ == "1"
+    assert rec.verdict == "REVIEW"
+    assert "safety rules blocked List 2: folder holds user content (trip photos)" in rec.reasons
+
+
+def test_file_named_unique_by_the_folder_pass_is_held_for_review():
+    rec = _file("Games/Heroes3/slot1.dat")
+    rec.ai = _ai_result(verdict="DELETE", confidence=0.99, category="cache")
+    rec.evidence["folder_role"] = {"role": "reproducible", "what": "installed game", "named_unique": True}
+    decide_all([rec], _ctx())
+    assert rec.list_ == "1"
+    assert any("folder pass named this file unique" in reason for reason in rec.reasons)
+
+
+def test_reproducible_folder_role_does_not_change_a_list_2_decision():
+    rec = _file("Program Files/Foo/misc.bin")
+    rec.ai = _ai_result(category="system", origin_assessment="probably_system")
+    rec.evidence["folder_role"] = {"role": "reproducible", "what": "installed app", "named_unique": False}
+    decide_all([rec], _ctx())
+    assert rec.list_ == "2"

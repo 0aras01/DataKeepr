@@ -570,6 +570,9 @@ def _apply_model(rec: FileRecord, rules: RuleSet) -> None:
     if rules.near_low <= confidence < rules.near_high and verdict == "DELETE":
         rec.evidence["near_threshold"] = True
     blockers = list2_blockers(_preview_delete(rec), rules) if verdict == "DELETE" else []
+    brake = _folder_brake(rec) if verdict == "DELETE" else None
+    if brake:
+        blockers.append(brake)
     if verdict == "DELETE" and not blockers and not _is_very_old(rec, rules):
         rec.verdict = "DELETE"
         rec.list_ = "2"
@@ -590,6 +593,18 @@ def _apply_model(rec: FileRecord, rules: RuleSet) -> None:
         rec.subcategory = "REVIEW_UNSCANNED"
     else:
         rec.subcategory = "REVIEW_POSSIBLE_VALUE"
+
+
+def _folder_brake(rec: FileRecord) -> str | None:
+    """The folder pass can only make a model DELETE safer, never push a file to List 2."""
+    role = (rec.evidence or {}).get("folder_role")
+    if not isinstance(role, dict):
+        return None
+    if role.get("named_unique"):
+        return "folder pass named this file unique"
+    if role.get("role") == "user_content":
+        return f"folder holds user content ({role.get('what') or 'no description'})"
+    return None
 
 
 def _preview_delete(rec: FileRecord) -> FileRecord:
