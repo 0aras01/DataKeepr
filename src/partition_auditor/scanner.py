@@ -159,13 +159,15 @@ def count_files(
     *,
     scandir: ScandirFn | None = None,
     policy: WalkPolicy | None = None,
+    on_directory: Callable[[], None] | None = None,
 ) -> int:
     """Count the non-directory records `iter_records` will yield, reading no metadata.
 
     Only directory listings are read, so the count is cheap next to the walk. It
     follows the walk rules: symlinks, junctions and other-volume points count as
     one record and are not entered; pruned directories contribute nothing; a
-    directory that cannot be listed contributes nothing.
+    directory that cannot be listed contributes nothing. `on_directory` runs
+    before each listing, so a caller can pause or stop a long count there.
     """
     root = os.path.abspath(source)
     listing = scandir or _default_scandir
@@ -174,6 +176,8 @@ def count_files(
     pending = [root]
     while pending:
         directory = pending.pop()
+        if on_directory is not None:
+            on_directory()
         iterator = None
         try:
             iterator = listing(directory)

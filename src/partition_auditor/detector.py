@@ -21,7 +21,7 @@ import yaml
 _AGREEING_EXTENSIONS: dict[str, frozenset[str]] = {
     "pdf": frozenset({"pdf"}),
     "png": frozenset({"png"}),
-    "jpeg": frozenset({"jpg", "jpeg", "jpe"}),
+    "jpeg": frozenset({"jpg", "jpeg", "jpe", "jfif"}),
     "gif": frozenset({"gif"}),
     "zip": frozenset({"zip", "jar", "docx", "xlsx", "xlsm", "pptx", "odt", "ods", "odp", "epub"}),
     "rar": frozenset({"rar"}),
@@ -37,7 +37,7 @@ _AGREEING_EXTENSIONS: dict[str, frozenset[str]] = {
     "riff_wave": frozenset({"wav"}),
     "riff_avi": frozenset({"avi"}),
     "mp3_id3": frozenset({"mp3"}),
-    "mp4": frozenset({"mp4", "m4a", "m4v", "mov"}),
+    "mp4": frozenset({"mp4", "m4a", "m4v", "mov", "avif"}),  # AVIF is an ftyp container too
     "heic_brand": frozenset({"heic", "heif"}),
     "registry": frozenset({"dat"}),
 }

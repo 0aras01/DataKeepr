@@ -209,6 +209,23 @@ def test_scan_counts_the_source_before_the_walk(tmp_path: Path):
         assert db.get_meta("files_total") == "3"
 
 
+def test_stop_pressed_while_counting_stops_before_the_walk(tmp_path: Path):
+    source, output = _tree(tmp_path)
+
+    class StopWhileCounting(ScanControl):
+        def checkpoint(self, phase, record=None, *, count_error=True):
+            if phase == "counting" and self.phase == "counting":
+                self.request_stop()  # Stop pressed while count_files is listing directories
+            super().checkpoint(phase, record, count_error=count_error)
+
+    with pytest.raises(KeyboardInterrupt):
+        run_scan(source, output, enable_ai=False, mode="fast", control=StopWhileCounting())
+    with Database(output / "database" / "file_audit.sqlite") as db:
+        assert db.get_meta("scan_status") == "interrupted"
+        assert db.get_meta("files_total") is None
+        assert db.count("is_dir = 0") == 0
+
+
 def test_console_progress_draws_a_bar_with_a_total(capsys: pytest.CaptureFixture[str]):
     log = ConsoleLog(sys.stderr, interval=0)
     log.total(4)

@@ -153,9 +153,19 @@ def test_zip_is_listed_and_not_unpacked(tmp_path: Path):
     )
     assert "a.txt" in (result.sample or "")
     assert result.status == "partial"
+    assert result.evidence["archive_sizes"]["a.txt"] == 5
     assert content_snapshot(source) == before
     assert not (source / "a.txt").exists()
     assert not (tmp_path / "outside.txt").exists()
+
+
+def test_dll_signature_is_checked_like_an_exe():
+    from partition_auditor.content import _should_check_signature
+    from partition_auditor.models import make_record
+
+    for name in ("tool.exe", "lib.dll"):
+        rec = make_record(path="D:/Tools/" + name, rel_path="Tools/" + name, name=name, ext=name[-3:], magic_type="pe")
+        assert _should_check_signature(rec), name
 
 
 def test_broken_pdf_is_a_visible_failure(tmp_path: Path):
