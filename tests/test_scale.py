@@ -1,5 +1,6 @@
 """Scale, interruption and acceptance checks (FINAL_PLAN.md §16 stage 5 and §17)."""
 
+import json
 import os
 import signal
 import sqlite3
@@ -100,18 +101,15 @@ def test_ctrl_c_mid_classification_resumes_idempotently(tmp_path: Path):
     for index in range(6):
         (source / f"note{index}.txt").write_text("hello", encoding="utf-8")
     output = tmp_path / "out"
-    calls = {"n": 0}
-
-    class StopClient:
-        def complete(self, *, model: str, messages, timeout: float) -> str:
-            calls["n"] += 1
-            raise KeyboardInterrupt
 
     class AnswerClient:
         def complete(self, *, model: str, messages, timeout: float) -> str:
-            import json
-
             body = json.loads(messages[-1]["content"])
+            if "folders" in body:
+                results = [
+                    {"path": item["path"], "role": "unknown", "what": "", "unique": []} for item in body["folders"]
+                ]
+                return json.dumps({"results": results})
             results = []
             for item in body["files"]:
                 results.append(
@@ -135,6 +133,13 @@ def test_ctrl_c_mid_classification_resumes_idempotently(tmp_path: Path):
                     }
                 )
             return json.dumps({"results": results})
+
+    class StopClient(AnswerClient):
+        # The folder pass runs first; Ctrl+C lands on the first file batch.
+        def complete(self, *, model: str, messages, timeout: float) -> str:
+            if "files" in json.loads(messages[-1]["content"]):
+                raise KeyboardInterrupt
+            return super().complete(model=model, messages=messages, timeout=timeout)
 
     before = content_snapshot(source)
     with pytest.raises(KeyboardInterrupt):
