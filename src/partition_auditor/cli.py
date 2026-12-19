@@ -23,6 +23,49 @@ def _model_override(value: str | None) -> str | None:
     return value.strip() or None if value else None
 
 
+def _add_scan_settings(parser: argparse.ArgumentParser) -> None:
+    """Scan settings shared by `scan` and `ui` (where they fill the page's scan form)."""
+    parser.add_argument(
+        "--sha256",
+        choices=("all", "lists"),
+        default="lists",
+        help="all hashes every file; lists (default) hashes files that land on a report",
+    )
+    parser.add_argument("--no-resume", action="store_true", help="Re-read every file instead of continuing")
+    parser.add_argument("--base-url", default="http://127.0.0.1:8888/v1", help="OpenAI-compatible API root")
+    parser.add_argument("--model", default=None, help="Pass 1 model id. Empty uses the rules-file default.")
+    parser.add_argument(
+        "--model-pass2",
+        default=None,
+        help="Pass 2 model id, used only for files still uncertain. Empty uses the rules-file default.",
+    )
+    parser.add_argument("--api-key", default=None, help="Overrides PARTITION_AUDITOR_API_KEY and the Unsloth key file")
+    parser.add_argument("--batch-size", type=int, default=10, help="Files per model request (1-50, default 10)")
+    parser.add_argument("--timeout", type=float, default=60, help="Seconds to wait for each model request (default 60)")
+    parser.add_argument("--temperature", type=float, default=None, help="Sampling temperature for model requests (default 0)")
+    parser.add_argument("--no-ai", action="store_true", help="Skip the model. Rules still run; manual-review formats stay flagged.")
+
+
+def _form_preset(args: argparse.Namespace) -> dict:
+    """The scan settings given to `ui`. Left-out ones are absent, so the page keeps its remembered values."""
+    given = {
+        "source": args.source,
+        "sha256": args.sha256,
+        "base_url": args.base_url,
+        "model": args.model,
+        "model_pass2": args.model_pass2,
+        "batch_size": args.batch_size,
+        "timeout": args.timeout,
+        "temperature": args.temperature,
+    }
+    preset = {key: value for key, value in given.items() if value is not None}
+    if args.no_resume:
+        preset["resume"] = False
+    if args.no_ai:
+        preset["no_ai"] = True
+    return preset
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="partition-auditor",
@@ -54,24 +97,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     scan.add_argument("source", metavar="SOURCE", help="Drive or directory to audit. Never written to.")
     scan.add_argument("--out", required=True, help="Directory on another disk for the database and reports")
-    scan.add_argument(
-        "--sha256",
-        choices=("all", "lists"),
-        default="lists",
-        help="all hashes every file; lists (default) hashes files that land on a report",
-    )
-    scan.add_argument("--no-resume", action="store_true", help="Re-read every file instead of continuing")
-    scan.add_argument("--base-url", default="http://127.0.0.1:8888/v1", help="OpenAI-compatible API root")
-    scan.add_argument("--model", default=None, help="Pass 1 model id. Empty uses the rules-file default.")
-    scan.add_argument(
-        "--model-pass2",
-        default=None,
-        help="Pass 2 model id, used only for files still uncertain. Empty uses the rules-file default.",
-    )
-    scan.add_argument("--api-key", default=None, help="Overrides PARTITION_AUDITOR_API_KEY and the Unsloth key file")
-    scan.add_argument("--batch-size", type=int, default=10, help="Files per model request (1-50, default 10)")
-    scan.add_argument("--timeout", type=float, default=60, help="Seconds to wait for each model request (default 60)")
-    scan.add_argument("--no-ai", action="store_true", help="Skip the model. Rules still run; manual-review formats stay flagged.")
+    _add_scan_settings(scan)
     scan.add_argument(
         "--fast",
         action="store_true",
@@ -95,16 +121,23 @@ def main(argv: list[str] | None = None) -> int:
         help="Local page to run a scan and copy KEEP/REVIEW files. Binds to 127.0.0.1 only.",
         description=(
             "Open a page on this computer. It can start a scan and copy files you select. "
-            "It cannot delete, move, or rename anything on the scanned disk."
+            "It cannot delete, move, or rename anything on the scanned disk. "
+            "The scan options fill the page's scan form each time it opens; options left out keep the values "
+            "the page remembers. --api-key stays in this program and is never sent to the page."
         ),
         epilog=_examples(
             "partition-auditor ui --out E:\\audit",
             "partition-auditor ui --out E:\\audit --port 8765",
+            "partition-auditor ui --out E:\\audit --source D:\\ --model qwen3-4b --model-pass2 qwen3-8b",
         ),
         formatter_class=_FORMAT,
     )
     ui.add_argument("--out", required=True, help="Audit directory for the database, reports, and copy log")
     ui.add_argument("--port", type=int, default=8765, help="Port on 127.0.0.1 (default 8765)")
+    ui.add_argument("--source", default=None, help="Drive or directory for the scan form. Never written to.")
+    _add_scan_settings(ui)
+    # Options left out stay None, so they do not overwrite what the page remembers.
+    ui.set_defaults(sha256=None, base_url=None, batch_size=None, timeout=None)
     bench = sub.add_parser(
         "benchmark",
         help="Time a scan. A given source is only read.",
@@ -152,7 +185,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "list-models":
         return _list_models(args)
     if args.command == "ui":
-        serve_ui(args.out, args.port)
+        serve_ui(args.out, args.port, preset=_form_preset(args), api_key=args.api_key)
         return 0
     try:
         config = config_from_rules(
@@ -162,6 +195,7 @@ def main(argv: list[str] | None = None) -> int:
             model_pass2=_model_override(args.model_pass2),
             batch_size=args.batch_size,
             timeout=args.timeout,
+            temperature=args.temperature,
         )
         summary = run_scan(
             args.source,

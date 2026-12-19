@@ -496,6 +496,28 @@ def test_client_keeps_json_mode_when_the_plain_request_is_refused_too(monkeypatc
     assert "response_format" in captured[2]
 
 
+def test_client_sends_the_configured_temperature(monkeypatch):
+    import urllib.error
+    import urllib.request
+
+    from partition_auditor.classifier import LLMRequestRejected, UrllibChatClient
+
+    captured: list[dict] = []
+
+    def fake_urlopen(request, timeout=None):
+        captured.append(json.loads(request.data))
+        raise urllib.error.HTTPError(request.full_url, 400, "Bad Request", {}, None)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    messages = [{"role": "user", "content": "x"}]
+    for config in (ClassifierConfig(base_url="http://model.example/v1"),
+                   ClassifierConfig(base_url="http://model.example/v1", temperature=1)):
+        with pytest.raises(LLMRequestRejected):
+            UrllibChatClient(config).complete(model="m", messages=messages, timeout=5)
+    assert captured[0]["temperature"] == 0
+    assert captured[-1]["temperature"] == 1
+
+
 def test_loopback_endpoint_is_reached_without_the_proxy_variables(monkeypatch):
     import http.server
     import threading
