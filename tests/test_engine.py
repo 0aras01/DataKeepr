@@ -176,6 +176,23 @@ def test_personal_signal_overrides_the_reusable_category():
     assert rec.subcategory == "KEEP_HIGH_VALUE"
 
 
+def test_model_delete_held_off_list_2_says_which_safety_rule_blocked_it():
+    # Seen on a real scan: a public tool's .zip got DELETE 0.99 from the model but
+    # stayed REVIEW, and the report showed only the model's case for deleting it.
+    rec = _file("Tools/Dependencies_x64_Release.zip", magic_type="zip")
+    rec.ai = _ai_result(
+        verdict="DELETE",
+        confidence=0.99,
+        category="archive",
+        origin_assessment="probably_download",
+        reasons=["public release, can be downloaded again"],
+    )
+    decide_all([rec], _ctx())
+    assert rec.list_ == "1"
+    assert rec.verdict == "REVIEW"
+    assert "safety rules blocked List 2: personal-type file" in rec.reasons
+
+
 def test_reusable_model_keep_with_a_blocker_stays_review():
     rec = _file("Users/Jan/Downloads/setup.bin", zone_id=3)
     rec.ai = _ai_result(category="download", origin_assessment="probably_download", confidence=0.8)
@@ -271,6 +288,39 @@ def test_unsigned_or_tampered_executable_stays_review():
         assert rec.verdict == "REVIEW", status
         assert rec.evidence["rule"] == "unsigned_executable", status
         assert any("digital signature" in reason for reason in rec.reasons), status
+
+
+def test_signed_dll_is_a_list_2_candidate_and_an_unsigned_one_stays_review():
+    for status, expected_list, expected_rule in (
+        ("valid", "2", "signed_executable"),
+        ("unsigned", "1", "unsigned_executable"),
+    ):
+        rec = _file("Test1/helper.dll", magic_type="pe", mtime=1700000000.0, ctime=1700000000.0)
+        rec.evidence["authenticode"] = {"status": status, "code": "0x00000000"}
+        decide_all([rec], _ctx())
+        assert rec.list_ == expected_list, status
+        assert rec.evidence["rule"] == expected_rule, status
+
+
+def test_copy_of_a_member_of_the_archive_next_to_it_is_a_list_2_candidate():
+    # Tools/Pack.zip unpacked into Tools/Pack/: same path and size as a member means the
+    # archive, which never reaches List 2 itself, still holds the file.
+    archive = _file("Tools/Pack.zip", magic_type="zip")
+    archive.evidence["archive_sizes"] = {"bin/lib.dll": 10, "settings.ini": 10, "readme.txt": 10}
+    copy = _file("Tools/Pack/bin/lib.dll", magic_type="pe")
+    edited = _file("Tools/Pack/settings.ini")
+    edited.size = 11  # changed after unpacking: the archive no longer holds this version
+    kept = _file("Tools/Pack/readme.txt")
+    kept.ai = _ai_result(verdict="KEEP", category="document", origin_assessment="user_created")
+    extra = _file("Tools/Pack/notes.txt")  # not in the archive
+    decide_all([archive, copy, edited, kept, extra], _ctx())
+    assert copy.list_ == "2"
+    assert copy.evidence["rule"] == "archive_copy"
+    assert "Tools/Pack.zip" in copy.reasons[0]
+    assert edited.evidence.get("rule") != "archive_copy"
+    assert kept.verdict == "KEEP"
+    assert extra.evidence.get("rule") != "archive_copy"
+    assert archive.list_ == "1"
 
 
 def test_signed_executable_in_a_protected_area_stays_review():
@@ -420,6 +470,78 @@ def test_scan_of_a_driver_tree_writes_a_package_report(tmp_path: Path):
             assert rec.list_ == "2", name
 
 
+def test_autorun_inf_next_to_a_dll_is_not_a_driver_package():
+    """A copied wedding DVD or game CD: autorun.inf + player DLL, user videos and notes."""
+    files = [
+        _file("Wesele2005/autorun.inf", content_sample="[autorun]\nopen=player.exe\n"),
+        _file("Wesele2005/player.exe", magic_type="pe"),
+        _file("Wesele2005/player.dll", magic_type="pe"),
+        _file("Wesele2005/VIDEO_TS/VTS_01_1.VOB"),
+        _file("Wesele2005/film_slubny.mpg"),
+        _file("Wesele2005/goscie.txt"),
+        _file("Tools/setup/ieuinit.inf", content_sample="[Version]\nSignature=$CHICAGO$\nAdvancedINF=2.5\n"),
+        _file("Tools/setup/helper.dll", magic_type="pe"),
+        _file("Tools/setup/notes.txt"),
+    ]
+    decide_all(files, _ctx())
+    for rec in files:
+        assert rec.list_ != "2", rec.rel_path
+        assert not rec.evidence.get("driver_package"), rec.rel_path
+
+
+def test_driver_package_never_overrides_a_model_keep():
+    files = _driver_pkg(**{"Custom/save.dat": {}})
+    save = next(rec for rec in files if rec.name == "save.dat")
+    save.ai = _ai_result(verdict="KEEP", category="game_save", origin_assessment="probably_user_document")
+    decide_all(files, _ctx())
+    assert save.list_ == "1"
+    assert not save.evidence.get("driver_package")
+
+
+def test_driver_package_under_a_relocated_business_onedrive_stays_off_list_2():
+    files = _driver_pkg("OneDrive - Contoso/Drivers/x")
+    decide_all(files, _ctx())
+    assert all(rec.list_ != "2" for rec in files)
+
+
+def test_origin_alone_does_not_flip_user_content_to_delete():
+    rec = _file("Program Files/OldGame/save/slot1.sav")
+    rec.ai = _ai_result(verdict="REVIEW", confidence=0.92, category="game_save", origin_assessment="probably_system")
+    decide_all([rec], _ctx())
+    assert rec.list_ == "1"
+    assert rec.verdict == "REVIEW"
+
+
+def test_old_file_copied_onto_the_partition_is_still_very_old():
+    import time as _time
+
+    now = _time.time()
+    rec = _file("Program Files/Foo/misc.bin", mtime=now - 22 * 365.25 * 86400, ctime=now - 365.25 * 86400)
+    rec.ai = _ai_result(verdict="DELETE", confidence=0.97, category="cache", origin_assessment="probably_cache")
+    decide_all([rec], _ctx())
+    assert rec.list_ == "1"
+    assert any("older than" in reason for reason in rec.reasons)
+
+
+def test_unfinished_pass_1_result_is_held_for_review():
+    """Pass 2 never ran (endpoint failed, then a --no-ai rerun): no List 2 on pass 1 alone."""
+    rec = _file("Tools/stare_notatki.txt", mtime=1700000000.0, ctime=1700000000.0)
+    rec.ai = _ai_result(verdict="DELETE", confidence=0.92, category="cache", origin_assessment="probably_cache")
+    rec.ai["complete"] = False
+    decide_all([rec], _ctx())
+    assert rec.list_ == "1"
+    assert rec.verdict == "REVIEW"
+    assert rec.subcategory == "REVIEW_UNSCANNED"
+
+
+def test_cache_image_in_a_protected_area_is_not_automatically_keep():
+    rec = _file("Users/Jan/AppData/Local/Microsoft/Windows/INetCache/IE/ABC/logo[1].png", magic_type="png")
+    decide_all([rec], _ctx())
+    assert rec.pool != "B"
+    assert rec.verdict != "KEEP"
+    assert rec.list_ != "2"
+
+
 def test_duplicate_of_a_kept_file_stays_on_list_1():
     keep = _file("Users/Jan/Documents/umowa.pdf", magic_type="pdf", quick_hash="same")
     copy = _file("Users/Jan/Downloads/umowa-copy.pdf", magic_type="pdf", quick_hash="same")
@@ -485,3 +607,67 @@ def test_scan_writes_the_three_reports_and_does_not_modify_the_source(tmp_path: 
     thumbs = list((out / "thumbnails").glob("*.jpg")) if (out / "thumbnails").exists() else []
     assert thumbs
     assert content_snapshot(source) == before_content
+
+
+def test_pool_a_files_are_decided_without_the_model():
+    from partition_auditor.engine import decided_without_model
+
+    system_log = _file("Windows/System32/catroot2/edb.log", owner_sid="S-1-5-18")
+    note = _file("Users/Jan/Desktop/notes.txt")
+    skip = decided_without_model([system_log, note], _ctx())
+    assert system_log.path in skip
+    assert note.path not in skip
+
+
+def test_model_delete_in_a_user_content_folder_is_held_for_review():
+    rec = _file("Trip/raw0001.dat")
+    rec.ai = _ai_result(verdict="DELETE", confidence=0.99, category="cache", reasons=["looks like cache"])
+    rec.evidence["folder_role"] = {"role": "user_content", "what": "trip photos", "named_unique": False}
+    decide_all([rec], _ctx())
+    assert rec.list_ == "1"
+    assert rec.verdict == "REVIEW"
+    assert "safety rules blocked List 2: folder holds user content (trip photos)" in rec.reasons
+
+
+def test_file_named_unique_by_the_folder_pass_is_held_for_review():
+    rec = _file("Games/Heroes3/slot1.dat")
+    rec.ai = _ai_result(verdict="DELETE", confidence=0.99, category="cache")
+    rec.evidence["folder_role"] = {"role": "reproducible", "what": "installed game", "named_unique": True}
+    decide_all([rec], _ctx())
+    assert rec.list_ == "1"
+    assert any("folder pass named this file unique" in reason for reason in rec.reasons)
+
+
+def test_reproducible_folder_role_does_not_change_a_list_2_decision():
+    rec = _file("Program Files/Foo/misc.bin")
+    rec.ai = _ai_result(category="system", origin_assessment="probably_system")
+    rec.evidence["folder_role"] = {"role": "reproducible", "what": "installed app", "named_unique": False}
+    decide_all([rec], _ctx())
+    assert rec.list_ == "2"
+
+
+def test_build_output_next_to_a_project_file_is_list_2_without_the_model():
+    from partition_auditor.engine import decided_without_model
+
+    project = _file("source/repos/Dll1/Dll1/Dll1.vcxproj")
+    source = _file("source/repos/Dll1/Dll1/dllmain.cpp")
+    pdb = _file("source/repos/Dll1/Dll1/Release/Dll1.pdb")
+    obj = _file("source/repos/Dll1/Dll1/Release/dllmain.obj")
+    dll = _file("source/repos/Dll1/x64/Release/Dll1.dll", magic_type="pe")
+    solution = _file("source/repos/Dll1/Dll1.sln")
+    net = _file("Projects/App/bin/Debug/net8.0/App.dll", magic_type="pe")
+    csproj = _file("Projects/App/App.csproj")
+    photo = _file("Projects/App/bin/Debug/net8.0/logo.png", magic_type="png")
+    stray = _file("Projects/Notes/Release/plan.dat")  # no project file next to Release/
+    records = [project, source, pdb, obj, dll, solution, net, csproj, photo, stray]
+    skip = decided_without_model(records, _ctx())
+    decide_all(records, _ctx())
+    for rec in (pdb, obj, dll, net):
+        assert rec.list_ == "2", rec.reasons
+        assert rec.pool == "A"
+        assert rec.evidence["rule"] == "build_output"
+        assert "build output" in rec.reasons[0]
+        assert rec.path in skip
+    assert source.list_ == "1"  # the source code itself stays
+    assert photo.list_ == "1"  # personal-type files keep the §9.1 override
+    assert stray.list_ != "2" and stray.path not in skip

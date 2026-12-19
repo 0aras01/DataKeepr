@@ -136,8 +136,10 @@ def write_decision_reports(
     if ai_unreachable or ai_invalid:
         ai_warning = (
             f"Warning: the model could not classify {ai_unreachable + ai_invalid} files "
-            f"({ai_unreachable} unreachable endpoint, {ai_invalid} invalid responses). "
-            "They stay REVIEW — resume the scan with the endpoint running."
+            f"({ai_unreachable} unreachable endpoint, {ai_invalid} invalid responses). They stay REVIEW"
+            # A resume asks the model again only about files it could not reach;
+            # an invalid answer is stored as final.
+            + (" — resume the scan with the endpoint running to classify the unreachable ones." if ai_unreachable else ".")
         )
     counts = {"1": len(keep), "2": len(delete), "3": len(unscanned)}
     headline = (
@@ -260,9 +262,12 @@ def _driver_packages_report(path: Path, packages: dict[str, dict]) -> None:
     lines = [
         "# Driver packages",
         "",
-        "Folders recognised as redistributable driver packages (an .inf next to .cat/.sys/.dll, "
-        "or an installer wrapper above one). Every non-personal file inside is a List 2 candidate; "
-        "personal-type files keep their own review path. Nothing is deleted automatically.",
+        (
+            "Folders recognised as redistributable driver packages (a device-driver .inf with a [Version] "
+            "Class next to .cat/.sys/.dll, or an installer wrapper above one). Every non-personal file "
+            "inside is a List 2 candidate; personal-type files and files the model wants to keep follow "
+            "their own review path. Nothing is deleted automatically."
+        ),
         "",
     ]
     if not packages:

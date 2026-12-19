@@ -7,6 +7,8 @@ import pytest
 
 from partition_auditor.classifier import (
     ClassifierConfig,
+    LLMRequestRejected,
+    LLMTimeout,
     LLMUnreachable,
     check_endpoint,
     classify_records,
@@ -460,13 +462,227 @@ def test_client_requests_json_object_and_falls_back_when_unsupported(monkeypatch
         return FakeResponse()
 
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
-    client = UrllibChatClient(ClassifierConfig())
+    # A non-loopback host: loopback endpoints use a proxy-free opener, not urlopen.
+    client = UrllibChatClient(ClassifierConfig(base_url="http://model.example/v1"))
     messages = [{"role": "user", "content": "x"}]
     client.complete(model="m", messages=messages, timeout=5)
     assert captured[0]["response_format"] == {"type": "json_object"}
     assert "response_format" not in captured[1]
     client.complete(model="m", messages=messages, timeout=5)
     assert "response_format" not in captured[2]
+
+
+def test_client_keeps_json_mode_when_the_plain_request_is_refused_too(monkeypatch):
+    import urllib.error
+    import urllib.request
+
+    from partition_auditor.classifier import LLMRequestRejected, UrllibChatClient
+
+    captured: list[dict] = []
+
+    def fake_urlopen(request, timeout=None):
+        captured.append(json.loads(request.data))
+        raise urllib.error.HTTPError(request.full_url, 400, "Bad Request", {}, None)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    client = UrllibChatClient(ClassifierConfig(base_url="http://model.example/v1"))
+    messages = [{"role": "user", "content": "x"}]
+    with pytest.raises(LLMRequestRejected):
+        client.complete(model="m", messages=messages, timeout=5)
+    with pytest.raises(LLMRequestRejected):
+        client.complete(model="m", messages=messages, timeout=5)
+    assert "response_format" in captured[0]
+    assert "response_format" not in captured[1]
+    assert "response_format" in captured[2]
+
+
+def test_loopback_endpoint_is_reached_without_the_proxy_variables(monkeypatch):
+    import http.server
+    import threading
+
+    from partition_auditor.classifier import list_models
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = json.dumps({"data": [{"id": "m1"}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            return
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # A dead proxy and a CIDR-only NO_PROXY, as on corporate machines.
+        for name in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"):
+            monkeypatch.setenv(name, "http://127.0.0.1:9")
+        for name in ("NO_PROXY", "no_proxy"):
+            monkeypatch.setenv(name, "127.0.0.0/8")
+        port = server.server_address[1]
+        assert list_models(ClassifierConfig(base_url=f"http://127.0.0.1:{port}/v1"), timeout=5) == ["m1"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_refused_batch_is_split_and_only_the_refused_file_becomes_review(tmp_path: Path):
+    from partition_auditor.classifier import LLMRequestRejected
+
+    names = ("a.txt", "b.txt", "poison.txt", "d.txt")
+    records = [
+        make_record(path=f"D:\\{name}", rel_path=name, name=name, ext="txt", quick_hash=name, size=1)
+        for name in names
+    ]
+    db = _store(tmp_path, *records)
+
+    class RefusingClient:
+        calls = 0
+
+        def complete(self, *, model, messages, timeout):
+            RefusingClient.calls += 1
+            files = json.loads(messages[-1]["content"])["files"]
+            paths = [item["path"] for item in files]
+            if any(path.endswith("poison.txt") for path in paths):
+                raise LLMRequestRejected("HTTP Error 400: Bad Request — exceeds the context size")
+            return _response([_payload(path) for path in paths])
+
+    config = ClassifierConfig(batch_size=4, retry_batch_size=2, max_retries=0, pass1_keep=0.85)
+    classify_records(db, config, RefusingClient(), output=tmp_path)
+    for rec in records:
+        stored = db.get_file(rec.path)
+        if rec.name == "poison.txt":
+            assert stored.verdict == "REVIEW"
+            assert stored.ai["valid"] is False
+            assert any("refused" in error for error in stored.ai["validation_errors"])
+        else:
+            assert stored.verdict == "KEEP", rec.path
+    db.close()
+
+
+def test_timed_out_batch_is_split_but_a_hung_server_still_stops_the_scan(tmp_path: Path):
+    from partition_auditor.classifier import LLMTimeout
+
+    def records(prefix: str):
+        return [
+            make_record(path=f"D:\\{prefix}{i}.txt", rel_path=f"{prefix}{i}.txt", name=f"{prefix}{i}.txt",
+                        ext="txt", quick_hash=f"{prefix}{i}", size=1)
+            for i in range(4)
+        ]
+
+    class SlowClient:  # answers at most `limit` files within the timeout
+        def __init__(self, limit: int) -> None:
+            self.limit = limit
+
+        def complete(self, *, model, messages, timeout):
+            paths = [item["path"] for item in json.loads(messages[-1]["content"])["files"]]
+            if len(paths) > self.limit:
+                raise LLMTimeout("no answer within 60 s")
+            return _response([_payload(path) for path in paths])
+
+    config = ClassifierConfig(batch_size=4, retry_batch_size=2, max_retries=0, retry_backoff=0, pass1_keep=0.85)
+    slow = records("slow")
+    (tmp_path / "slow").mkdir()
+    db = _store(tmp_path / "slow", *slow)
+    classify_records(db, config, SlowClient(limit=2), output=tmp_path / "slow")
+    assert all(db.get_file(rec.path).verdict == "KEEP" for rec in slow)
+    db.close()
+
+    (tmp_path / "hung").mkdir()
+    db = _store(tmp_path / "hung", *records("hung"))
+    with pytest.raises(LLMUnreachable, match="--timeout"):
+        classify_records(db, config, SlowClient(limit=0), output=tmp_path / "hung")
+    db.close()
+
+
+def test_a_read_timeout_is_a_timeout_but_a_failed_connect_is_unreachable(monkeypatch: pytest.MonkeyPatch):
+    import urllib.error
+
+    from partition_auditor import classifier
+
+    client = classifier.UrllibChatClient(ClassifierConfig(base_url="http://model.example/v1"))
+    for error, expected in (
+        (TimeoutError("timed out"), classifier.LLMTimeout),
+        (urllib.error.URLError(TimeoutError("timed out")), LLMUnreachable),
+    ):
+        def fail(request, *, timeout, error=error):
+            raise error
+
+        monkeypatch.setattr(classifier, "_open", fail)
+        with pytest.raises(LLMUnreachable) as caught:
+            client.complete(model="m", messages=[], timeout=1)
+        assert type(caught.value) is expected
+
+
+def test_malformed_model_values_are_rejected_not_raised(tmp_path: Path):
+    path = r"D:\notes.txt"
+    assert validate_response(_payload(path, category=["document"]), path)
+    assert validate_response(_payload(path, verdict={"KEEP": 1}), path)
+    assert validate_response(_payload(path, origin_assessment=["probably_download"]), path)
+    assert validate_response(_payload(path, content_read=["full"]), path)
+    rec = make_record(path=path, rel_path="notes.txt", name="notes.txt", ext="txt", quick_hash="m1", size=10)
+    db = _store(tmp_path, rec)
+    payload = _payload(path, reasons=[{"reason": "a note"}])
+    del payload["summary"]
+    classify_records(db, ClassifierConfig(max_retries=0), FakeClient([_response([payload])]), output=tmp_path)
+    stored = db.get_file(path)
+    assert stored.verdict == "REVIEW"
+    assert stored.ai["valid"] is False
+    db.close()
+
+
+def test_a_delete_without_any_reason_is_not_accepted():
+    path = r"D:\Stuff\thing.dat"
+    bare = {
+        "path": path,
+        "category": "unknown",
+        "contains_personal_data": False,
+        "contains_financial_or_legal_information": False,
+        "contains_unique_user_content": False,
+        "verdict": "DELETE",
+        "confidence": 0.97,
+        "uncertainties": [],
+    }
+    assert any("reason" in error for error in validate_response(bare, path))
+    assert validate_response({**bare, "reasons": ["Installer cache, downloadable again."]}, path) == []
+
+
+def test_a_reusable_pass1_keep_below_the_delete_bar_goes_to_pass_2(tmp_path: Path):
+    path = r"D:\Stuff\notes.txt"
+    rec = make_record(path=path, rel_path="Stuff/notes.txt", name="notes.txt", ext="txt", quick_hash="r1", size=10)
+    db = _store(tmp_path, rec)
+    keep = _payload(
+        path,
+        confidence=0.9,
+        category="download",
+        origin_assessment="probably_download",
+        contains_personal_data=False,
+        contains_unique_user_content=False,
+    )
+    client = FakeClient([_response([keep]), _response([keep])])
+    classify_records(db, ClassifierConfig(pass1_keep=0.85, pass1_delete=0.95), client, output=tmp_path)
+    assert len(client.calls) == 2
+    assert db.get_file(path).ai["pass"] == 2
+    db.close()
+
+
+def test_a_cached_answer_is_reused_for_a_content_duplicate(tmp_path: Path):
+    first = make_record(path=r"D:\a.txt", rel_path="a.txt", name="a.txt", ext="txt", quick_hash="same", size=1)
+    second = make_record(path=r"D:\b.txt", rel_path="b.txt", name="b.txt", ext="txt", quick_hash="same", size=1)
+    db = _store(tmp_path, first, second)
+    config = ClassifierConfig(batch_size=1, max_retries=0, retry_backoff=0, pass1_keep=0.85)
+    client = FakeClient([_response([_payload(first.path)]), LLMUnreachable("refused")])
+    with pytest.raises(LLMUnreachable):
+        classify_records(db, config, client, output=tmp_path)
+    classify_records(db, config, FakeClient([]), output=tmp_path)
+    stored = db.get_file(second.path)
+    assert stored.ai["valid"] is True
+    assert stored.verdict == "KEEP"
+    db.close()
 
 
 def test_default_batch_size_is_small_model_friendly():
@@ -601,6 +817,45 @@ def test_check_endpoint_passes_on_the_second_try(monkeypatch):
     assert calls["n"] == 2
 
 
+class _ProbeClient:
+    """Answers the start-up test request, or raises `errors[model]` for that model."""
+
+    def __init__(self, errors=None):
+        self.errors = errors or {}
+        self.models: list[str] = []
+
+    def complete(self, *, model, messages, timeout):
+        self.models.append(model)
+        if model in self.errors:
+            raise self.errors[model]
+        return '{"ok": true}'
+
+
+def test_check_endpoint_stops_when_a_model_refuses_the_test_request(monkeypatch):
+    # GNAI's GPT models refuse temperature 0 with HTTP 400. Without this check every
+    # batch was split down to single files and all of them ended up REVIEW.
+    import partition_auditor.classifier as classifier_mod
+
+    monkeypatch.setattr(classifier_mod, "list_models", lambda config, *, timeout=None: [])
+    refusal = LLMRequestRejected("HTTP Error 400: 'temperature' does not support 0.0 with this model")
+    client = _ProbeClient({"gpt-x": refusal})
+    with pytest.raises(LLMUnreachable) as caught:
+        check_endpoint(ClassifierConfig(model_pass1="small", model_pass2="gpt-x"), client=client)
+    assert client.models == ["small", "gpt-x"]
+    assert "gpt-x" in str(caught.value)
+    assert "temperature" in str(caught.value)
+
+
+def test_check_endpoint_lets_a_slow_first_answer_through(monkeypatch):
+    # A model that is still loading may miss the timeout; the batch retries handle that.
+    import partition_auditor.classifier as classifier_mod
+
+    monkeypatch.setattr(classifier_mod, "list_models", lambda config, *, timeout=None: [])
+    client = _ProbeClient({"same": LLMTimeout("no answer within 60 s")})
+    check_endpoint(ClassifierConfig(model_pass1="same", model_pass2="same"), client=client)
+    assert client.models == ["same"]
+
+
 def test_scan_with_ai_enabled_does_not_touch_the_output_when_the_endpoint_is_down(tmp_path: Path, monkeypatch):
     import partition_auditor.classifier as classifier_mod
 
@@ -649,3 +904,34 @@ def test_scan_with_ai_disabled_still_flags_a_rar(tmp_path: Path):
         assert note is not None
         assert note.list_ == "1"
         assert note.verdict == "REVIEW"
+
+
+def test_files_the_engine_decides_without_the_model_are_not_sent(tmp_path: Path):
+    system = make_record(
+        path=r"D:\Windows\System32\catroot2\edb.log",
+        rel_path="Windows/System32/catroot2/edb.log",
+        name="edb.log",
+        ext="log",
+        size=4,
+    )
+    note = make_record(path=r"D:\notes.txt", rel_path="notes.txt", name="notes.txt", ext="txt", size=4)
+    db = _store(tmp_path, system, note)
+    client = FakeClient([_response([_payload(note.path, confidence=0.97)])])
+    classify_records(db, ClassifierConfig(pass1_keep=0.85), client, output=tmp_path, skip_paths={system.path})
+    sent = json.loads(client.calls[0]["messages"][1]["content"])["files"]
+    assert [item["path"] for item in sent] == [note.path]
+    db.close()
+
+
+def test_file_prompt_carries_the_folder_roles():
+    from partition_auditor.classifier import PROMPT_VERSION, build_messages
+
+    rec = make_record(path=r"D:\Trip\a.dat", rel_path="Trip/a.dat", name="a.dat", ext="dat", size=1)
+    rec.evidence["folder_role"] = {"role": "user_content", "what": "trip photos", "named_unique": True}
+    rec.evidence["ancestor_roles"] = [{"path": "D:\\", "role": "mixed", "what": "old system disk"}]
+    messages = build_messages([rec], pass_no=1, siblings={})
+    item = json.loads(messages[1]["content"])["files"][0]
+    assert item["folder_role"]["named_unique"] is True
+    assert item["ancestor_roles"][0]["role"] == "mixed"
+    assert "folder_role" in messages[0]["content"]
+    assert PROMPT_VERSION == 2

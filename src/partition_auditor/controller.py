@@ -21,7 +21,8 @@ from . import __version__
 from .classifier import ClassifierConfig, UrllibChatClient, check_endpoint, classify_records
 from .content import enrich_content
 from .db import Database
-from .engine import DecisionContext, decide_all, load_rules
+from .engine import DecisionContext, decide_all, decided_without_model, load_rules
+from .folders import run_folder_pass
 from .installation import write_installation
 from .inventory import write_inventory, write_inventory_status
 from .manual_review import apply_manual_review, is_manual_review
@@ -83,7 +84,10 @@ class ConsoleLog:
         errors: int,
         path: str | None = None,
         total: int | None = None,
+        base: int = 0,
     ) -> None:
+        """`base` is how many of `files` were already done before this run (resume);
+        they count toward the bar but not toward the rate and the ETA."""
         now = time.monotonic()
         with self._lock:
             if now - self._last < self._interval:
@@ -92,7 +96,7 @@ class ConsoleLog:
             if total is not None:
                 self._total = total
             elapsed = max(now - self._phase_started, 1e-9)
-            rate = files / elapsed
+            rate = max(files - base, 0) / elapsed
             eta = _eta(files, self._total, rate)
             where = f"  {_short_path(path)}" if path else ""
             phase = self._phase or "scan"
@@ -312,7 +316,7 @@ def run_scan(
     client = ai_client or UrllibChatClient(config)
     if enable_ai and mode == "full" and ai_client is None:
         # Fail fast: an unreachable model stops the scan before anything is written.
-        check_endpoint(config)
+        check_endpoint(config, client=client)
     output_path = Path(output)
     output_path.mkdir(parents=True, exist_ok=True)
     database_path = output_path / "database" / "file_audit.sqlite"
@@ -341,9 +345,13 @@ def run_scan(
             if db.get_meta("scan_started") is None:
                 db.set_meta("scan_started", _now())
             skip = _resume_skip(db, resume=resume, mode=mode, sha256_mode=sha256_mode)
+            # Stored files the walk will not yield again. Every stored directory is in
+            # `skip`; stored files left out of it (unread after --fast, digest missing,
+            # scan errors) are walked again and must not be counted twice.
+            baseline = len(skip) - db.count("is_dir = 1") if resume else 0
             if control is not None:
                 if resume:
-                    control.prime(files=db.count("is_dir = 0"), errors=db.count("scan_error IS NOT NULL"))
+                    control.prime(files=baseline, errors=db.count("scan_error IS NOT NULL"))
                 else:
                     control.prime(files=0, errors=0)
             if log is not None:
@@ -357,7 +365,12 @@ def run_scan(
             _log_phase(log, "count")
             t0 = time.perf_counter()
             _checkpoint(control, "counting")
-            files_total = count_files(source_abs, policy=policy)
+            files_total = count_files(
+                source_abs,
+                policy=policy,
+                # Pause/Stop must work during a long count, not only once the walk starts.
+                on_directory=None if control is None else (lambda: control.checkpoint("counting")),
+            )
             db.set_meta("files_total", str(files_total))
             if control is not None:
                 control.set_total(files_total)
@@ -365,9 +378,9 @@ def run_scan(
                 log.total(files_total)
             timings["count"] = time.perf_counter() - t0
 
-            baseline = db.count("is_dir = 0") if resume else 0
             _log_phase(log, "walk", total=files_total)
             t0 = time.perf_counter()
+            _checkpoint(control, "inventory")
             deferred = _walk_into_db(
                 db,
                 source_abs,
@@ -407,7 +420,30 @@ def run_scan(
             t0 = time.perf_counter()
             _checkpoint(control, "installation")
             write_installation(db, output_path)
+            locations = [row["install_location"] for row in db.list_installed_apps() if row["install_location"]]
             timings["installation"] = time.perf_counter() - t0
+
+            skip: set[str] = set()
+            if enable_ai and mode == "full":
+                # FINAL_PLAN §2: files the engine decides by rule never reach the model.
+                skip = decided_without_model(
+                    list(db.iter_files()), DecisionContext(rules=load_rules(), install_locations=locations)
+                )
+                _log_phase(log, "folders")
+                t0 = time.perf_counter()
+                _checkpoint(control, "folders")
+                with_role, judged = run_folder_pass(
+                    db,
+                    config,
+                    client,
+                    skip_paths=skip,
+                    on_progress=(
+                        None if control is None and log is None else _classify_progress(control, log, "folders")
+                    ),
+                )
+                db.set_meta("folders_judged", str(judged))
+                db.set_meta("folders_with_role", str(with_role))
+                timings["folders"] = time.perf_counter() - t0
 
             _log_phase(log, "classify")
             t0 = time.perf_counter()
@@ -421,6 +457,7 @@ def run_scan(
                     client,
                     output=output_path,
                     on_progress=None if control is None and log is None else _classify_progress(control, log),
+                    skip_paths=skip,
                 )
                 _checkpoint(control, "manual_review")
                 _apply_manual_review(db)
@@ -430,7 +467,6 @@ def run_scan(
             t0 = time.perf_counter()
             _checkpoint(control, "decisions")
             records = list(db.iter_files())
-            locations = [row["install_location"] for row in db.list_installed_apps() if row["install_location"]]
             decide_all(records, DecisionContext(rules=load_rules(), install_locations=locations))
             _upsert_batches(db, [rec for rec in records if not rec.is_dir])
             timings["decide"] = time.perf_counter() - t0
@@ -520,26 +556,29 @@ def _checkpoint(control: ScanControl | None, phase: str) -> None:
 def _enrich_progress(control: ScanControl | None, log: ConsoleLog | None, total: int):
     """Per-record counter for the content phase, without committing per file."""
     seen = 0
+    errors = 0
 
     def progress(rec) -> None:
-        nonlocal seen
+        nonlocal seen, errors
         if rec.is_dir:
             return
         seen += 1
+        if rec.scan_error:
+            errors += 1
         if control is not None:
             control.set_phase_progress(seen, total)
         if log is not None:
-            log.tick(files=seen, errors=0, path=rec.path)
+            log.tick(files=seen, errors=errors, path=rec.path)
 
     return progress
 
 
-def _classify_progress(control: ScanControl | None, log: ConsoleLog | None):
+def _classify_progress(control: ScanControl | None, log: ConsoleLog | None, phase: str = "classification"):
     """Model batches report `(done, total)` for the pass that is running."""
 
     def progress(done: int, total: int) -> None:
         if control is not None:
-            control.checkpoint("classification")
+            control.checkpoint(phase)
             control.set_phase_progress(done, total)
         if log is not None:
             log.tick(files=done, errors=0, total=total)
@@ -691,7 +730,7 @@ def _walk_into_db(
             if rec.scan_error and rec.path not in skip_paths:
                 seen_errors += 1
             if log is not None:
-                log.tick(files=files_baseline + seen_files, errors=seen_errors, path=rec.path)
+                log.tick(files=files_baseline + seen_files, errors=seen_errors, path=rec.path, base=files_baseline)
         if control is not None:
             control.note_record(rec, count_error=rec.path not in skip_paths)
         hold = control is not None and (control.pause_requested() or control.stop_requested())

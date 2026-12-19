@@ -274,14 +274,15 @@ _WALK_POLICY = default_walk_policy()
 
 
 def _should_check_signature(rec) -> bool:
-    """Only plain .exe: a valid Authenticode signature makes it a published program.
+    """Only plain .exe and .dll: a valid Authenticode signature makes it a published program.
 
     Bulk trees (WinSxS, Windows\\Installer, node_modules) are skipped — they are
     rule-based delete candidates and never asked about.
     """
     if rec.is_dir or rec.is_reparse_point or rec.scan_error:
         return False
-    if rec.ext != "exe" or (rec.magic_type or "").casefold() != "pe":
+    # ponytail: about 2-4 ms per file, so ~2 min for 40k DLLs; skip pool A/B trees if that hurts.
+    if rec.ext not in {"exe", "dll"} or (rec.magic_type or "").casefold() != "pe":
         return False
     if "authenticode" in (rec.evidence or {}):
         return False
@@ -473,6 +474,8 @@ def _zip(handle: BinaryIO, evidence: dict) -> Extraction:
         members = [(info.filename, info.file_size) for info in archive.infolist() if not info.is_dir()]
     listed, status, warnings = classify_archive_members(members)
     evidence["archive_entries"] = listed
+    # The engine matches an unpacked copy next to the archive by path and size.
+    evidence["archive_sizes"] = dict(members[: len(listed)])
     if warnings:
         evidence["archive_warnings"] = warnings
     sample = "\n".join(listed)
@@ -491,6 +494,7 @@ def _tar(handle: BinaryIO, evidence: dict) -> Extraction:
                 break
     listed, status, warnings = classify_archive_members(members)
     evidence["archive_entries"] = listed
+    evidence["archive_sizes"] = dict(members[: len(listed)])
     if warnings:
         evidence["archive_warnings"] = warnings
     return _finish("\n".join(listed), evidence=evidence, status=status, summary=f"{len(listed)} archive entries")

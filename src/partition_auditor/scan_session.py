@@ -19,7 +19,7 @@ _DEFAULT_SETTINGS = {
     "base_url": "http://127.0.0.1:8888/v1",
     "model": "",
     "model_pass2": "",
-    "batch_size": 20,
+    "batch_size": 10,
     "timeout": 60,
     "io_workers": 4,
 }
@@ -82,7 +82,7 @@ def parse_scan_settings(body: dict, *, default_output: Path) -> ScanSettings:
     model = _optional_text(body.get("model"))
     model_pass2 = _optional_text(body.get("model_pass2"))
     api_key = _optional_text(body.get("api_key"))
-    batch_size = _integer(body, "batch_size", 20)
+    batch_size = _integer(body, "batch_size", _DEFAULT_SETTINGS["batch_size"])
     if not 1 <= batch_size <= 50:
         raise ScanRequestError("batch_size must be from 1 to 50")
     timeout = _number(body, "timeout", 60)

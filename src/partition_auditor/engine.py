@@ -9,6 +9,7 @@ source partition; it only reads records already stored in the output database.
 from __future__ import annotations
 
 import fnmatch
+import posixpath
 import re
 import time
 from dataclasses import dataclass, field
@@ -38,9 +39,14 @@ _HIGH_VALUE_GROUPS = frozenset({"multimedia", "mail", "keys", "financial", "desi
 _IMAGE_MAGIC = frozenset({"jpeg", "png", "gif", "riff", "heic_brand"})
 _REUSABLE_CATEGORIES = frozenset({"system", "cache", "download"})
 _REUSABLE_ORIGINS = frozenset({"probably_system", "probably_cache", "probably_download"})
-# A folder with an .inf plus a driver binary (.cat/.sys/.dll) is a redistributable
-# driver package; the whole subtree is obtainable again from the vendor.
+# A folder with a device-driver .inf plus a driver binary (.cat/.sys/.dll) is a
+# redistributable driver package; the whole subtree is obtainable again from the vendor.
+# Only an INF whose [Version] section names a device setup class counts: autorun.inf
+# ([autorun]) and application setup INFs (ieuinit.inf) sit next to DLLs on game, DVD
+# and Windows folders and must never turn those trees into delete candidates.
 _DRIVER_BINARY_EXTS = frozenset({"cat", "sys", "dll"})
+_INF_VERSION_RE = re.compile(r"^\s*\[\s*version\s*\]", re.IGNORECASE | re.MULTILINE)
+_INF_DEVICE_CLASS_RE = re.compile(r"^\s*Class(?:Guid)?\s*=\s*\S", re.IGNORECASE | re.MULTILINE)
 _DRIVER_VENDOR_TOKENS = (
     "intel", "nvidia", "amd", "ati", "broadcom", "realtek", "qualcomm", "atheros",
     "ralink", "mediatek", "synaptics", "alps", "elan", "goodix", "display",
@@ -49,6 +55,10 @@ _DRIVER_VENDOR_TOKENS = (
 _PROVIDER_RE = re.compile(r'Provider(?:Name)?\s*=\s*"?([^"\r\n;]+)', re.IGNORECASE)
 _CLASS_RE = re.compile(r"^\s*Class\s*=\s*(\w+)", re.IGNORECASE | re.MULTILINE)
 _TOKEN_RE = re.compile(r"%(\w+)%")
+# Visual Studio / MSBuild output: a folder with one of these names whose parent holds a
+# project or solution file is rebuilt from that project (Dll1/Release, App/bin, Sln/x64).
+_BUILD_DIRS = frozenset({"bin", "obj", "debug", "release", "x64", "x86", "win32", "arm64"})
+_PROJECT_EXTS = frozenset({"sln", "vcxproj", "csproj", "vbproj", "fsproj"})
 
 
 def has_personal_signal(payload: dict | None) -> bool:
@@ -66,14 +76,18 @@ def reusable_reason(payload: dict | None) -> str | None:
     """Reason when the model recognised content that can be obtained again, else None.
 
     A claim of personal or unique content makes the file personal whatever the
-    category says — that case is never treated as obtainable.
+    category says — that case is never treated as obtainable. The category decides;
+    origin_assessment only counts when the model gave no category, so a game save,
+    document or app data file is never flipped on a "probably_download" origin alone.
     """
     if not payload or has_personal_signal(payload):
         return None
     category = str(payload.get("category") or "")
     origin = str(payload.get("origin_assessment") or "")
-    if category in _REUSABLE_CATEGORIES or origin in _REUSABLE_ORIGINS:
-        return f"recognised {category or origin} content: obtainable again, not personal data"
+    if category in _REUSABLE_CATEGORIES:
+        return f"recognised {category} content: obtainable again, not personal data"
+    if category in {"", "unknown"} and origin in _REUSABLE_ORIGINS:
+        return f"recognised {origin} content: obtainable again, not personal data"
     return None
 
 
@@ -148,11 +162,15 @@ class DecisionContext:
     rules: RuleSet
     install_locations: list[str] = field(default_factory=list)
     driver_packages: dict[str, dict] = field(default_factory=dict)
+    archive_copies: dict[str, str] = field(default_factory=dict)
+    project_folders: dict[str, str] = field(default_factory=dict)
 
 
 def decide_all(records: list[FileRecord], context: DecisionContext) -> None:
     """Assign every non-directory a list, a verdict and at least one reason."""
     context.driver_packages = _recognise_driver_packages(records, context.rules)
+    context.project_folders = _project_folders(records)
+    context.archive_copies = _extracted_archive_copies(records)
     for rec in records:
         if rec.is_dir:
             rec.reasons = ["directory"]
@@ -179,6 +197,27 @@ def decide_all(records: list[FileRecord], context: DecisionContext) -> None:
             rec.subcategory = rec.subcategory or "REVIEW_POSSIBLE_VALUE"
 
 
+def decided_without_model(records: list[FileRecord], context: DecisionContext) -> set[str]:
+    """Paths whose decision never reads the model's answer (FINAL_PLAN §2).
+
+    Mirrors the order in _decide_one: Register 3 and the recycle bin, then driver
+    packages (a model KEEP matters there, so they still go to the model), then pool A.
+    """
+    context.driver_packages = _recognise_driver_packages(records, context.rules)
+    context.project_folders = _project_folders(records)
+    return {rec.path for rec in records if not rec.is_dir and _ignores_model(rec, context)}
+
+
+def _ignores_model(rec: FileRecord, context: DecisionContext) -> bool:
+    if rec.scan_error or rec.is_reparse_point or rec.is_offline:
+        return True
+    if _under_name(_rel(rec), context.rules.recycle_bin):
+        return True
+    if _driver_package_for(rec, context) is not None:
+        return False
+    return _pool_a(rec, context)
+
+
 def list2_blockers(rec: FileRecord, rules: RuleSet) -> list[str]:
     """Conditions that forbid List 2. Empty means every safety check passed."""
     blockers: list[str] = []
@@ -187,9 +226,17 @@ def list2_blockers(rec: FileRecord, rules: RuleSet) -> list[str]:
         blockers.append("confidence below 0.90")
     if is_manual_review(rec.ext, rec.magic_type) or rec.evidence.get("manual_review"):
         blockers.append(MANUAL_REVIEW_REASON)
-    if _is_personal(rec, rules) and not _is_cache_artifact(rec, rules):
+    # Build output is rebuilt from the project next to it: a protected area does not
+    # hold it, and its .obj is a compiler object, not the 3D-model design type.
+    build = rec.evidence.get("rule") == "build_output"
+    if _is_personal(rec, rules) and not _is_cache_artifact(rec, rules) and not build:
         blockers.append("personal-type file")
-    if _in_protected_area(rec, rules) and not _is_cache_artifact(rec, rules) and not _is_paging_file(rec, rules):
+    if (
+        _in_protected_area(rec, rules)
+        and not _is_cache_artifact(rec, rules)
+        and not _is_paging_file(rec, rules)
+        and not build
+    ):
         blockers.append("protected area")
     if rec.is_reparse_point or rec.is_offline:
         blockers.append("reparse or offline placeholder")
@@ -220,6 +267,10 @@ def _decide_one(rec: FileRecord, context: DecisionContext) -> None:
     rules = context.rules
     rel = _rel(rec)
     rec.evidence["safety_rules_satisfied"] = False
+    # Decisions are recomputed on every scan; flags from an earlier decision must not
+    # survive into the reports when this one takes another path.
+    rec.evidence.pop("driver_package", None)
+    rec.evidence.pop("near_threshold", None)
     if rec.scan_error in _REGISTER3 or rec.scan_error:
         _register3(rec, rec.scan_error or "UNSCANNED_UNSUPPORTED")
         return
@@ -255,6 +306,12 @@ def _decide_one(rec: FileRecord, context: DecisionContext) -> None:
         rec.confidence = 1.0
         rec.list_ = "2"
         rec.subcategory = None
+        project = _build_output_of(rec, context)
+        if project:
+            rec.category = rec.category or "cache"
+            rec.reasons = [f"rule pool A: build output of {project} next to it — rebuilt from the project"]
+            rec.evidence["rule"] = "build_output"
+            return
         rec.category = rec.category or "system"
         rec.reasons = [_pool_a_reason(rec, rules)]
         rec.evidence["rule"] = "pool_a"
@@ -281,9 +338,59 @@ def _decide_one(rec: FileRecord, context: DecisionContext) -> None:
         return
     rec.pool = "C"
     rec.evidence["rule"] = "pool_c"
+    if _apply_archive_copy(rec, context):
+        return
     if _apply_executable(rec):
         return
     _apply_model(rec, rules)
+
+
+def _apply_archive_copy(rec: FileRecord, context: DecisionContext) -> bool:
+    """Same path and size as a member of the archive the folder was unpacked from.
+
+    The archive is a personal type and never reaches List 2, so it still holds the
+    file. A model KEEP wins; list2_blockers still runs on the result.
+    """
+    archive = context.archive_copies.get(rec.path)
+    result = (rec.ai or {}).get("result") or {}
+    if archive is None or result.get("verdict") == "KEEP":
+        return False
+    rec.verdict = "DELETE"
+    rec.confidence = 0.95  # path + size, not a hash: below the 1.0 of the signature rule
+    rec.list_ = "2"
+    rec.subcategory = None
+    rec.reasons = [f"rule: same path and size as a member of {archive} next to it — the archive still holds it"]
+    rec.evidence["rule"] = "archive_copy"
+    return True
+
+
+def _extracted_archive_copies(records: list[FileRecord]) -> dict[str, str]:
+    """Map file path -> archive rel_path for files that match a member of `X.zip` in `X/`."""
+    folders: dict[str, tuple[str, dict[str, int]]] = {}
+    for rec in records:
+        sizes = (rec.evidence or {}).get("archive_sizes")
+        if rec.is_dir or not isinstance(sizes, dict):
+            continue
+        rel = rec.rel_path.replace("\\", "/")
+        stem = posixpath.splitext(rel)[0]
+        stem = stem[:-4] if stem.casefold().endswith(".tar") else stem
+        members = {str(k).replace("\\", "/").removeprefix("./").casefold(): v for k, v in sizes.items()}
+        folders[stem.casefold()] = (rel, members)
+    copies: dict[str, str] = {}
+    if not folders:
+        return copies
+    for rec in records:
+        if rec.is_dir:
+            continue
+        folded = rec.rel_path.replace("\\", "/").casefold()
+        cut = folded.rfind("/")
+        while cut > 0:  # each ancestor folder, nearest first
+            hit = folders.get(folded[:cut])
+            if hit is not None and hit[1].get(folded[cut + 1 :]) == rec.size:
+                copies[rec.path] = hit[0]
+                break
+            cut = folded.rfind("/", 0, cut)
+    return copies
 
 
 def _apply_executable(rec: FileRecord) -> bool:
@@ -295,11 +402,12 @@ def _apply_executable(rec: FileRecord) -> bool:
     of the generic "no model result". Returns False when there is no signature
     evidence, so the executable keeps its usual decision path.
     """
-    if rec.ext != "exe" or (rec.magic_type or "").casefold() != "pe":
+    if rec.ext not in {"exe", "dll"} or (rec.magic_type or "").casefold() != "pe":
         return False
     info = (rec.evidence or {}).get("authenticode")
     if not isinstance(info, dict):
         return False
+    kind = "executable" if rec.ext == "exe" else "DLL"
     status = str(info.get("status") or "")
     if status == "valid":
         rec.pool = "A"
@@ -308,7 +416,7 @@ def _apply_executable(rec: FileRecord) -> bool:
         rec.list_ = "2"
         rec.subcategory = None
         rec.category = rec.category or "download"
-        rec.reasons = ["rule: executable with a valid Authenticode signature — published program, obtainable again"]
+        rec.reasons = [f"rule: {kind} with a valid Authenticode signature — published program, obtainable again"]
         rec.evidence["rule"] = "signed_executable"
         return True
     rec.list_ = "1"
@@ -316,7 +424,7 @@ def _apply_executable(rec: FileRecord) -> bool:
     rec.subcategory = "REVIEW_POSSIBLE_VALUE"
     rec.confidence = None
     rec.category = rec.category or "download"
-    rec.reasons = [f"executable without a valid digital signature ({status or 'unknown'}) — manual review"]
+    rec.reasons = [f"{kind} without a valid digital signature ({status or 'unknown'}) — manual review"]
     rec.evidence["rule"] = "unsigned_executable"
     return True
 
@@ -324,9 +432,12 @@ def _apply_executable(rec: FileRecord) -> bool:
 def _recognise_driver_packages(records: list[FileRecord], rules: RuleSet) -> dict[str, dict]:
     """Folders that are redistributable driver packages (FINAL_PLAN.md §6, owner decision).
 
-    Strong signature: an .inf next to a .cat/.sys/.dll. Installer wrapper: an .inf
-    plus an .exe in a folder that contains a strong package below it. Protected
-    areas are never recognised. Only stored records are read — no source opens.
+    Strong signature: a device-driver .inf (read from its stored content sample:
+    a [Version] section with Class/ClassGuid, never autorun.inf) next to a
+    .cat/.sys/.dll. Installer wrapper: an .inf plus an .exe in a folder that
+    contains a strong package below it. Protected areas are never recognised.
+    Only stored records are read — no source opens; without a content sample
+    (fast mode) no folder is recognised.
     """
     folders: dict[str, dict] = {}
     for rec in records:
@@ -336,16 +447,21 @@ def _recognise_driver_packages(records: list[FileRecord], rules: RuleSet) -> dic
         parent = rel.rsplit("/", 1)[0] if "/" in rel else ""
         if not parent:
             continue
-        entry = folders.setdefault(parent.casefold(), {"exts": set(), "inf_samples": [], "display": parent})
-        if rec.ext:
-            entry["exts"].add(rec.ext.casefold())
-        if rec.ext.casefold() == "inf" and rec.content_sample:
+        entry = folders.setdefault(
+            parent.casefold(), {"exts": set(), "inf_samples": [], "driver_inf": False, "display": parent}
+        )
+        ext = (rec.ext or "").casefold()
+        if ext:
+            entry["exts"].add(ext)
+        if ext == "inf" and rec.content_sample:
             entry["inf_samples"].append(rec.content_sample)
+            if rec.name.casefold() != "autorun.inf" and _is_driver_inf(rec.content_sample):
+                entry["driver_inf"] = True
     packages: dict[str, dict] = {}
     for folder, entry in folders.items():
         if _folder_protected(folder, rules):
             continue
-        if "inf" in entry["exts"] and entry["exts"] & _DRIVER_BINARY_EXTS:
+        if entry["driver_inf"] and entry["exts"] & _DRIVER_BINARY_EXTS:
             packages[folder] = _driver_package_info(folder, entry["inf_samples"], entry["display"])
     for folder, entry in folders.items():
         if folder in packages or _folder_protected(folder, rules):
@@ -358,6 +474,11 @@ def _recognise_driver_packages(records: list[FileRecord], rules: RuleSet) -> dic
                     info["vendor"] = children[0]["vendor"]
                 packages[folder] = info
     return packages
+
+
+def _is_driver_inf(sample: str) -> bool:
+    """A device-driver INF: its [Version] section names a device setup class."""
+    return bool(_INF_VERSION_RE.search(sample) and _INF_DEVICE_CLASS_RE.search(sample))
 
 
 def _driver_package_info(folder: str, inf_samples: list[str], display: str) -> dict:
@@ -389,9 +510,9 @@ def _driver_package_info(folder: str, inf_samples: list[str], display: str) -> d
 def _driver_package_for(rec: FileRecord, context: DecisionContext) -> tuple[str, dict] | None:
     """The recognised package folder this file belongs to, or None.
 
-    Personal-type files, files the model flagged as personal, mismatched or
-    manual-review files never ride along with the package — they keep their
-    own, more careful decision path.
+    Personal-type files, files the model flagged as personal or wanted to KEEP,
+    mismatched or manual-review files never ride along with the package — they
+    keep their own, more careful decision path.
     """
     if not context.driver_packages:
         return None
@@ -400,28 +521,30 @@ def _driver_package_for(rec: FileRecord, context: DecisionContext) -> tuple[str,
         return None
     ai = rec.ai or {}
     result = ai.get("result") if isinstance(ai.get("result"), dict) else {}
-    if has_personal_signal(result):
+    if has_personal_signal(result) or result.get("verdict") == "KEEP":
         return None
     rel = _rel(rec).casefold()
-    parent = rel.rsplit("/", 1)[0] if "/" in rel else ""
-    best: str | None = None
-    for folder in context.driver_packages:
-        if parent == folder or parent.startswith(folder + "/"):
-            if best is None or len(folder) > len(best):
-                best = folder
-    if best is None:
-        return None
-    return best, context.driver_packages[best]
+    # Deepest recognised ancestor folder: walk up the path instead of scanning every package.
+    folder = rel.rsplit("/", 1)[0] if "/" in rel else ""
+    while folder:
+        if folder in context.driver_packages:
+            return folder, context.driver_packages[folder]
+        folder = folder.rsplit("/", 1)[0] if "/" in folder else ""
+    return None
 
 
 def _folder_protected(folder: str, rules: RuleSet) -> bool:
     parts = [part for part in folder.casefold().split("/") if part]
     if not parts:
         return False
-    if any(parts[0] == root.casefold() for root in rules.custom_roots):
+    if any(_name_matches(parts[0], root) for root in rules.custom_roots):
         return True
-    user_folders = {name.casefold() for name in rules.user_folders}
-    return any(part in user_folders for part in parts)
+    return any(_name_matches(part, name) for part in parts for name in rules.user_folders)
+
+
+def _name_matches(part: str, pattern: str) -> bool:
+    """Folder-name match for protected_paths.yaml entries; globs such as "OneDrive - *" are honoured."""
+    return fnmatch.fnmatchcase(part.casefold(), pattern.casefold())
 
 
 def _apply_model(rec: FileRecord, rules: RuleSet) -> None:
@@ -435,6 +558,15 @@ def _apply_model(rec: FileRecord, rules: RuleSet) -> None:
         rec.reasons = list(rec.reasons) or [
             "AI response failed validation" if ai.get("valid") is False else "LLM unreachable"
         ]
+        return
+    if ai.get("complete") is False:
+        # Pass 1 was not sure and pass 2 never ran (the endpoint failed or the scan
+        # was stopped, then rerun with --no-ai/--fast): an unconfirmed verdict.
+        rec.list_ = "1"
+        rec.verdict = "REVIEW"
+        rec.subcategory = "REVIEW_UNSCANNED"
+        rec.confidence = None
+        rec.reasons = ["model classification unfinished (pass 2 did not run) — held for review"]
         return
     if not result:
         rec.list_ = "1"
@@ -458,16 +590,18 @@ def _apply_model(rec: FileRecord, rules: RuleSet) -> None:
         rec.reasons.append(reuse)
     if rules.near_low <= confidence < rules.near_high and verdict == "DELETE":
         rec.evidence["near_threshold"] = True
-    if (
-        verdict == "DELETE"
-        and confidence >= rules.delete_threshold
-        and not _is_very_old(rec, rules)
-        and not list2_blockers(_preview_delete(rec), rules)
-    ):
+    blockers = list2_blockers(_preview_delete(rec), rules) if verdict == "DELETE" else []
+    brake = _folder_brake(rec) if verdict == "DELETE" else None
+    if brake:
+        blockers.append(brake)
+    if verdict == "DELETE" and not blockers and not _is_very_old(rec, rules):
         rec.verdict = "DELETE"
         rec.list_ = "2"
         rec.subcategory = None
         return
+    if blockers:
+        # Otherwise the report shows only the model's case for deleting a REVIEW file.
+        rec.reasons.append("safety rules blocked List 2: " + "; ".join(blockers))
     if verdict == "DELETE" and _is_very_old(rec, rules):
         rec.reasons.append(
             f"file is older than {rules.old_file_years:g} years — held for review instead of automatic deletion"
@@ -480,6 +614,18 @@ def _apply_model(rec: FileRecord, rules: RuleSet) -> None:
         rec.subcategory = "REVIEW_UNSCANNED"
     else:
         rec.subcategory = "REVIEW_POSSIBLE_VALUE"
+
+
+def _folder_brake(rec: FileRecord) -> str | None:
+    """The folder pass can only make a model DELETE safer, never push a file to List 2."""
+    role = (rec.evidence or {}).get("folder_role")
+    if not isinstance(role, dict):
+        return None
+    if role.get("named_unique"):
+        return "folder pass named this file unique"
+    if role.get("role") == "user_content":
+        return f"folder holds user content ({role.get('what') or 'no description'})"
+    return None
 
 
 def _preview_delete(rec: FileRecord) -> FileRecord:
@@ -502,6 +648,8 @@ def _pool_a(rec: FileRecord, context: DecisionContext) -> bool:
     rules = context.rules
     if rec.is_reparse_point or rec.is_offline:
         return False
+    if _build_output_of(rec, context):
+        return True
     if _is_personal(rec, rules) and not _is_cache_artifact(rec, rules):
         return False
     if not (_under_system_root(rec, rules) or _is_cache_artifact(rec, rules) or _is_paging_file(rec, rules)):
@@ -511,6 +659,35 @@ def _pool_a(rec: FileRecord, context: DecisionContext) -> bool:
     return _is_system_owner(rec) or _covered_by_app(rec, context.install_locations) or _is_system_binary(rec)
 
 
+def _project_folders(records: list[FileRecord]) -> dict[str, str]:
+    """Folder (casefolded rel path) -> name of a project or solution file directly in it."""
+    found: dict[str, str] = {}
+    for rec in records:
+        if not rec.is_dir and rec.ext in _PROJECT_EXTS:
+            rel = _rel(rec)
+            found.setdefault(rel.rsplit("/", 1)[0].casefold() if "/" in rel else "", rec.name)
+    return found
+
+
+def _build_output_of(rec: FileRecord, context: DecisionContext) -> str | None:
+    """Project file whose build folder holds this file, or None.
+
+    Personal-type files keep the §9.1 override (a database or photo an app wrote into
+    bin/Debug may be the user's own); .obj there is a compiler object, so it counts.
+    """
+    if not context.project_folders:
+        return None
+    if rec.ext != "obj" and _is_personal(rec, context.rules):
+        return None
+    parts = _rel(rec).casefold().split("/")[:-1]
+    for depth in range(len(parts)):
+        if parts[depth] in _BUILD_DIRS:
+            project = context.project_folders.get("/".join(parts[:depth]))
+            if project:
+                return project
+    return None
+
+
 def _pool_b(rec: FileRecord, context: DecisionContext) -> bool:
     rules = context.rules
     if not rec.ext or _unusual_ext(rec, rules):
@@ -518,6 +695,11 @@ def _pool_b(rec: FileRecord, context: DecisionContext) -> bool:
     if _covered_by_app(rec, context.install_locations):
         return False
     if not _in_protected_area(rec, rules):
+        return False
+    # A personal-type file inside a cache/temp folder (a browser-cache PNG, an
+    # INetCache GIF) is not automatically KEEP: it goes to the model path, where the
+    # personal-type blocker still keeps it off List 2.
+    if _in_cache_dir(rec, rules):
         return False
     if _is_cache_artifact(rec, rules):
         return False
@@ -590,14 +772,19 @@ def _pool_a_reason(rec: FileRecord, rules: RuleSet) -> str:
 
 
 def _is_very_old(rec: FileRecord, rules: RuleSet) -> bool:
-    """Very old files can be unique pre-download-era material; age protects them."""
+    """Very old files can be unique pre-download-era material; age protects them.
+
+    The oldest recorded timestamp counts: copying or migrating a file keeps its
+    mtime but resets the NTFS creation time (ctime), so old material moved onto
+    this partition must not look recent.
+    """
     if rules.old_file_years <= 0:
         return False
     stamps = [stamp for stamp in (rec.mtime, rec.ctime) if stamp is not None]
     if not stamps:
         return False
     age_limit = rules.old_file_years * 365.25 * 86400
-    return (time.time() - max(stamps)) >= age_limit
+    return (time.time() - min(stamps)) >= age_limit
 
 
 def _pool_b_subcategory(rec: FileRecord, rules: RuleSet) -> str:
@@ -683,10 +870,9 @@ def _in_protected_area(rec: FileRecord, rules: RuleSet) -> bool:
     if not rel:
         return False
     head = rel.split("/", 1)[0]
-    if any(head.casefold() == root.casefold() for root in rules.custom_roots):
+    if any(_name_matches(head, root) for root in rules.custom_roots):
         return True
-    parts = [part.casefold() for part in rel.split("/")]
-    return any(part.casefold() in {folder.casefold() for folder in rules.user_folders} for part in parts)
+    return any(_name_matches(part, folder) for part in rel.split("/") for folder in rules.user_folders)
 
 
 def _covered_by_app(rec: FileRecord, locations: list[str]) -> bool:

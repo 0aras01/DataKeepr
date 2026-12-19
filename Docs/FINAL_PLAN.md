@@ -197,6 +197,8 @@ Pool B files become List 1 entries (`KEEP_HIGH_VALUE` or `REVIEW_POSSIBLE_VALUE`
 
 Everything else. Typically: `AppData\Roaming\<…>`, `AppData\Local\<…>` outside caches, `ProgramData` folders of unclear origin, files in `Users` that carry the download marker, folders with unrecognisable names, files without extension, files whose extension does not match their content.
 
+**Folder pass (2026-12).** Before the file passes, the pass-2 model sees each folder that holds a Pool B/C file once, as a listing of names, sizes and dates, and returns its role (`user_content`, `reproducible`, `mixed`, `unknown`), a short description and the unique items. The role is context in every file prompt and a brake: it can hold a model DELETE for review, never move a file to List 2. Pool A files are not sent to the model at all. Design: `Docs/superpowers/specs/2026-12-18-folder-pass-design.md`.
+
 ### 6.4 Never classified as redundant by rule alone
 
 - the contents of `Users`, `Desktop`, `Documents`, `Pictures`, `Videos`, `Downloads`, `AppData`;

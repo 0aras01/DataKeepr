@@ -173,8 +173,7 @@ def test_pipeline_phases_follow_the_scan(tmp_path: Path):
         "inventory",
         "content",
         "installation",
-        "manual_review",
-        "classification",
+        "folders",
     ]
 
 

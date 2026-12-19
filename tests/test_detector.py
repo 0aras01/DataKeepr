@@ -63,6 +63,11 @@ def test_msi_transform_and_patch_are_ole_not_a_mismatch():
         assert mismatch is False, ext
 
 
+def test_jfif_and_avif_photos_are_not_a_mismatch():
+    assert detect_type(b"\xff\xd8\xff\xe0\x00\x10JFIF\x00", "jfif", rules_path=RULES) == ("jpeg", False)
+    assert detect_type(b"\x00\x00\x00\x1cftypavif\x00\x00", "avif", rules_path=RULES) == ("mp4", False)
+
+
 def test_unknown_bytes_have_no_type():
     magic, mismatch = detect_type(b"hello world", "txt", rules_path=RULES)
     assert magic is None

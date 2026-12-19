@@ -8,10 +8,13 @@ version) in the scan database, which lives under the output directory.
 
 from __future__ import annotations
 
+import contextlib
+import http.client
 import json
 import os
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import Counter
 from dataclasses import dataclass
@@ -20,9 +23,10 @@ from typing import Any, Protocol
 
 import yaml
 
+from .engine import reusable_reason
 from .manual_review import MANUAL_REVIEW_REASON, apply_manual_review, is_manual_review
 
-PROMPT_VERSION = 1
+PROMPT_VERSION = 2
 
 CATEGORIES = frozenset(
     {
@@ -100,6 +104,29 @@ Example REVIEW. An extension that does not match the bytes, no readable text:
 
 class LLMUnreachable(RuntimeError):
     """The model endpoint could not be reached. With AI enabled the scan fails."""
+
+
+class LLMRequestRejected(LLMUnreachable):
+    """The server answered but refused this request (HTTP 400/413/422, e.g. a batch
+    longer than the model context). Sending the same request again cannot help, so
+    the batch is split and a file that is still refused is marked invalid (REVIEW)."""
+
+
+class LLMTimeout(LLMUnreachable):
+    """The server took the request but did not answer within the timeout. A slow
+    model may answer a smaller batch in time, so the batch is split first; a single
+    file that still times out stops the scan like an unreachable endpoint."""
+
+
+class _Rejected:
+    """Placeholder result for a file whose single-file request was refused."""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+
+
+_REJECTED_STATUS = frozenset({400, 413, 422})
+_LOOPBACK_HOSTS = frozenset({"localhost", "::1"})
 
 
 class ChatClient(Protocol):
@@ -192,24 +219,69 @@ class UrllibChatClient:
             headers["Authorization"] = f"Bearer {self._config.api_key}"
         request = urllib.request.Request(url, data=data, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
+            with _open(request, timeout=timeout) as response:
                 payload = json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
+            detail = _http_error_detail(exc)
             if self._json_mode and exc.code in (400, 404, 422, 501):
-                # Server does not support response_format; retry without it once.
+                # Server may not support response_format; retry without it once.
                 self._json_mode = False
-                return self.complete(model=model, messages=messages, timeout=timeout)
-            raise LLMUnreachable(str(exc)) from exc
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
-            raise LLMUnreachable(str(exc)) from exc
+                try:
+                    return self.complete(model=model, messages=messages, timeout=timeout)
+                except LLMRequestRejected:
+                    # Refused without response_format too, so that was not the cause
+                    # (e.g. a batch longer than the context): keep JSON mode for later calls.
+                    self._json_mode = True
+                    raise
+            if exc.code in _REJECTED_STATUS:
+                raise LLMRequestRejected(detail) from exc
+            raise LLMUnreachable(detail) from exc
+        except TimeoutError as exc:
+            # Raised while waiting for the answer (a failed connect arrives as URLError),
+            # so the server is up but slower than the timeout for this request.
+            raise LLMTimeout(f"no answer within {timeout:g} s") from exc
+        except (urllib.error.URLError, http.client.HTTPException, ValueError, OSError) as exc:
+            # ValueError covers JSONDecodeError and UnicodeDecodeError; HTTPException
+            # covers a server that dies mid-response (IncompleteRead).
+            raise LLMUnreachable(str(exc) or type(exc).__name__) from exc
         try:
             return str(payload["choices"][0]["message"]["content"])
         except (KeyError, IndexError, TypeError) as exc:
             raise LLMUnreachable("chat completion response has no message content") from exc
 
 
-def parse_model_list(payload: dict) -> list[str]:
-    data = payload.get("data") or []
+def _open(request: urllib.request.Request, *, timeout: float):
+    """urlopen, except that a loopback endpoint never goes through HTTP(S)_PROXY.
+
+    urllib applies proxy variables to 127.0.0.1 unless NO_PROXY names it literally
+    (CIDR entries such as 127.0.0.0/8 are not understood), so a local model server
+    would be reached through a corporate proxy and look unreachable.
+    """
+    host = (urllib.parse.urlsplit(request.full_url).hostname or "").casefold()
+    if host in _LOOPBACK_HOSTS or host.startswith("127."):
+        return _DIRECT_OPENER.open(request, timeout=timeout)
+    return urllib.request.urlopen(request, timeout=timeout)
+
+
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _http_error_detail(exc: urllib.error.HTTPError) -> str:
+    """'HTTP Error 400: Bad Request — <start of the server's message>'. Closes the response."""
+    try:
+        body = exc.read(500) or b""
+    except Exception:  # noqa: BLE001 — the body is only a hint for the error message
+        body = b""
+    with contextlib.suppress(Exception):
+        exc.close()
+    hint = body.decode("utf-8", "replace").strip() if isinstance(body, bytes) else ""
+    return f"{exc} — {hint[:300]}" if hint else str(exc)
+
+
+def parse_model_list(payload: Any) -> list[str]:
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, list):
+        return []
     return [str(item["id"]) for item in data if isinstance(item, dict) and item.get("id")]
 
 
@@ -220,33 +292,56 @@ def list_models(config: ClassifierConfig, *, timeout: float | None = None) -> li
         headers["Authorization"] = f"Bearer {config.api_key}"
     request = urllib.request.Request(url, headers=headers, method="GET")
     try:
-        with urllib.request.urlopen(request, timeout=timeout or config.timeout) as response:
+        with _open(request, timeout=timeout or config.timeout) as response:
             payload = json.loads(response.read().decode("utf-8"))
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
-        raise LLMUnreachable(str(exc)) from exc
+    except urllib.error.HTTPError as exc:
+        raise LLMUnreachable(_http_error_detail(exc)) from exc
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ValueError, OSError) as exc:
+        raise LLMUnreachable(str(exc) or type(exc).__name__) from exc
     return parse_model_list(payload)
 
 
-def check_endpoint(config: ClassifierConfig, *, attempts: int | None = None) -> None:
+def check_endpoint(config: ClassifierConfig, *, attempts: int | None = None, client=None) -> None:
     """Confirm the model server answers before a scan touches the disk.
 
     Up to `endpoint_attempts` (3) tries with exponential backoff. When every try
     fails the scan stops with LLMUnreachable instead of running without AI.
+    With `client`, each model then gets one short request with the scan's settings.
     """
     tries = max(1, int(attempts if attempts is not None else config.endpoint_attempts))
     last = "no response"
     for attempt in range(tries):
         try:
             list_models(config, timeout=min(config.timeout, 15.0))
-            return
+            break
         except LLMUnreachable as exc:
             last = str(exc) or "unreachable"
             if attempt + 1 < tries and config.retry_backoff > 0:
                 time.sleep(config.retry_backoff * (2**attempt))
-    raise LLMUnreachable(
-        f"model endpoint {config.base_url} is unreachable after {tries} attempts: {last}. "
-        "Start the model server or rerun with --no-ai to scan without AI."
-    )
+    else:
+        raise LLMUnreachable(
+            f"model endpoint {config.base_url} is unreachable after {tries} attempts: {last}. "
+            "Start the model server or rerun with --no-ai to scan without AI."
+        )
+    if client is not None:
+        _check_models_answer(config, client)
+
+
+def _check_models_answer(config: ClassifierConfig, client) -> None:
+    """A model that refuses the request itself (unknown id, or a setting such as
+    temperature 0 that it does not support) would refuse every batch, and each file
+    would end up REVIEW after the walk. Stop now with the server's own message."""
+    probe = [{"role": "user", "content": 'Reply with the JSON object {"ok": true}.'}]
+    for model in dict.fromkeys((config.model_pass1, config.model_pass2)):
+        try:
+            client.complete(model=model, messages=probe, timeout=config.timeout)
+        except LLMTimeout:
+            continue  # A model that is still loading; the batch retries handle a slow answer.
+        except LLMUnreachable as exc:
+            raise LLMUnreachable(
+                f"model '{model}' at {config.base_url} refused a test request: {exc}. "
+                "The scan sends temperature 0 and asks for JSON; choose a model that accepts that."
+            ) from exc
 
 
 def validate_response(payload: Any, expected_path: str) -> list[str]:
@@ -267,15 +362,17 @@ def validate_response(payload: Any, expected_path: str) -> list[str]:
         return errors
     if payload["path"] != expected_path:
         errors.append("path does not match the file that was sent")
-    if payload["category"] not in CATEGORIES:
+    # The model can put any JSON value anywhere: check the type before testing set
+    # membership, or a list/dict value raises TypeError and aborts the scan.
+    if not _member(payload["category"], CATEGORIES):
         errors.append("category is not in the allowed set")
-    if payload["verdict"] not in VERDICTS:
+    if not _member(payload["verdict"], VERDICTS):
         errors.append("verdict must be KEEP, DELETE or REVIEW")
     # Optional cosmetic fields may be null (small models answer `"language": null`
     # for images without text); fill_defaults replaces null with the default.
-    if payload.get("content_read") is not None and payload["content_read"] not in CONTENT_READ:
+    if payload.get("content_read") is not None and not _member(payload["content_read"], CONTENT_READ):
         errors.append("content_read must be full, partial or metadata_only")
-    if payload.get("origin_assessment") is not None and payload["origin_assessment"] not in ORIGINS:
+    if payload.get("origin_assessment") is not None and not _member(payload["origin_assessment"], ORIGINS):
         errors.append("origin_assessment is not in the allowed set")
     if payload.get("language") is not None and not isinstance(payload["language"], str):
         errors.append("language must be a string")
@@ -312,11 +409,25 @@ def validate_response(payload: Any, expected_path: str) -> list[str]:
     )
     if payload["verdict"] == "DELETE" and (personal or payload["uncertainties"]):
         errors.append("DELETE contradicts personal data, unique content or uncertainties")
+    if payload["verdict"] == "DELETE" and not any(
+        isinstance(item, str) and item.strip() for item in (payload.get("reasons") or [])
+    ):
+        # List 2 needs recorded evidence (FINAL_PLAN §9.3.7): reasons are not cosmetic
+        # for a DELETE, and a placeholder must never stand in for them.
+        errors.append("DELETE needs at least one reason")
     return errors
 
 
+def _member(value: Any, allowed: frozenset[str]) -> bool:
+    return isinstance(value, str) and value in allowed
+
+
 def fill_defaults(payload: dict, rec=None) -> dict:
-    """Complete optional schema fields so a usable decision is never discarded."""
+    """Complete optional schema fields so a usable decision is never discarded.
+
+    Only applied to payloads that passed validate_response, so reasons is a list
+    of strings or missing here; the join below still tolerates anything.
+    """
     filled = dict(payload)
     for key, default in _OPTIONAL_DEFAULTS.items():
         if filled.get(key) is None:
@@ -326,9 +437,13 @@ def fill_defaults(payload: dict, rec=None) -> dict:
     if not filled.get("detected_type") and rec is not None:
         filled["detected_type"] = (rec.magic_type or rec.ext or "").upper()
     if not filled.get("reasons"):
-        filled["reasons"] = ["model provided no reason"]
+        summary = filled.get("summary")
+        filled["reasons"] = [summary.strip()] if isinstance(summary, str) and summary.strip() else [
+            "model provided no reason"
+        ]
     if not isinstance(filled.get("summary"), str) or not filled["summary"].strip():
-        filled["summary"] = "; ".join(filled["reasons"])
+        reasons = filled["reasons"] if isinstance(filled["reasons"], list) else [filled["reasons"]]
+        filled["summary"] = "; ".join(str(item) for item in reasons)
     return filled
 
 
@@ -363,6 +478,10 @@ def build_messages(records, *, pass_no: int, siblings: dict[str, str]) -> list[d
         "installed again (category system, cache or download) must not be KEEP. "
         "When a file is hard to classify, use the sibling_folder and parent_folder context "
         "and decide consistently with the neighbouring files. "
+        "folder_role describes the file's folder as a whole and ancestor_roles the folders above it: "
+        "use them to tell the owner's unique data from content that can be installed, downloaded or "
+        "built again, but judge this file on its own evidence. named_unique means the folder review "
+        "named this file as unique user data. "
         "Files in a Downloads folder can still be personal or unique — look for personal "
         "signals before proposing DELETE, and use REVIEW when unsure. "
         "contains_personal_data, contains_financial_or_legal_information or contains_unique_user_content "
@@ -406,6 +525,8 @@ def _file_context(rec, siblings: dict[str, str]) -> dict[str, Any]:
         },
         "sibling_folder": siblings.get(parent, ""),
         "parent_folder": siblings.get(grand, ""),
+        "folder_role": rec.evidence.get("folder_role"),
+        "ancestor_roles": rec.evidence.get("ancestor_roles") or [],
     }
 
 
@@ -453,8 +574,10 @@ def classify_records(
     *,
     output: Path | None = None,
     on_progress=None,
+    skip_paths: frozenset[str] | set[str] = frozenset(),
 ) -> Path | None:
     """Classify pending files. Manual-review formats never call the model and never get list 2.
+    `skip_paths` are files the engine decides by rule; they are never sent to the model.
 
     `on_progress(done, total)` is called at the start and after each model batch
     with the number of files finished in the pass that is running.
@@ -468,7 +591,7 @@ def classify_records(
             continue
         apply_manual_review(rec)
         db.upsert_file(rec)
-    pending = [rec for rec in records if _needs_model(rec, config)]
+    pending = [rec for rec in records if rec.path not in skip_paths and _needs_model(rec, config)]
     uncertain = _run_pass(
         db, pending, config, client, siblings, pass_no=1, model=config.model_pass1, on_progress=on_progress
     )
@@ -488,16 +611,19 @@ def classify_records(
     return _write_report(db, output)
 
 
-def _needs_model(rec, config: ClassifierConfig) -> bool:
+def wants_model(rec) -> bool:
+    """Files the model is asked about at all, before checking for a finished answer."""
     if rec.is_dir or rec.is_reparse_point:
         return False
     if rec.scan_error in _SKIP_AI_ERRORS:
         return False
     if rec.magic_type in {"pe", "elf"} or rec.ext in {"exe", "dll", "sys"}:
         return False
-    if is_manual_review(rec.ext, rec.magic_type):
-        return False
-    return not _already_complete(rec, config)
+    return not is_manual_review(rec.ext, rec.magic_type)
+
+
+def _needs_model(rec, config: ClassifierConfig) -> bool:
+    return wants_model(rec) and not _already_complete(rec, config)
 
 
 def _already_complete(rec, config: ClassifierConfig) -> bool:
@@ -539,11 +665,16 @@ def _run_pass(db, records, config, client, siblings, *, pass_no: int, model: str
             raise LLMUnreachable(
                 f"model endpoint did not answer after {tried} attempts (pass {pass_no}, model {model}); "
                 f"{total - done} of {total} files are left unclassified — run the scan again to resume, "
-                "or rerun with --no-ai to scan without AI."
+                "or rerun with --no-ai to scan without AI. A model server that is up but slow needs "
+                "a longer --timeout."
             )
         for rec in batch:
             payload = parsed.get(rec.path)
-            errors = validate_response(payload, rec.path)
+            if isinstance(payload, _Rejected):
+                errors = [f"model server refused the request: {payload.reason}"]
+                payload = None
+            else:
+                errors = validate_response(payload, rec.path)
             complete = bool(errors) or pass_no == 2 or _finished(rec, payload, pass_no, config)
             _apply_payload(rec, payload, model, pass_no, config, complete=complete, errors=errors)
             if rec.quick_hash and payload is not None and not errors:
@@ -565,6 +696,10 @@ def _finished(rec, payload, pass_no: int, config: ClassifierConfig) -> bool:
         return True
     verdict = payload["verdict"]
     confidence = float(payload["confidence"])
+    if verdict == "KEEP" and reusable_reason(payload):
+        # The engine turns a reusable KEEP into a delete candidate, so pass 1 may only
+        # finish it on the same terms as a DELETE; otherwise pass 2 gets a say.
+        verdict = "DELETE"
     if verdict == "KEEP" and confidence >= config.pass1_keep and not payload["uncertainties"]:
         return True
     return bool(
@@ -576,8 +711,17 @@ def _finished(rec, payload, pass_no: int, config: ClassifierConfig) -> bool:
 
 
 def _ask(batch, model, pass_no, config, client, siblings) -> dict[str, dict] | None:
-    """Ask the model; retry invalid batches in smaller chunks. None = unreachable."""
-    parsed = _ask_attempts(batch, model, pass_no, config, client, siblings)
+    """Ask the model; retry invalid or refused batches in smaller chunks. None = unreachable.
+
+    A request the server refuses (HTTP 400/413/422, e.g. longer than the context) or
+    does not answer in time is split down to single files. A file that is still
+    refused maps to a _Rejected placeholder so the caller marks it invalid instead of
+    aborting the whole scan; a single file that still times out is unreachable (None).
+    """
+    try:
+        parsed = _ask_attempts(batch, model, pass_no, config, client, siblings)
+    except (LLMRequestRejected, LLMTimeout) as exc:
+        return _ask_split(batch, model, pass_no, config, client, siblings, reason=str(exc))
     if parsed is None:
         return None
     if len(batch) > config.retry_batch_size and any(
@@ -585,13 +729,29 @@ def _ask(batch, model, pass_no, config, client, siblings) -> dict[str, dict] | N
     ):
         # Small models often fail on big batches; give each file a smaller context.
         for chunk in _chunks(batch, config.retry_batch_size):
-            sub = _ask_attempts(chunk, model, pass_no, config, client, siblings)
+            try:
+                sub = _ask_attempts(chunk, model, pass_no, config, client, siblings)
+            except (LLMRequestRejected, LLMTimeout):
+                continue  # keep the first answers; those files stay invalid (REVIEW)
             if sub is None:
                 return None
             for path, item in sub.items():
                 if validate_response(parsed.get(path), path):
                     parsed[path] = item
     return parsed
+
+
+def _ask_split(batch, model, pass_no, config, client, siblings, *, reason: str) -> dict | None:
+    if len(batch) == 1:
+        return {batch[0].path: _Rejected(reason)}
+    size = config.retry_batch_size if len(batch) > config.retry_batch_size else 1
+    merged: dict = {}
+    for chunk in _chunks(batch, size):
+        sub = _ask(chunk, model, pass_no, config, client, siblings)
+        if sub is None:
+            return None
+        merged.update(sub)
+    return merged
 
 
 def _ask_attempts(batch, model, pass_no, config, client, siblings) -> dict[str, dict] | None:
@@ -601,7 +761,9 @@ def _ask_attempts(batch, model, pass_no, config, client, siblings) -> dict[str, 
     for attempt in range(attempts):
         try:
             text = client.complete(model=model, messages=messages, timeout=config.timeout)
-        except LLMUnreachable:
+        except LLMUnreachable as exc:
+            if isinstance(exc, LLMRequestRejected) or (isinstance(exc, LLMTimeout) and len(batch) > 1):
+                raise  # the same request would fail again; the caller splits it
             if attempt + 1 >= attempts:
                 return None
             if config.retry_backoff > 0:
@@ -619,13 +781,17 @@ def _ask_attempts(batch, model, pass_no, config, client, siblings) -> dict[str, 
 def _cached_payload(db, rec, model: str, config: ClassifierConfig):
     if not rec.quick_hash:
         return None
-    return db.get_ai_cache(rec.quick_hash, model, config.prompt_version)
+    cached = db.get_ai_cache(rec.quick_hash, model, config.prompt_version)
+    if isinstance(cached, dict):
+        # Content duplicates share one cache entry; it records the first file's path.
+        cached = {**cached, "path": rec.path}
+    return cached
 
 
 def _apply_payload(rec, payload, model, pass_no, config, *, complete: bool, errors: list[str] | None = None) -> bool:
     if errors is None:
         errors = validate_response(payload, rec.path) if payload is not None else ["missing result"]
-    if isinstance(payload, dict):
+    if isinstance(payload, dict) and not errors:
         payload = fill_defaults(payload, rec)
     rec.ai = {
         "prompt_version": config.prompt_version,
@@ -692,6 +858,10 @@ def _write_report(db, output: Path) -> Path:
         "| Path | Verdict | List | Confidence | Reason |",
         "| --- | --- | --- | --- | --- |",
     ]
+    judged = db.get_meta("folders_judged")
+    if judged is not None:
+        with_role = db.get_meta("folders_with_role") or "0"
+        lines[4:4] = [f"Folder pass: {with_role} of {judged} folders got a role; the rest have no folder context.", ""]
     for rec in db.iter_files():
         if rec.is_dir or rec.verdict is None:
             continue
