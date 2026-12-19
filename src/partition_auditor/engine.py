@@ -55,6 +55,10 @@ _DRIVER_VENDOR_TOKENS = (
 _PROVIDER_RE = re.compile(r'Provider(?:Name)?\s*=\s*"?([^"\r\n;]+)', re.IGNORECASE)
 _CLASS_RE = re.compile(r"^\s*Class\s*=\s*(\w+)", re.IGNORECASE | re.MULTILINE)
 _TOKEN_RE = re.compile(r"%(\w+)%")
+# Visual Studio / MSBuild output: a folder with one of these names whose parent holds a
+# project or solution file is rebuilt from that project (Dll1/Release, App/bin, Sln/x64).
+_BUILD_DIRS = frozenset({"bin", "obj", "debug", "release", "x64", "x86", "win32", "arm64"})
+_PROJECT_EXTS = frozenset({"sln", "vcxproj", "csproj", "vbproj", "fsproj"})
 
 
 def has_personal_signal(payload: dict | None) -> bool:
@@ -159,11 +163,13 @@ class DecisionContext:
     install_locations: list[str] = field(default_factory=list)
     driver_packages: dict[str, dict] = field(default_factory=dict)
     archive_copies: dict[str, str] = field(default_factory=dict)
+    project_folders: dict[str, str] = field(default_factory=dict)
 
 
 def decide_all(records: list[FileRecord], context: DecisionContext) -> None:
     """Assign every non-directory a list, a verdict and at least one reason."""
     context.driver_packages = _recognise_driver_packages(records, context.rules)
+    context.project_folders = _project_folders(records)
     context.archive_copies = _extracted_archive_copies(records)
     for rec in records:
         if rec.is_dir:
@@ -198,6 +204,7 @@ def decided_without_model(records: list[FileRecord], context: DecisionContext) -
     packages (a model KEEP matters there, so they still go to the model), then pool A.
     """
     context.driver_packages = _recognise_driver_packages(records, context.rules)
+    context.project_folders = _project_folders(records)
     return {rec.path for rec in records if not rec.is_dir and _ignores_model(rec, context)}
 
 
@@ -219,9 +226,17 @@ def list2_blockers(rec: FileRecord, rules: RuleSet) -> list[str]:
         blockers.append("confidence below 0.90")
     if is_manual_review(rec.ext, rec.magic_type) or rec.evidence.get("manual_review"):
         blockers.append(MANUAL_REVIEW_REASON)
-    if _is_personal(rec, rules) and not _is_cache_artifact(rec, rules):
+    # Build output is rebuilt from the project next to it: a protected area does not
+    # hold it, and its .obj is a compiler object, not the 3D-model design type.
+    build = rec.evidence.get("rule") == "build_output"
+    if _is_personal(rec, rules) and not _is_cache_artifact(rec, rules) and not build:
         blockers.append("personal-type file")
-    if _in_protected_area(rec, rules) and not _is_cache_artifact(rec, rules) and not _is_paging_file(rec, rules):
+    if (
+        _in_protected_area(rec, rules)
+        and not _is_cache_artifact(rec, rules)
+        and not _is_paging_file(rec, rules)
+        and not build
+    ):
         blockers.append("protected area")
     if rec.is_reparse_point or rec.is_offline:
         blockers.append("reparse or offline placeholder")
@@ -291,6 +306,12 @@ def _decide_one(rec: FileRecord, context: DecisionContext) -> None:
         rec.confidence = 1.0
         rec.list_ = "2"
         rec.subcategory = None
+        project = _build_output_of(rec, context)
+        if project:
+            rec.category = rec.category or "cache"
+            rec.reasons = [f"rule pool A: build output of {project} next to it — rebuilt from the project"]
+            rec.evidence["rule"] = "build_output"
+            return
         rec.category = rec.category or "system"
         rec.reasons = [_pool_a_reason(rec, rules)]
         rec.evidence["rule"] = "pool_a"
@@ -627,6 +648,8 @@ def _pool_a(rec: FileRecord, context: DecisionContext) -> bool:
     rules = context.rules
     if rec.is_reparse_point or rec.is_offline:
         return False
+    if _build_output_of(rec, context):
+        return True
     if _is_personal(rec, rules) and not _is_cache_artifact(rec, rules):
         return False
     if not (_under_system_root(rec, rules) or _is_cache_artifact(rec, rules) or _is_paging_file(rec, rules)):
@@ -634,6 +657,35 @@ def _pool_a(rec: FileRecord, context: DecisionContext) -> bool:
     if _is_cache_artifact(rec, rules) or _is_paging_file(rec, rules):
         return True
     return _is_system_owner(rec) or _covered_by_app(rec, context.install_locations) or _is_system_binary(rec)
+
+
+def _project_folders(records: list[FileRecord]) -> dict[str, str]:
+    """Folder (casefolded rel path) -> name of a project or solution file directly in it."""
+    found: dict[str, str] = {}
+    for rec in records:
+        if not rec.is_dir and rec.ext in _PROJECT_EXTS:
+            rel = _rel(rec)
+            found.setdefault(rel.rsplit("/", 1)[0].casefold() if "/" in rel else "", rec.name)
+    return found
+
+
+def _build_output_of(rec: FileRecord, context: DecisionContext) -> str | None:
+    """Project file whose build folder holds this file, or None.
+
+    Personal-type files keep the §9.1 override (a database or photo an app wrote into
+    bin/Debug may be the user's own); .obj there is a compiler object, so it counts.
+    """
+    if not context.project_folders:
+        return None
+    if rec.ext != "obj" and _is_personal(rec, context.rules):
+        return None
+    parts = _rel(rec).casefold().split("/")[:-1]
+    for depth in range(len(parts)):
+        if parts[depth] in _BUILD_DIRS:
+            project = context.project_folders.get("/".join(parts[:depth]))
+            if project:
+                return project
+    return None
 
 
 def _pool_b(rec: FileRecord, context: DecisionContext) -> bool:

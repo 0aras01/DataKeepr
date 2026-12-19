@@ -644,3 +644,30 @@ def test_reproducible_folder_role_does_not_change_a_list_2_decision():
     rec.evidence["folder_role"] = {"role": "reproducible", "what": "installed app", "named_unique": False}
     decide_all([rec], _ctx())
     assert rec.list_ == "2"
+
+
+def test_build_output_next_to_a_project_file_is_list_2_without_the_model():
+    from partition_auditor.engine import decided_without_model
+
+    project = _file("source/repos/Dll1/Dll1/Dll1.vcxproj")
+    source = _file("source/repos/Dll1/Dll1/dllmain.cpp")
+    pdb = _file("source/repos/Dll1/Dll1/Release/Dll1.pdb")
+    obj = _file("source/repos/Dll1/Dll1/Release/dllmain.obj")
+    dll = _file("source/repos/Dll1/x64/Release/Dll1.dll", magic_type="pe")
+    solution = _file("source/repos/Dll1/Dll1.sln")
+    net = _file("Projects/App/bin/Debug/net8.0/App.dll", magic_type="pe")
+    csproj = _file("Projects/App/App.csproj")
+    photo = _file("Projects/App/bin/Debug/net8.0/logo.png", magic_type="png")
+    stray = _file("Projects/Notes/Release/plan.dat")  # no project file next to Release/
+    records = [project, source, pdb, obj, dll, solution, net, csproj, photo, stray]
+    skip = decided_without_model(records, _ctx())
+    decide_all(records, _ctx())
+    for rec in (pdb, obj, dll, net):
+        assert rec.list_ == "2", rec.reasons
+        assert rec.pool == "A"
+        assert rec.evidence["rule"] == "build_output"
+        assert "build output" in rec.reasons[0]
+        assert rec.path in skip
+    assert source.list_ == "1"  # the source code itself stays
+    assert photo.list_ == "1"  # personal-type files keep the §9.1 override
+    assert stray.list_ != "2" and stray.path not in skip
