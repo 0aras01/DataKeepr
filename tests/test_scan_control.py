@@ -180,3 +180,14 @@ def test_pipeline_phases_follow_the_scan(tmp_path: Path):
 def _unique_paths(db: Database) -> bool:
     paths = [rec.path for rec in db.iter_files()]
     return len(paths) == len(set(paths))
+
+
+def test_a_new_phase_drops_the_last_file_path():
+    from partition_auditor.models import make_record
+
+    control = ScanControl()
+    control.checkpoint("content", make_record(path="D:\\a.txt", rel_path="a.txt", name="a.txt", ext="txt"))
+    assert control.snapshot()["current_path"] == "D:\\a.txt"
+    # The model phases report counts only, so a path from the walk would look stuck.
+    control.checkpoint("classification")
+    assert control.snapshot()["current_path"] is None

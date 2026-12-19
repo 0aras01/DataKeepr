@@ -214,6 +214,7 @@ class ScanControl:
                 self.phases.append(phase)
                 self.phase_done = 0
                 self.phase_total = None
+                self.current_path = None  # phases that report counts only must not show the last file
             if record is not None:
                 self._note_locked(record, count_error=count_error)
             self._wait_locked()
