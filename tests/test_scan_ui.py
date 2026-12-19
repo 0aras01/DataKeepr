@@ -619,6 +619,33 @@ def test_ui_command_passes_only_the_scan_options_that_were_given(tmp_path: Path,
     assert calls[1] == {"port": 8765, "preset": {}, "api_key": None}
 
 
+def test_review_rows_carry_their_reason_group_and_filter_by_it(tmp_path: Path):
+    from partition_auditor.models import make_record
+
+    def rec(rel: str, **fields):
+        return make_record(path="D:\\" + rel.replace("/", "\\"), rel_path=rel, name=rel.rsplit("/", 1)[-1],
+                           ext=rel.rsplit(".", 1)[-1], list_="1", **fields)
+
+    output = tmp_path / "audit"
+    with Database(output / "database" / "file_audit.sqlite") as db:
+        db.upsert_files([
+            rec("Users/Jan/Desktop/a.json", verdict="REVIEW", confidence=0.99, evidence={"demoted_from_list_2": True},
+                reasons=["reproducible settings", "safety rules blocked List 2: protected area"]),
+            rec("Users/Jan/Desktop/b.lnk", verdict="REVIEW", confidence=0.7, reasons=["a shortcut"],
+                ai={"valid": True, "result": {"verdict": "REVIEW", "confidence": 0.7}}),
+            rec("Users/Jan/Documents/c.docx", verdict="KEEP", confidence=0.95, reasons=["personal document"]),
+        ])
+    listed = query_files(output, {"list": ["1"]})
+    assert listed["groups"] == {"blocked: protected area": 1, "model unsure": 1}
+    rows = {row["name"]: row for row in listed["files"]}
+    assert rows["a.json"]["demoted"] is True
+    assert "protected area" in rows["a.json"]["why"]
+    assert rows["c.docx"]["group"] == ""
+    only = query_files(output, {"list": ["1"], "group": ["model unsure"]})
+    assert [row["name"] for row in only["files"]] == ["b.lnk"]
+    assert only["groups"] == listed["groups"]  # the chips keep their counts while one is chosen
+
+
 def _assert_secret_absent(output: Path) -> None:
     for path in output.rglob("*"):
         if path.is_file():

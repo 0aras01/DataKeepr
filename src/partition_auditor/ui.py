@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -102,6 +103,9 @@ img.thumb { max-width: 96px; max-height: 64px; cursor: zoom-in; display: block; 
 .badge.review, .chip.review { background: #fef3c7; color: var(--warn); }
 .badge.delete, .chip.delete { background: #fee2e2; color: var(--danger); }
 .counts { display: flex; flex-wrap: wrap; gap: 0.35rem; margin: 0.55rem 0; }
+.chip.group { background: var(--soft); color: var(--text); font-weight: 500; }
+.chip.on { outline: 2px solid var(--accent); outline-offset: 1px; }
+.why { color: var(--muted); font-size: 0.82rem; margin-top: 0.15rem; }
 .meter { height: 8px; background: #e6ebf1; border-radius: 999px; overflow: hidden; margin: 0.45rem 0; }
 .meter span { display: block; height: 100%; width: 0; background: var(--accent); }
 #log { white-space: pre-wrap; overflow-wrap: anywhere; background: #f7f9fb; border-radius: 6px; padding: 0.6rem; min-height: 2.4rem; }
@@ -231,6 +235,7 @@ summary { cursor: pointer; color: var(--accent); }
       <button id="refresh" type="button">Refresh</button>
     </div>
     <div id="verdict-counts" class="counts"></div>
+    <div id="group-counts" class="counts" title="Why these REVIEW files need a person"></div>
     <div class="row">
       <button id="all" type="button">Select all filtered</button>
       <button id="none" type="button">Clear selection</button>
@@ -293,6 +298,7 @@ summary { cursor: pointer; color: var(--accent); }
     </ul>
     <p>A model DELETE is only a proposal until the decision step. Formats the scan does not open, including doc, xls, ppt, pst, 7z and rar, stay REVIEW and are never deletion candidates.</p>
     <h3>Review and copy</h3>
+    <p>Under the verdict counts, REVIEW files are grouped by why they need a person, for example a safety rule that blocked a delete proposal or a model that was unsure. Click a group to show only it; Select all filtered then selects the whole group. Each row ends with the reasons the scan recorded. A REVIEW that a safety rule moved off List 2 shows no percentage: that number belonged to the blocked delete proposal.</p>
     <p>Changing page or filters does not clear the selection. A folder checkbox selects that folder on every page. Select all filtered selects every match, not only this page. The destination must not be inside the scanned partition. Copy keeps the relative path and timestamps and checks each file with SHA-256. Run it again to skip files that are already identical. Failures are listed on this page and in <code>copy_log.csv</code> under the output folder.</p>
     <h3>Reports</h3>
     <p>Under the output folder: <code>database/file_audit.sqlite</code>, <code>keep_review.md</code>, <code>delete_candidates_over_90.md</code>, <code>unscanned_and_errors.md</code>, <code>files.csv</code>, <code>report.html</code> and <code>logs/scan.log</code>.</p>
@@ -331,6 +337,7 @@ let sortKey = "rel_path";
 let sortDir = "asc";
 let loadGen = 0;
 let emptyMessage = "No files match these filters.";
+let groupFilter = "";
 const selected = new Map();
 const fullFolders = new Set();
 const folderGen = new Map();
@@ -380,6 +387,7 @@ function params() {
     if (!Number.isFinite(n)) return;
     q.set(id, String(Math.round(n * unit)));
   });
+  if (groupFilter) q.set("group", groupFilter);
   return q;
 }
 function remember() {
@@ -442,6 +450,7 @@ function renderCounts(counts) {
     btn.textContent = (key || "Unset") + " " + Number(counts[key]).toLocaleString();
     if (key && key === active) btn.classList.add("on");
     btn.addEventListener("click", () => {
+      groupFilter = "";
       const verdict = document.getElementById("verdict");
       verdict.value = key;
       if (verdict.value !== key && key) {
@@ -453,6 +462,21 @@ function renderCounts(counts) {
       }
       load(true);
     });
+    host.appendChild(btn);
+  });
+}
+function renderGroups(groups) {
+  // REVIEW files grouped by why they need a person; a chosen group narrows the list,
+  // so "Select all filtered" then selects that whole group.
+  const host = document.getElementById("group-counts");
+  host.innerHTML = "";
+  Object.keys(groups || {}).sort((a, b) => groups[b] - groups[a]).forEach(key => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "chip group" + (key === groupFilter ? " on" : "");
+    btn.textContent = key + " " + Number(groups[key]).toLocaleString();
+    btn.title = key === groupFilter ? "Show every group again" : "Show only this group";
+    btn.addEventListener("click", () => { groupFilter = key === groupFilter ? "" : key; load(true); });
     host.appendChild(btn);
   });
 }
@@ -556,7 +580,10 @@ function render() {
       const badge = document.createElement("span");
       badge.className = "badge " + String(file.verdict).toLowerCase();
       let text = file.verdict;
-      if (file.confidence != null && file.confidence !== "") text += " " + Math.round(Number(file.confidence) * 100) + "%";
+      const pct = file.confidence != null && file.confidence !== "" ? Math.round(Number(file.confidence) * 100) + "%" : "";
+      // The confidence of a blocked delete proposal would read as certainty about the REVIEW.
+      if (file.demoted) badge.title = "Delete proposal" + (pct ? " " + pct : "") + " blocked by a safety rule";
+      else if (pct) text += " " + pct;
       badge.textContent = text;
       verdict.appendChild(badge);
     }
@@ -573,6 +600,12 @@ function render() {
       sample.className = "sample";
       sample.textContent = String(file.content_sample).slice(0, 180);
       summary.appendChild(sample);
+    }
+    if (file.why) {
+      const why = document.createElement("div");
+      why.className = "why";
+      why.textContent = "Why: " + file.why;
+      summary.appendChild(why);
     }
     [pick, preview, pathCell, verdict, category, pool, size, summary].forEach(cell => tr.appendChild(cell));
     body.appendChild(tr);
@@ -636,16 +669,18 @@ async function load(reset) {
   else if (!total) emptyMessage = "No files match these filters.";
   labelLists(payload.lists);
   renderCounts(payload.counts);
+  renderGroups(payload.groups);
   render();
 }
 document.getElementById("apply").addEventListener("click", () => { remember(); load(true); });
 document.getElementById("refresh").addEventListener("click", () => load(false));
 document.getElementById("clear-filters").addEventListener("click", () => {
   ["verdict","category","pool","path","ext","min","max","q"].forEach(id => { document.getElementById(id).value = ""; });
+  groupFilter = "";
   load(true);
 });
 ["list","verdict","pool"].forEach(id => {
-  document.getElementById(id).addEventListener("change", () => load(true));
+  document.getElementById(id).addEventListener("change", () => { if (id !== "pool") groupFilter = ""; load(true); });
 });
 ["category","path","ext","min","max","q"].forEach(id => {
   document.getElementById(id).addEventListener("keydown", ev => {
@@ -1153,8 +1188,10 @@ def query_files(out: Path | str, query: dict[str, list[str]]) -> dict:
     text = _one(query, "q").casefold()
     minimum = _int(_one(query, "min"))
     maximum = _int(_one(query, "max"))
+    group_filter = _one(query, "group")
     list_counts = {"1": 0, "2": 0, "3": 0, "near": 0, "all": 0}
     counts: dict[str, int] = {}
+    groups: dict[str, int] = {}
     chosen = []
     for rec in records:
         list_counts["all"] += 1
@@ -1184,7 +1221,13 @@ def query_files(out: Path | str, query: dict[str, list[str]]) -> dict:
         counts[rec.verdict or ""] = counts.get(rec.verdict or "", 0) + 1
         if verdict and (rec.verdict or "").casefold() != verdict:
             continue
+        group = _review_group(rec)
+        if group:
+            groups[group] = groups.get(group, 0) + 1
+        if group_filter and group != group_filter:
+            continue
         thumb = _thumbnail_url(out, rec.path)
+        last_reason = rec.reasons[-1] if rec.reasons else ""
         chosen.append(
             {
                 "path": rec.path,
@@ -1200,6 +1243,10 @@ def query_files(out: Path | str, query: dict[str, list[str]]) -> dict:
                 "summary": rec.summary,
                 "content_sample": (rec.content_sample or "")[:500],
                 "thumbnail": thumb,
+                "group": group,
+                "why": "; ".join(rec.reasons)[:400],
+                # A REVIEW whose confidence belongs to the blocked delete proposal, not to the REVIEW.
+                "demoted": bool(rec.evidence.get("demoted_from_list_2")) or last_reason.startswith(_BLOCKED),
             }
         )
     sort = _one(query, "sort") or "rel_path"
@@ -1220,8 +1267,37 @@ def query_files(out: Path | str, query: dict[str, list[str]]) -> dict:
         "offset": offset,
         "limit": limit,
         "counts": counts,
+        "groups": groups,
         "lists": list_counts,
     }
+
+
+_BLOCKED = "safety rules blocked List 2: "
+_DETAIL = re.compile(r"\s*\([^)]*\)")
+
+
+def _review_group(rec) -> str:
+    """Why a REVIEW file needs a person, worded the same for every file of that kind.
+
+    Reasons carry file-specific details (a folder description, a project name); the
+    group drops them so the page can count and select a whole kind at once.
+    """
+    if rec.verdict != "REVIEW":
+        return ""
+    reasons = rec.reasons or []
+    last = reasons[-1] if reasons else ""
+    if last.startswith(_BLOCKED):
+        return "blocked: " + _DETAIL.sub("", last[len(_BLOCKED) :])
+    if last.startswith("file is older than"):
+        return last.split(" — ")[0]
+    if rec.subcategory == "REVIEW_DUPLICATE":
+        return "duplicate of a file kept for review"
+    ai = rec.ai or {}
+    result = ai.get("result") if isinstance(ai.get("result"), dict) else {}
+    if result.get("verdict") == "REVIEW":
+        return "model unsure"
+    first = reasons[0] if reasons else "no reason recorded"
+    return _DETAIL.sub("", first).split(" — ")[0].strip()
 
 
 def browse_dirs(raw: str) -> dict:

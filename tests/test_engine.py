@@ -323,13 +323,51 @@ def test_copy_of_a_member_of_the_archive_next_to_it_is_a_list_2_candidate():
     assert archive.list_ == "1"
 
 
-def test_signed_executable_in_a_protected_area_stays_review():
-    rec = _file("Users/Jan/Downloads/setup.exe", magic_type="pe", mtime=1700000000.0, ctime=1700000000.0)
+def test_signed_executable_in_a_protected_area_reaches_list_2():
+    # The valid signature is the second proof a protected area asks for.
+    rec = _file("Users/Jan/Desktop/setup.exe", magic_type="pe", mtime=1700000000.0, ctime=1700000000.0)
     rec.evidence["authenticode"] = {"status": "valid", "code": "0x00000000"}
+    decide_all([rec], _ctx())
+    assert rec.list_ == "2"
+    assert rec.verdict == "DELETE"
+
+
+def test_signed_executable_named_unique_by_the_folder_pass_stays_review():
+    rec = _file("Users/Jan/Desktop/setup.exe", magic_type="pe", mtime=1700000000.0, ctime=1700000000.0)
+    rec.evidence["authenticode"] = {"status": "valid", "code": "0x00000000"}
+    rec.evidence["folder_role"] = {"role": "mixed", "what": "desk", "named_unique": True}
     decide_all([rec], _ctx())
     assert rec.list_ == "1"
     assert rec.verdict == "REVIEW"
     assert rec.evidence.get("demoted_from_list_2") is True
+
+
+def _model_delete_in_protected_area(rel: str = "Users/Jan/Desktop/SDK/lib/settings.json", *, confidence: float = 0.97,
+                                    role: str = "reproducible"):
+    rec = _file(rel)
+    rec.ai = _ai_result(verdict="DELETE", confidence=confidence, category="download", origin_assessment="probably_download")
+    rec.evidence["folder_role"] = {"role": role, "what": "an SDK", "named_unique": False}
+    decide_all([rec], _ctx())
+    return rec
+
+
+def test_model_delete_in_a_protected_area_needs_a_reproducible_folder():
+    assert _model_delete_in_protected_area().list_ == "2"
+    mixed = _model_delete_in_protected_area(role="mixed")
+    assert mixed.list_ == "1"
+    assert any("protected area" in reason for reason in mixed.reasons)
+
+
+def test_model_delete_in_a_protected_area_needs_confidence_095():
+    rec = _model_delete_in_protected_area(confidence=0.92)
+    assert rec.list_ == "1"
+    assert any("protected area" in reason for reason in rec.reasons)
+
+
+def test_visual_studio_cache_in_a_protected_area_stays_review():
+    # Owner decision: .vs/ and ipch/ are reviewed by hand.
+    for rel in ("Users/Jan/Desktop/App/.vs/App/v16/.suo", "Users/Jan/Desktop/App/ipch/AutoPCH/x.ipch"):
+        assert _model_delete_in_protected_area(rel).list_ == "1", rel
 
 
 def test_executable_without_signature_evidence_keeps_its_review_path():
