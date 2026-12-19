@@ -141,6 +141,7 @@ class ClassifierConfig:
     model_pass2: str = "qwen3-8b"
     batch_size: int = 10
     timeout: float = 60.0
+    temperature: float = 0.0
     max_retries: int = 2
     retry_backoff: float = 1.0
     retry_batch_size: int = 5
@@ -152,6 +153,7 @@ class ClassifierConfig:
     def __post_init__(self) -> None:
         self.batch_size = min(50, max(1, int(self.batch_size)))
         self.timeout = float(self.timeout)
+        self.temperature = float(self.temperature)
         self.max_retries = max(0, int(self.max_retries))
         self.retry_backoff = max(0.0, float(self.retry_backoff))
         self.retry_batch_size = min(50, max(1, int(self.retry_batch_size)))
@@ -210,7 +212,7 @@ class UrllibChatClient:
 
     def complete(self, *, model: str, messages: list[dict[str, str]], timeout: float) -> str:
         url = self._config.base_url.rstrip("/") + "/chat/completions"
-        body: dict[str, Any] = {"model": model, "temperature": 0, "messages": messages}
+        body: dict[str, Any] = {"model": model, "temperature": self._config.temperature, "messages": messages}
         if self._json_mode:
             body["response_format"] = {"type": "json_object"}
         data = json.dumps(body).encode("utf-8")
@@ -329,7 +331,7 @@ def check_endpoint(config: ClassifierConfig, *, attempts: int | None = None, cli
 
 def _check_models_answer(config: ClassifierConfig, client) -> None:
     """A model that refuses the request itself (unknown id, or a setting such as
-    temperature 0 that it does not support) would refuse every batch, and each file
+    a temperature that it does not support) would refuse every batch, and each file
     would end up REVIEW after the walk. Stop now with the server's own message."""
     probe = [{"role": "user", "content": 'Reply with the JSON object {"ok": true}.'}]
     for model in dict.fromkeys((config.model_pass1, config.model_pass2)):
@@ -340,7 +342,8 @@ def _check_models_answer(config: ClassifierConfig, client) -> None:
         except LLMUnreachable as exc:
             raise LLMUnreachable(
                 f"model '{model}' at {config.base_url} refused a test request: {exc}. "
-                "The scan sends temperature 0 and asks for JSON; choose a model that accepts that."
+                f"The scan sends temperature {config.temperature:g} and asks for JSON; "
+                "choose a model that accepts that, or change --temperature."
             ) from exc
 
 

@@ -579,6 +579,46 @@ def test_page_offers_folder_browse_and_file_paging(tmp_path: Path):
         assert 'querySelectorAll("input[type=checkbox]")' not in page
 
 
+def test_command_line_settings_fill_the_form_and_the_key_stays_on_the_server(tmp_path: Path):
+    source, output = _tree(tmp_path)
+    seen: dict = {}
+
+    def runner(_source, _output, **kwargs):
+        seen.update(kwargs)
+
+    preset = {"source": str(source), "base_url": "http://127.0.0.1:9/v1", "model": "cli-a", "no_ai": True, "temperature": 1.0}
+    server = make_server(output, 0, scan_runner=runner, preset=preset, api_key=SECRET)
+    with _served(server):
+        code, payload = _request(server, "GET", "/api/scan")
+        assert code == 200
+        assert payload["preset"] == preset
+        assert payload["preset_api_key"] is True
+        assert SECRET not in json.dumps(payload)
+        body = _settings(source, output, api_key="", temperature=1)
+        code, started = _request(server, "POST", "/api/scan/start", body)
+        assert code == 200
+        assert started["settings"]["temperature"] == 1
+        _wait_terminal(server)
+    assert seen["ai_config"].api_key == SECRET
+    assert seen["ai_config"].temperature == 1.0
+
+
+def test_ui_command_passes_only_the_scan_options_that_were_given(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from partition_auditor import cli
+
+    calls: list[dict] = []
+    monkeypatch.setattr(cli, "serve_ui", lambda out, port, **kwargs: calls.append({"port": port, **kwargs}))
+    argv = ["ui", "--out", str(tmp_path), "--port", "8799", "--source", "D:\\", "--model", "m1"]
+    assert cli.main(argv + ["--no-ai", "--timeout", "90", "--temperature", "1", "--api-key", "k"]) == 0
+    assert cli.main(["ui", "--out", str(tmp_path)]) == 0
+    assert calls[0] == {
+        "port": 8799,
+        "preset": {"source": "D:\\", "model": "m1", "no_ai": True, "timeout": 90.0, "temperature": 1.0},
+        "api_key": "k",
+    }
+    assert calls[1] == {"port": 8765, "preset": {}, "api_key": None}
+
+
 def _assert_secret_absent(output: Path) -> None:
     for path in output.rglob("*"):
         if path.is_file():

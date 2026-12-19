@@ -21,6 +21,7 @@ _DEFAULT_SETTINGS = {
     "model_pass2": "",
     "batch_size": 10,
     "timeout": 60,
+    "temperature": None,
     "io_workers": 4,
 }
 
@@ -47,6 +48,7 @@ class ScanSettings:
     batch_size: int
     timeout: float
     io_workers: int = 4
+    temperature: float | None = None  # None = the rules default (0)
 
     def public(self) -> dict:
         timeout = self.timeout
@@ -61,6 +63,7 @@ class ScanSettings:
             "model_pass2": self.model_pass2 or "",
             "batch_size": self.batch_size,
             "timeout": timeout,
+            "temperature": self.temperature,
             "io_workers": self.io_workers,
         }
 
@@ -88,6 +91,9 @@ def parse_scan_settings(body: dict, *, default_output: Path) -> ScanSettings:
     timeout = _number(body, "timeout", 60)
     if timeout <= 0:
         raise ScanRequestError("timeout must be greater than 0")
+    temperature = _number(body, "temperature", None)
+    if temperature is not None and not 0 <= temperature <= 2:
+        raise ScanRequestError("temperature must be from 0 to 2")
     io_workers = _integer(body, "io_workers", 4)
     if not 1 <= io_workers <= 32:
         raise ScanRequestError("io_workers must be from 1 to 32")
@@ -108,6 +114,7 @@ def parse_scan_settings(body: dict, *, default_output: Path) -> ScanSettings:
         batch_size=batch_size,
         timeout=timeout,
         io_workers=io_workers,
+        temperature=temperature,
     )
 
 
@@ -160,8 +167,9 @@ def database_status(output: Path | str) -> dict:
 class ScanSession:
     """Runs at most one scan. Pause blocks between files; stop ends it like Ctrl+C."""
 
-    def __init__(self, runner=None) -> None:
+    def __init__(self, runner=None, *, api_key: str | None = None) -> None:
         self._runner = runner or run_scan
+        self._api_key = api_key  # `ui --api-key`: used when the page sends no key; never reported
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._control: ScanControl | None = None
@@ -283,11 +291,12 @@ class ScanSession:
                 "enable_ai": not settings.no_ai,
                 "ai_config": config_from_rules(
                     base_url=settings.base_url,
-                    api_key=resolve_api_key(settings.api_key),
+                    api_key=resolve_api_key(settings.api_key or self._api_key),
                     model_pass1=settings.model,
                     model_pass2=settings.model_pass2,
                     batch_size=settings.batch_size,
                     timeout=settings.timeout,
+                    temperature=settings.temperature,
                 ),
                 "control": control,
                 "log": ConsoleLog(sys.stderr),
@@ -362,7 +371,7 @@ def _integer(body: dict, key: str, default: int) -> int:
     return value
 
 
-def _number(body: dict, key: str, default: float) -> float:
+def _number(body: dict, key: str, default: float | None) -> float | None:
     if key not in body or body[key] is None or body[key] == "":
         return default
     value = body[key]

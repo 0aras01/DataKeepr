@@ -27,7 +27,7 @@ Design: [`FINAL_PLAN.md`](Docs/FINAL_PLAN.md).
 ## Usage
 
 ```text
-partition-auditor scan D:\ --out E:\audit [--sha256 all|lists] [--no-resume] [--no-ai] [--fast] [--base-url http://127.0.0.1:8888/v1] [--model qwen3-4b] [--model-pass2 qwen3-8b] [--batch-size 10] [--timeout 60] [--api-key KEY]
+partition-auditor scan D:\ --out E:\audit [--sha256 all|lists] [--no-resume] [--no-ai] [--fast] [--base-url http://127.0.0.1:8888/v1] [--model qwen3-4b] [--model-pass2 qwen3-8b] [--batch-size 10] [--timeout 60] [--temperature 0] [--api-key KEY]
 partition-auditor list-models [--base-url http://127.0.0.1:8888/v1]
 partition-auditor help
 partition-auditor help scan
@@ -48,9 +48,10 @@ Open a page that listens only on this computer. It can start a scan, and it can 
 ```text
 partition-auditor ui --out E:\audit
 partition-auditor ui --out E:\audit --port 8765
+partition-auditor ui --out E:\audit --source D:\ --model qwen3-4b --model-pass2 qwen3-8b [--sha256 all|lists] [--no-resume] [--no-ai] [--base-url URL] [--batch-size 10] [--timeout 60] [--temperature 0] [--api-key KEY]
 ```
 
-The browser opens at `http://127.0.0.1:8765/`. The scan form uses the same options as `partition-auditor scan`: source, output directory, `--sha256 all|lists`, resume, `--no-ai`, base URL, both model ids, API key, batch size, and timeout. Start runs that scan. Pause holds it after the current file is saved under the output directory, and Continue goes on from there. Stop ends it the way Ctrl+C does: the output database is marked interrupted and a later scan can resume. The page shows whether the scan is idle, running, paused, stopped, finished, or failed, how many files have been processed, the current phase, and errors. A preview pass counts the source files first (`counting` phase), so the console and the page draw a progress bar against a real total: the walk shows files seen so far, the content phase shows files read, and each model pass shows batches finished; when a phase has no total the bar slides instead. The scanned disk is only read.
+The browser opens at `http://127.0.0.1:8765/`. The scan form uses the same options as `partition-auditor scan`: source, output directory, `--sha256 all|lists`, resume, `--no-ai`, base URL, both model ids, API key, batch size, timeout, and temperature. Options given to `partition-auditor ui` fill the form each time the page opens; options left out keep the values the page remembers, and a running scan always shows its own settings. `--api-key` stays in the program and is never sent to the page: a scan uses it when the API key field is empty. Start runs that scan. Pause holds it after the current file is saved under the output directory, and Continue goes on from there. Stop ends it the way Ctrl+C does: the output database is marked interrupted and a later scan can resume. The page shows whether the scan is idle, running, paused, stopped, finished, or failed, how many files have been processed, the current phase, and errors. A preview pass counts the source files first (`counting` phase), so the console and the page draw a progress bar against a real total: the walk shows files seen so far, the content phase shows files read, and each model pass shows batches finished; when a phase has no total the bar slides instead. The scanned disk is only read.
 
 List 1 (KEEP/REVIEW) is shown first. Filter by verdict, category, pool, path, extension, and size, or switch to the near-threshold set and the other lists. Select files, a whole folder, or everything currently filtered. Choose a destination that is not inside the scanned partition. Copies keep the relative path and timestamps, and each file is checked with SHA-256. Run the copy again to skip files that are already identical. Progress is shown on the page. The log is `E:\audit\copy_log.csv` and `E:\audit\copy_manifest.json`. Files that could not be copied are listed there with the error.
 ## Running on Windows 11

@@ -169,6 +169,7 @@ summary { cursor: pointer; color: var(--accent); }
         <label>API key <input id="scan-api-key" type="password" autocomplete="off"></label>
         <label>Batch <input id="scan-batch-size" type="number" min="1" max="50" value="10"></label>
         <label>Timeout <input id="scan-timeout" type="number" min="1" step="any" value="60"></label>
+        <label>Temperature <input id="scan-temperature" type="number" min="0" max="2" step="any" placeholder="0"></label>
       </div>
       <p id="ai-note" class="lede" hidden>AI is off. The model settings are ignored.</p>
     </details>
@@ -281,7 +282,8 @@ summary { cursor: pointer; color: var(--accent); }
       <li><strong>Start</strong> begins the scan. <strong>Pause</strong> holds after the current file is saved. <strong>Continue</strong> goes on from the next file. <strong>Stop</strong> ends it the way Ctrl+C does: what was already written stays consistent, and a later scan can resume.</li>
     </ul>
     <h3>Model</h3>
-    <p>These are the extra settings from <code>partition-auditor scan</code>. Disable AI skips the model; rules still run, and files that need a person stay for review. Pass 1 is the bulk model. Pass 2 is only for files that are still uncertain. Leave a model field empty to use the default from the rules file. The API key is not shown in the scan status.</p>
+    <p>These are the extra settings from <code>partition-auditor scan</code>. Disable AI skips the model; rules still run, and files that need a person stay for review. Pass 1 is the bulk model. Pass 2 is only for files that are still uncertain. Leave a model field empty to use the default from the rules file. Temperature is sent with every model request; empty means 0, and some models accept only 1. The API key is not shown in the scan status.</p>
+    <p>Options given to <code>partition-auditor ui</code> on the command line fill this form each time the page opens; the others keep the values the page remembers. An API key given there stays in the program: leave the field empty to use it.</p>
     <h3>Lists</h3>
     <ul>
       <li><strong>List 1 KEEP/REVIEW</strong> — files that may be worth rescuing.</li>
@@ -321,7 +323,7 @@ const PAGE = 80;
 const STORE = "partition-auditor-ui";
 const phaseNames = {counting:"Counting", inventory:"Inventory", content:"Content", installation:"Installation", manual_review:"Manual review", classification:"Classification", decisions:"Decisions", reports:"Reports"};
 const listNames = {"1":"List 1 KEEP/REVIEW", near:"Near threshold", "2":"List 2", "3":"Register 3", all:"All files"};
-const scanInputs = ["scan-source","scan-output","scan-sha256","scan-resume","scan-no-ai","scan-base-url","scan-model","scan-model-pass2","scan-api-key","scan-batch-size","scan-timeout"];
+const scanInputs = ["scan-source","scan-output","scan-sha256","scan-resume","scan-no-ai","scan-base-url","scan-model","scan-model-pass2","scan-api-key","scan-batch-size","scan-timeout","scan-temperature"];
 let files = [];
 let total = 0;
 let page = 0;
@@ -392,7 +394,8 @@ function remember() {
     model: document.getElementById("scan-model").value,
     modelPass2: document.getElementById("scan-model-pass2").value,
     batch: document.getElementById("scan-batch-size").value,
-    timeout: document.getElementById("scan-timeout").value
+    timeout: document.getElementById("scan-timeout").value,
+    temperature: document.getElementById("scan-temperature").value
   };
   try { localStorage.setItem(STORE, JSON.stringify(data)); } catch (err) {}
 }
@@ -410,6 +413,7 @@ function restoreLocal() {
   if (data.modelPass2) document.getElementById("scan-model-pass2").value = data.modelPass2;
   if (data.batch) document.getElementById("scan-batch-size").value = data.batch;
   if (data.timeout) document.getElementById("scan-timeout").value = data.timeout;
+  if (typeof data.temperature === "string") document.getElementById("scan-temperature").value = data.temperature;
 }
 function showTab(name) {
   ["scan", "review", "help"].forEach(id => {
@@ -744,6 +748,7 @@ document.getElementById("copy").addEventListener("click", async () => {
 });
 
 function scanSettings() {
+  const temperature = document.getElementById("scan-temperature").value;
   return {
     source: document.getElementById("scan-source").value,
     output: document.getElementById("scan-output").value,
@@ -755,19 +760,19 @@ function scanSettings() {
     model_pass2: document.getElementById("scan-model-pass2").value,
     api_key: document.getElementById("scan-api-key").value,
     batch_size: Number(document.getElementById("scan-batch-size").value),
-    timeout: Number(document.getElementById("scan-timeout").value)
+    timeout: Number(document.getElementById("scan-timeout").value),
+    temperature: temperature === "" ? null : Number(temperature)
   };
 }
 function applySettings(settings) {
+  // Sets only the keys present, so command-line values leave the other remembered fields alone.
   if (!settings) return;
-  if (settings.sha256) document.getElementById("scan-sha256").value = settings.sha256;
-  document.getElementById("scan-resume").checked = !!settings.resume;
-  document.getElementById("scan-no-ai").checked = !!settings.no_ai;
-  if (settings.base_url) document.getElementById("scan-base-url").value = settings.base_url;
-  document.getElementById("scan-model").value = settings.model || "";
-  document.getElementById("scan-model-pass2").value = settings.model_pass2 || "";
-  if (settings.batch_size) document.getElementById("scan-batch-size").value = settings.batch_size;
-  if (settings.timeout) document.getElementById("scan-timeout").value = settings.timeout;
+  const fields = {source:"scan-source", sha256:"scan-sha256", base_url:"scan-base-url", model:"scan-model", model_pass2:"scan-model-pass2", batch_size:"scan-batch-size", timeout:"scan-timeout", temperature:"scan-temperature"};
+  Object.keys(fields).forEach(key => {
+    if (key in settings) document.getElementById(fields[key]).value = settings[key] == null ? "" : settings[key];
+  });
+  if ("resume" in settings) document.getElementById("scan-resume").checked = !!settings.resume;
+  if ("no_ai" in settings) document.getElementById("scan-no-ai").checked = !!settings.no_ai;
 }
 function setText(id, value) {
   const el = document.getElementById(id);
@@ -821,7 +826,7 @@ function syncLocked(active) {
   document.getElementById("scan-stop").disabled = !active;
   scanInputs.forEach(id => { document.getElementById(id).disabled = active; });
   const aiOff = document.getElementById("scan-no-ai").checked;
-  ["scan-base-url","scan-model","scan-model-pass2","scan-api-key","scan-batch-size","scan-timeout"].forEach(id => {
+  ["scan-base-url","scan-model","scan-model-pass2","scan-api-key","scan-batch-size","scan-timeout","scan-temperature"].forEach(id => {
     document.getElementById(id).disabled = active || aiOff;
   });
   document.getElementById("ai-note").hidden = !aiOff;
@@ -891,15 +896,17 @@ async function refreshScan() {
   if (elapsed) pace.push(formatElapsed(elapsed));
   setText("scan-pace", pace.join(" · "));
   const active = state === "running" || state === "paused";
-  syncLocked(active);
-  document.getElementById("scan-done").hidden = !(state === "finished" || state === "stopped");
   if (!scanFormReady) {
     if (payload.output) document.getElementById("scan-output").value = payload.output;
     if (payload.source) document.getElementById("scan-source").value = payload.source;
-    if (state !== "idle" && payload.settings) applySettings(payload.settings);
+    // A running scan shows its own settings; otherwise command-line values override the remembered ones.
+    applySettings(active ? payload.settings : payload.preset);
+    if (payload.preset_api_key) document.getElementById("scan-api-key").placeholder = "from the command line";
     scanFormReady = true;
     if (!tabChosen) showTab((state === "finished" || state === "stopped") ? "review" : "scan");
   }
+  syncLocked(active);
+  document.getElementById("scan-done").hidden = !(state === "finished" || state === "stopped");
   if ((scanSeen === "running" || scanSeen === "paused") && !active) load(true);
   scanSeen = state;
 }
@@ -1007,9 +1014,12 @@ class AuditHandler(BaseHTTPRequestHandler):
             self._send(200, "text/html; charset=utf-8", body)
             return
         if parsed.path == "/api/scan":
-            payload = json.dumps(
-                self.server.scan_session.status(self.server.audit_out), ensure_ascii=False
-            ).encode("utf-8")
+            status = {
+                **self.server.scan_session.status(self.server.audit_out),
+                "preset": self.server.preset,
+                "preset_api_key": self.server.preset_api_key,
+            }
+            payload = json.dumps(status, ensure_ascii=False).encode("utf-8")
             self._send(200, "application/json; charset=utf-8", payload)
             return
         if parsed.path == "/api/files":
@@ -1257,16 +1267,28 @@ def _drive_roots() -> list[str]:
     return ["/"]
 
 
-def make_server(out: Path | str, port: int, *, scan_runner=None) -> ThreadingHTTPServer:
+def make_server(
+    out: Path | str, port: int, *, scan_runner=None, preset: dict | None = None, api_key: str | None = None
+) -> ThreadingHTTPServer:
+    """`preset` holds scan settings from the command line for the page's form; `api_key` never reaches the page."""
     server = ThreadingHTTPServer((BIND_HOST, port), AuditHandler)
     server.audit_out = Path(out)
-    server.scan_session = ScanSession(runner=scan_runner)
+    server.preset = dict(preset or {})
+    server.preset_api_key = bool(api_key)
+    server.scan_session = ScanSession(runner=scan_runner, api_key=api_key)
     return server
 
 
-def serve_ui(out: Path | str, port: int = 8765, *, open_browser: bool = True) -> None:
+def serve_ui(
+    out: Path | str,
+    port: int = 8765,
+    *,
+    open_browser: bool = True,
+    preset: dict | None = None,
+    api_key: str | None = None,
+) -> None:
     """Serve the local page until Ctrl+C. Listens on 127.0.0.1 only."""
-    server = make_server(out, port)
+    server = make_server(out, port, preset=preset, api_key=api_key)
     url = f"http://{BIND_HOST}:{server.server_address[1]}/"
     print(f"Partition Auditor at {url}")
     if open_browser:
