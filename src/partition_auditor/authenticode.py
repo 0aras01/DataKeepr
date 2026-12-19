@@ -1,10 +1,10 @@
-"""Offline Authenticode check for PE executables (owner decision: signed .exe is
-obtainable again, unsigned stays on REVIEW).
+"""Offline Authenticode check for executables and installer packages (owner decision:
+a signed program is obtainable again, an unsigned one stays on REVIEW).
 
 The file is only read by the Windows trust provider — it is never executed. The
 call uses cache-only URL retrieval so a scan never waits on the network. When the
 API is not available (other platform, broken wintrust) the result is None and the
-executable keeps its usual REVIEW path.
+file keeps its usual REVIEW path.
 """
 
 from __future__ import annotations
@@ -15,6 +15,18 @@ import sys
 VALID = "valid"
 UNSIGNED = "unsigned"
 INVALID = "invalid"
+
+# Extension -> the content type it must have. WinVerifyTrust reads PE, MSI (OLE) and
+# MSIX/APPX (zip) signatures with the same call.
+SIGNABLE = {
+    "exe": "pe",
+    "dll": "pe",
+    "msi": "ole",
+    "msix": "zip",
+    "msixbundle": "zip",
+    "appx": "zip",
+    "appxbundle": "zip",
+}
 
 # TRUST_E_NOSIGNATURE, TRUST_E_SUBJECT_FORM_UNKNOWN, TRUST_E_PROVIDER_UNKNOWN:
 # the file simply carries no signature.

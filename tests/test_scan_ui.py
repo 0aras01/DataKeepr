@@ -650,3 +650,22 @@ def _assert_secret_absent(output: Path) -> None:
     for path in output.rglob("*"):
         if path.is_file():
             assert SECRET.encode() not in path.read_bytes()
+
+
+def test_review_group_finds_the_safety_block_before_a_later_note():
+    from partition_auditor.models import make_record
+    from partition_auditor.ui import _review_group
+
+    rec = make_record(
+        path="D:/a.md",
+        rel_path="a.md",
+        name="a.md",
+        ext="md",
+        verdict="REVIEW",
+        reasons=[
+            "model says delete",
+            "safety rules blocked List 2: protected area",
+            "kept copy: 1 identical copy is on List 2 — rescue this one",
+        ],
+    )
+    assert _review_group(rec) == "blocked: protected area"

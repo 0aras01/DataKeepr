@@ -17,6 +17,7 @@ from pathlib import Path
 
 import yaml
 
+from .authenticode import SIGNABLE
 from .manual_review import MANUAL_REVIEW_REASON, apply_manual_review, is_manual_review
 from .models import FileRecord
 
@@ -59,6 +60,18 @@ _TOKEN_RE = re.compile(r"%(\w+)%")
 # project or solution file is rebuilt from that project (Dll1/Release, App/bin, Sln/x64).
 _BUILD_DIRS = frozenset({"bin", "obj", "debug", "release", "x64", "x86", "win32", "arm64"})
 _PROJECT_EXTS = frozenset({"sln", "vcxproj", "csproj", "vbproj", "fsproj"})
+# Facts instead of guesses (owner decision 2026-12-20): these rules are proved by the
+# file itself, so they are the second proof a protected area asks for and a model's
+# doubts do not hold them back. A copy of an archive member counts once its CRC32 agrees.
+_FACT_RULES = frozenset({"empty_file", "public_certificate", "app_shortcut", "public_package", "exact_duplicate"})
+_CERT_EXTS = frozenset({"cer", "crt", "der"})
+_LAUNCH_EXTS = frozenset({"exe", "com", "msc", "cpl"})
+_SIGNED_KIND = {"exe": "executable", "dll": "DLL", "msi": "installer package"}  # others: app package
+# Which of several identical copies stays: one in a transient folder or named like a copy
+# ("x (1).pdf", "x - Copy.pdf", "x — kopia.pdf") goes first.
+_TRANSIENT_DIRS = frozenset({"desktop", "downloads", "temp", "tmp"})
+_COPY_SUFFIX = re.compile(r"(?:\s*\(\d+\)|\s*[-–—_]\s*(?:copy|kopia)(?:\s*\(\d+\))?)$", re.IGNORECASE)
+_COPY_PREFIX = re.compile(r"^(?:copy of|kopia)\s", re.IGNORECASE)
 
 
 def has_personal_signal(payload: dict | None) -> bool:
@@ -166,19 +179,21 @@ class DecisionContext:
     driver_packages: dict[str, dict] = field(default_factory=dict)
     archive_copies: dict[str, str] = field(default_factory=dict)
     project_folders: dict[str, str] = field(default_factory=dict)
+    project_roots: set[str] = field(default_factory=set)
 
 
 def decide_all(records: list[FileRecord], context: DecisionContext) -> None:
     """Assign every non-directory a list, a verdict and at least one reason."""
     context.driver_packages = _recognise_driver_packages(records, context.rules)
     context.project_folders = _project_folders(records)
+    context.project_roots = _project_roots(records, context.rules)
     context.archive_copies = _extracted_archive_copies(records)
     for rec in records:
         if rec.is_dir:
             rec.reasons = ["directory"]
             continue
         _decide_one(rec, context)
-    _apply_duplicates(records, context.rules)
+    _apply_duplicates(records, context)
     for rec in records:
         if rec.is_dir:
             continue
@@ -197,16 +212,19 @@ def decide_all(records: list[FileRecord], context: DecisionContext) -> None:
             rec.list_ = rec.list_ or "1"
             rec.verdict = rec.verdict or "REVIEW"
             rec.subcategory = rec.subcategory or "REVIEW_POSSIBLE_VALUE"
+    _note_kept_copies(records, context.archive_copies)
 
 
 def decided_without_model(records: list[FileRecord], context: DecisionContext) -> set[str]:
     """Paths whose decision never reads the model's answer (FINAL_PLAN §2).
 
     Mirrors the order in _decide_one: Register 3 and the recycle bin, then driver
-    packages (a model KEEP matters there, so they still go to the model), then pool A.
+    packages (a model KEEP matters there, so they still go to the model), then pool A,
+    then the fact rules of pool C.
     """
     context.driver_packages = _recognise_driver_packages(records, context.rules)
     context.project_folders = _project_folders(records)
+    context.project_roots = _project_roots(records, context.rules)
     return {rec.path for rec in records if not rec.is_dir and _ignores_model(rec, context)}
 
 
@@ -217,7 +235,9 @@ def _ignores_model(rec: FileRecord, context: DecisionContext) -> bool:
         return True
     if _driver_package_for(rec, context) is not None:
         return False
-    return _pool_a(rec, context)
+    if _pool_a(rec, context):
+        return True
+    return not _pool_b(rec, context) and _fact_rule(rec, context) is not None
 
 
 def list2_blockers(rec: FileRecord, rules: RuleSet) -> list[str]:
@@ -231,7 +251,11 @@ def list2_blockers(rec: FileRecord, rules: RuleSet) -> list[str]:
     # Build output is rebuilt from the project next to it: a protected area does not
     # hold it, and its .obj is a compiler object, not the 3D-model design type.
     build = rec.evidence.get("rule") == "build_output"
-    if _is_personal(rec, rules) and not _is_cache_artifact(rec, rules) and not build:
+    fact = _is_fact(rec)
+    # An identical copy (same SHA-256) of a file that stays on List 1 loses nothing,
+    # whatever its type (owner decision 2026-12-20).
+    exact = rec.evidence.get("rule") == "exact_duplicate"
+    if _is_personal(rec, rules) and not _is_cache_artifact(rec, rules) and not build and not exact:
         blockers.append("personal-type file")
     if (
         _in_protected_area(rec, rules)
@@ -251,19 +275,28 @@ def list2_blockers(rec: FileRecord, rules: RuleSet) -> list[str]:
         blockers.append("extraction failed")
     ai = rec.ai or {}
     result = ai.get("result") if isinstance(ai.get("result"), dict) else {}
-    if ai and ai.get("valid") is False:
-        blockers.append("AI response failed validation")
-    if result.get("uncertainties"):
-        blockers.append("unresolved uncertainties")
-    if result.get("contains_personal_data") or result.get("contains_unique_user_content"):
-        blockers.append("model found personal or unique content")
+    if not fact:  # a fact rule never read the model's answer
+        if ai and ai.get("valid") is False:
+            blockers.append("AI response failed validation")
+        if result.get("uncertainties"):
+            blockers.append("unresolved uncertainties")
+        if result.get("contains_personal_data") or result.get("contains_unique_user_content"):
+            blockers.append("model found personal or unique content")
     if rec.verdict != "DELETE":
         blockers.append("verdict is not DELETE")
     if not rec.reasons:
         blockers.append("no recorded evidence")
-    if not rec.ext and not rec.magic_type:
+    if not rec.ext and not rec.magic_type and rec.evidence.get("rule") != "empty_file":
         blockers.append("type was not recognised")
     return blockers
+
+
+def _is_fact(rec: FileRecord) -> bool:
+    """A delete candidate proved by the file itself rather than by the model."""
+    evidence = rec.evidence or {}
+    if evidence.get("rule") == "archive_copy":
+        return evidence.get("archive_crc32") == "match"
+    return evidence.get("rule") in _FACT_RULES
 
 
 _VS_CACHE_DIRS = frozenset({".vs", "ipch"})  # owner decision: reviewed by hand
@@ -273,11 +306,15 @@ def _second_proof(rec: FileRecord, rules: RuleSet) -> bool:
     """Independent evidence that a file in a protected area can be obtained again.
 
     A protected area alone no longer forces REVIEW (owner decision 2026-12-19); it asks
-    for one of: a valid Authenticode signature, or a model DELETE at or above
-    `protected_delete_threshold` with no uncertainties in a folder the folder pass judged
-    reproducible. A file the folder pass named unique, a user_content folder and the
-    Visual Studio caches never qualify. Every other blocker still applies.
+    for one of: a fact rule (empty file, public certificate, program shortcut, public
+    package, identical copy, verified archive copy — owner decision 2026-12-20), a valid
+    Authenticode signature, or a model DELETE at or above `protected_delete_threshold`
+    with no uncertainties in a folder the folder pass judged reproducible. Apart from the
+    fact rules, a file the folder pass named unique, a user_content folder and the Visual
+    Studio caches never qualify. Every other blocker still applies.
     """
+    if _is_fact(rec):
+        return True
     role = rec.evidence.get("folder_role") if isinstance(rec.evidence.get("folder_role"), dict) else {}
     if role.get("named_unique") or role.get("role") == "user_content":
         return False
@@ -374,6 +411,8 @@ def _decide_one(rec: FileRecord, context: DecisionContext) -> None:
         return
     rec.pool = "C"
     rec.evidence["rule"] = "pool_c"
+    if _apply_fact(rec, context):
+        return
     if _apply_archive_copy(rec, context):
         return
     if _apply_executable(rec):
@@ -381,71 +420,175 @@ def _decide_one(rec: FileRecord, context: DecisionContext) -> None:
     _apply_model(rec, rules)
 
 
+def _fact_rule(rec: FileRecord, context: DecisionContext) -> str | None:
+    """The rule that decides a pool C file from its own content, or None.
+
+    An empty file has nothing to rescue — unless it is a personal type or sits in a
+    project or system tree, where an empty __init__.py or marker file matters. A
+    certificate is public unless the file also holds a private key. A shortcut that
+    only starts a program has nothing of its own. A NuGet package signed by the
+    nuget.org repository, or a Jenkins plugin naming the Jenkins project, can be
+    downloaded again; a NuGet package without that signature may be a local build.
+    """
+    evidence = rec.evidence or {}
+    if rec.size == 0 and not _is_personal(rec, context.rules) and not _location_matters(rec, context):
+        return "empty_file"
+    certificate = evidence.get("certificate")
+    if rec.ext in _CERT_EXTS and isinstance(certificate, dict):
+        return "private_key" if certificate.get("private_key") else "public_certificate"
+    if _shortcut_program(rec):
+        return "app_shortcut"
+    package = evidence.get("package")
+    if isinstance(package, dict):
+        if package.get("public"):
+            return "public_package"
+        if package.get("kind") == "nuget":
+            return "private_package"
+    return None
+
+
+def _shortcut_program(rec: FileRecord) -> str | None:
+    """File name of the program a .lnk starts with no arguments, else None."""
+    info = (rec.evidence or {}).get("shortcut")
+    if rec.ext != "lnk" or not isinstance(info, dict) or str(info.get("arguments") or "").strip():
+        return None
+    program = str(info.get("target") or "").replace("/", "\\").rsplit("\\", 1)[-1]
+    if "." not in program or program.rsplit(".", 1)[1].casefold() not in _LAUNCH_EXTS:
+        return None
+    return program
+
+
+def _apply_fact(rec: FileRecord, context: DecisionContext) -> bool:
+    rule = _fact_rule(rec, context)
+    if rule is None:
+        return False
+    evidence = rec.evidence
+    if rule == "private_key":
+        rec.pool = "B"
+        rec.list_ = "1"
+        rec.verdict = "KEEP"
+        rec.confidence = 1.0
+        rec.subcategory = "KEEP_HIGH_VALUE"
+        rec.category = "keys"
+        rec.reasons = ["rule: certificate file that also holds a private key — a secret, keep it"]
+        evidence["rule"] = rule
+        return True
+    if rule == "private_package":
+        rec.list_ = "1"
+        rec.verdict = "REVIEW"
+        rec.confidence = None
+        rec.subcategory = "REVIEW_POSSIBLE_VALUE"
+        rec.category = rec.category or "download"
+        rec.reasons = [
+            (
+                "NuGet package without the nuget.org repository signature — a local build or an internal feed; "
+                "check that it can be obtained again"
+            )
+        ]
+        evidence["rule"] = rule
+        return True
+    if rule == "empty_file":
+        reason, category = "rule: empty file (0 bytes) — nothing to rescue", "empty"
+    elif rule == "public_certificate":
+        reason, category = "rule: public certificate without a private key — can be downloaded or exported again", "download"
+    elif rule == "app_shortcut":
+        reason, category = f"rule: shortcut that only starts {_shortcut_program(rec)}, with no arguments — nothing of its own", "download"
+    elif evidence["package"].get("kind") == "nuget":
+        reason, category = "rule: NuGet package signed by the nuget.org repository — obtainable again", "download"
+    else:
+        package = evidence["package"]
+        label = " ".join(str(part) for part in (package.get("name"), package.get("version")) if part) or rec.name
+        reason = f"rule: Jenkins plugin {label} from the Jenkins project ({package.get('url')}) — obtainable again"
+        category = "download"
+    rec.pool = "A"
+    rec.list_ = "2"
+    rec.verdict = "DELETE"
+    rec.confidence = 1.0
+    rec.subcategory = None
+    rec.category = rec.category or category
+    rec.reasons = [reason]
+    evidence["rule"] = rule
+    return True
+
+
 def _apply_archive_copy(rec: FileRecord, context: DecisionContext) -> bool:
     """Same path and size as a member of the archive the folder was unpacked from.
 
     The archive is a personal type and never reaches List 2, so it still holds the
-    file. A model KEEP wins; list2_blockers still runs on the result.
+    file. A model KEEP wins; list2_blockers still runs on the result. When the content
+    pass confirmed the member's CRC32 the copy is a fact; a different CRC32 means the
+    file was changed after unpacking, so it is not a copy at all.
     """
     archive = context.archive_copies.get(rec.path)
     result = (rec.ai or {}).get("result") or {}
-    if archive is None or result.get("verdict") == "KEEP":
+    checked = (rec.evidence or {}).get("archive_crc32")
+    if archive is None or result.get("verdict") == "KEEP" or checked == "mismatch":
         return False
+    verified = checked == "match"
     rec.verdict = "DELETE"
-    rec.confidence = 0.95  # path + size, not a hash: below the 1.0 of the signature rule
+    rec.confidence = 1.0 if verified else 0.95  # path + size alone is not a checksum
     rec.list_ = "2"
     rec.subcategory = None
-    rec.reasons = [f"rule: same path and size as a member of {archive} next to it — the archive still holds it"]
+    what = "path, size and CRC32" if verified else "path and size"
+    rec.reasons = [f"rule: same {what} as a member of {archive} next to it — the archive still holds it"]
     rec.evidence["rule"] = "archive_copy"
     return True
 
 
-def _extracted_archive_copies(records: list[FileRecord]) -> dict[str, str]:
-    """Map file path -> archive rel_path for files that match a member of `X.zip` in `X/`."""
-    folders: dict[str, tuple[str, dict[str, int]]] = {}
+def archive_copy_targets(records: list[FileRecord]) -> dict[str, tuple[str, str]]:
+    """File path -> (archive rel_path, member name) for files unpacked next to their archive.
+
+    `X.zip`, `X.7z` or `X.tar` is matched against the folder `X/` beside it, and against
+    its own folder when the members sit under a top folder named `X` (what "Extract
+    here" gives). Path and size must agree; the content pass also compares CRC32.
+    """
+    places: dict[str, tuple[str, str, int]] = {}
     for rec in records:
         sizes = (rec.evidence or {}).get("archive_sizes")
         if rec.is_dir or not isinstance(sizes, dict):
             continue
         rel = rec.rel_path.replace("\\", "/")
+        parent = rel.rsplit("/", 1)[0] if "/" in rel else ""
         stem = posixpath.splitext(rel)[0]
         stem = stem[:-4] if stem.casefold().endswith(".tar") else stem
-        members = {str(k).replace("\\", "/").removeprefix("./").casefold(): v for k, v in sizes.items()}
-        folders[stem.casefold()] = (rel, members)
-    copies: dict[str, str] = {}
-    if not folders:
-        return copies
+        top = stem.rsplit("/", 1)[-1].casefold()
+        for member, size in sizes.items():
+            name = str(member).replace("\\", "/").removeprefix("./")
+            places.setdefault(f"{stem}/{name}".casefold(), (rel, name, size))
+            if "/" in name and name.split("/", 1)[0].casefold() == top:
+                places.setdefault((f"{parent}/{name}" if parent else name).casefold(), (rel, name, size))
+    targets: dict[str, tuple[str, str]] = {}
+    if not places:
+        return targets
     for rec in records:
-        if rec.is_dir:
-            continue
-        folded = rec.rel_path.replace("\\", "/").casefold()
-        cut = folded.rfind("/")
-        while cut > 0:  # each ancestor folder, nearest first
-            hit = folders.get(folded[:cut])
-            if hit is not None and hit[1].get(folded[cut + 1 :]) == rec.size:
-                copies[rec.path] = hit[0]
-                break
-            cut = folded.rfind("/", 0, cut)
-    return copies
+        hit = None if rec.is_dir else places.get(rec.rel_path.replace("\\", "/").casefold())
+        if hit is not None and hit[2] == rec.size:
+            targets[rec.path] = (hit[0], hit[1])
+    return targets
+
+
+def _extracted_archive_copies(records: list[FileRecord]) -> dict[str, str]:
+    """Map file path -> archive rel_path for files that match a member of the archive beside them."""
+    return {path: archive for path, (archive, _member) in archive_copy_targets(records).items()}
 
 
 def _apply_executable(rec: FileRecord) -> bool:
-    """A signed .exe is a published program, not personal data (owner decision).
+    """A signed program or installer package is published, not personal data (owner decision).
 
-    Valid Authenticode signature -> List 2 candidate (still gated by list2_blockers:
-    in a protected area the signature is the second proof unless the folder pass named
-    the file unique or the folder holds user content; an extension mismatch still
-    demotes it to REVIEW). A missing or
-    broken signature keeps the executable on REVIEW with an explicit reason instead
-    of the generic "no model result". Returns False when there is no signature
-    evidence, so the executable keeps its usual decision path.
+    .exe, .dll, .msi and .msix/.appx whose content agrees with the extension. Valid
+    Authenticode signature -> List 2 candidate (still gated by list2_blockers: in a
+    protected area the signature is the second proof unless the folder pass named the
+    file unique or the folder holds user content; an extension mismatch still demotes
+    it to REVIEW). A missing or broken signature keeps the file on REVIEW with an
+    explicit reason instead of the generic "no model result". Returns False when there
+    is no signature evidence, so the file keeps its usual decision path.
     """
-    if rec.ext not in {"exe", "dll"} or (rec.magic_type or "").casefold() != "pe":
+    if SIGNABLE.get(rec.ext) != (rec.magic_type or "").casefold():
         return False
     info = (rec.evidence or {}).get("authenticode")
     if not isinstance(info, dict):
         return False
-    kind = "executable" if rec.ext == "exe" else "DLL"
+    kind = _SIGNED_KIND.get(rec.ext, "app package")
     status = str(info.get("status") or "")
     if status == "valid":
         rec.pool = "A"
@@ -748,41 +891,160 @@ def _pool_b(rec: FileRecord, context: DecisionContext) -> bool:
     return _is_personal(rec, rules)
 
 
-def _apply_duplicates(records: list[FileRecord], rules: RuleSet) -> None:
-    groups: dict[str, list[FileRecord]] = {}
+def _project_roots(records: list[FileRecord], rules: RuleSet) -> set[str]:
+    """Folders (casefolded rel paths) holding a project, a solution or a git repository."""
+    manifests = rules.groups.get("project_manifests", frozenset())
+    roots: set[str] = set()
     for rec in records:
-        if rec.is_dir or not rec.quick_hash:
+        rel = _rel(rec)
+        parent = rel.rsplit("/", 1)[0].casefold() if "/" in rel else ""
+        name = rec.name.casefold()
+        if rec.is_dir:
+            if name == ".git":
+                roots.add(parent)
+        elif rec.ext in _PROJECT_EXTS or name in manifests or name.lstrip(".") in manifests:
+            roots.add(parent)
+    return roots
+
+
+def _location_matters(rec: FileRecord, context: DecisionContext) -> bool:
+    """A file in a project, repository or system tree is needed where it is, even if empty or copied."""
+    if _under_system_root(rec, context.rules):
+        return True
+    roots = context.project_roots
+    if "" in roots:
+        return True
+    parts = _rel(rec).casefold().split("/")[:-1]
+    return any("/".join(parts[:depth]) in roots for depth in range(1, len(parts) + 1))
+
+
+def _looks_like_a_copy(name: str) -> bool:
+    stem = name.rsplit(".", 1)[0] if "." in name else name
+    return bool(_COPY_SUFFIX.search(stem) or _COPY_PREFIX.match(stem))
+
+
+def _keep_rank(rec: FileRecord, context: DecisionContext) -> tuple:
+    """Lower ranks first: KEEP, needed where it is, plain name, settled folder, older, shorter path."""
+    folders = _rel(rec).casefold().split("/")[:-1]
+    return (
+        0 if rec.verdict == "KEEP" else 1,
+        0 if _location_matters(rec, context) else 1,
+        1 if _looks_like_a_copy(rec.name) else 0,
+        1 if any(part in _TRANSIENT_DIRS for part in folders) else 0,
+        rec.mtime if rec.mtime is not None else float("inf"),
+        len(rec.rel_path),
+        rec.rel_path.casefold(),
+    )
+
+
+def _apply_duplicates(records: list[FileRecord], context: DecisionContext) -> None:
+    """One copy of identical files stays on List 1; the others go to List 2.
+
+    Only a full SHA-256 proves two files identical (owner decision 2026-12-20): the
+    content pass computes it for files that share size and quick hash. Copies in a
+    project, repository or system tree stay where they are. Without a digest for every
+    member (fast mode, a read error) the old quick-hash rule holds them for review.
+    Empty files share every hash and are decided by the empty_file rule instead.
+    """
+    groups: dict[tuple[str, int], list[FileRecord]] = {}
+    for rec in records:
+        if rec.is_dir or not rec.quick_hash or rec.size <= 0:
             continue
-        groups.setdefault(rec.quick_hash, []).append(rec)
+        groups.setdefault((rec.quick_hash, rec.size), []).append(rec)
     for members in groups.values():
         if len(members) < 2:
             continue
-        keepers = [rec for rec in members if rec.list_ == "1"]
-        system = [rec for rec in members if rec.list_ == "2" and rec.evidence.get("rule") == "pool_a"]
-        if keepers:
-            primary = keepers[0]
+        if all(rec.sha256 for rec in members):
+            identical: dict[str, list[FileRecord]] = {}
             for rec in members:
-                if rec is primary or rec.list_ == "3":
-                    continue
-                rec.list_ = "1"
-                rec.verdict = "REVIEW"
-                rec.subcategory = "REVIEW_DUPLICATE"
-                rec.dup_of = primary.path
-                if "duplicate of a file kept for review" not in rec.reasons:
-                    rec.reasons.append("duplicate of a file kept for review")
+                identical.setdefault(str(rec.sha256), []).append(rec)
+            for copies in identical.values():
+                if len(copies) > 1:
+                    _keep_one_copy(copies, context)
             continue
-        if system:
-            primary = system[0]
-            for rec in members:
-                if rec is primary or rec.list_ == "3" or _is_personal(rec, rules):
-                    continue
-                rec.list_ = "2"
-                rec.verdict = "DELETE"
-                rec.confidence = 1.0
-                rec.subcategory = None
-                rec.dup_of = primary.path
-                rec.reasons = ["duplicate of system file"]
-                rec.evidence["rule"] = "system_duplicate"
+        _hold_possible_duplicates(members, context.rules)
+
+
+def _keep_one_copy(copies: list[FileRecord], context: DecisionContext) -> None:
+    candidates = [rec for rec in copies if rec.list_ == "1"]
+    if not candidates:
+        _hold_possible_duplicates(copies, context.rules)  # all delete candidates: system duplicates only
+        return
+    keeper = min(candidates, key=lambda rec: _keep_rank(rec, context))
+    for rec in copies:
+        if rec is keeper or rec.list_ == "3" or _location_matters(rec, context):
+            continue
+        rec.pool = "A"
+        rec.list_ = "2"
+        rec.verdict = "DELETE"
+        rec.confidence = 1.0
+        rec.subcategory = None
+        rec.dup_of = keeper.path
+        rec.reasons = [f"rule: identical copy of {keeper.rel_path} (same size and SHA-256), which stays on List 1"]
+        rec.evidence["rule"] = "exact_duplicate"
+
+
+def _note_kept_copies(records: list[FileRecord], archive_copies: dict[str, str]) -> None:
+    """Tell the kept copy, and the archive, what on List 2 relies on them, once the safety rules ran.
+
+    A copy that a safety rule held back (a .doc stays on manual review) is not counted.
+    """
+    copies: dict[str, list[str]] = {}
+    unpacked: dict[str, int] = {}
+    for rec in records:
+        if rec.list_ != "2":
+            continue
+        rule = (rec.evidence or {}).get("rule")
+        if rule == "exact_duplicate" and rec.dup_of:
+            copies.setdefault(rec.dup_of, []).append(rec.rel_path)
+        elif rule == "archive_copy" and rec.path in archive_copies:
+            archive = archive_copies[rec.path].casefold()
+            unpacked[archive] = unpacked.get(archive, 0) + 1
+    if not copies and not unpacked:
+        return
+    for rec in records:
+        moved = copies.get(rec.path)
+        if moved:
+            count = len(moved)
+            rec.reasons.append(
+                f"kept copy: {count} identical {'copy is' if count == 1 else 'copies are'} on List 2 — rescue this one"
+            )
+            rec.evidence["copies_on_list_2"] = moved
+        held = unpacked.get(rec.rel_path.replace("\\", "/").casefold())
+        if held:
+            rec.reasons.append(
+                f"archive holds {held} unpacked {'file' if held == 1 else 'files'} that List 2 counts on — keep it"
+            )
+
+
+def _hold_possible_duplicates(members: list[FileRecord], rules: RuleSet) -> None:
+    """Quick hash only: a copy of a List 1 file is held for review; a system copy may go."""
+    keepers = [rec for rec in members if rec.list_ == "1"]
+    system = [rec for rec in members if rec.list_ == "2" and rec.evidence.get("rule") == "pool_a"]
+    if keepers:
+        primary = keepers[0]
+        for rec in members:
+            if rec is primary or rec.list_ == "3":
+                continue
+            rec.list_ = "1"
+            rec.verdict = "REVIEW"
+            rec.subcategory = "REVIEW_DUPLICATE"
+            rec.dup_of = primary.path
+            if "duplicate of a file kept for review" not in rec.reasons:
+                rec.reasons.append("duplicate of a file kept for review")
+        return
+    if system:
+        primary = system[0]
+        for rec in members:
+            if rec is primary or rec.list_ == "3" or _is_personal(rec, rules):
+                continue
+            rec.list_ = "2"
+            rec.verdict = "DELETE"
+            rec.confidence = 1.0
+            rec.subcategory = None
+            rec.dup_of = primary.path
+            rec.reasons = ["duplicate of system file"]
+            rec.evidence["rule"] = "system_duplicate"
 
 
 def _demote(rec: FileRecord, blockers: list[str]) -> None:

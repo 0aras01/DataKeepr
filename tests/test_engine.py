@@ -709,3 +709,274 @@ def test_build_output_next_to_a_project_file_is_list_2_without_the_model():
     assert source.list_ == "1"  # the source code itself stays
     assert photo.list_ == "1"  # personal-type files keep the §9.1 override
     assert stray.list_ != "2" and stray.path not in skip
+
+
+# Facts instead of guesses (owner decision 2026-12-20): a rule proved by the file itself
+# is the second proof a protected area asks for, and needs no model answer.
+
+
+def _fact(rel: str, **evidence):
+    rec = _file(rel, mtime=1700000000.0, ctime=1700000000.0)
+    rec.evidence.update(evidence)
+    return rec
+
+
+def test_empty_file_has_nothing_to_rescue_even_in_a_protected_area():
+    rec = _fact("Users/Jan/Documents/Default.rdp")
+    rec.size = 0
+    decide_all([rec], _ctx())
+    assert rec.list_ == "2"
+    assert rec.evidence["rule"] == "empty_file"
+
+
+def test_empty_file_in_a_project_or_of_a_personal_type_keeps_its_usual_path():
+    solution = _fact("Users/Jan/Desktop/App/App.sln")
+    repo = _file("Users/Jan/src/tool/.git", is_dir=True)
+    in_project = _fact("Users/Jan/Desktop/App/src/placeholder.txt")
+    in_repo = _fact("Users/Jan/src/tool/docs/.keep")
+    personal = _fact("Users/Jan/Documents/init.py")
+    for rec in (in_project, in_repo, personal):
+        rec.size = 0
+    decide_all([solution, repo, in_project, in_repo, personal], _ctx())
+    for rec in (in_project, in_repo, personal):
+        assert rec.evidence.get("rule") != "empty_file", rec.rel_path
+        assert rec.list_ == "1", rec.rel_path
+
+
+def test_shortcut_that_only_starts_a_program_is_list_2():
+    app = _fact(
+        "Users/Jan/Desktop/Obsidian.lnk",
+        shortcut={"target": "C:\\Users\\Jan\\AppData\\Local\\Programs\\Obsidian\\Obsidian.exe", "arguments": ""},
+    )
+    custom = _fact(
+        "Users/Jan/Desktop/Q6 start.lnk",
+        shortcut={
+            "target": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+            "arguments": "-File D:\\tools\\q6.ps1 -Action start",
+        },
+    )
+    folder = _fact("Users/Jan/Links/Desktop.lnk", shortcut={"target": "C:\\Users\\Jan\\Desktop", "arguments": ""})
+    decide_all([app, custom, folder], _ctx())
+    assert app.list_ == "2"
+    assert app.evidence["rule"] == "app_shortcut"
+    assert "Obsidian.exe" in app.reasons[0]
+    for rec in (custom, folder):  # the model judges these, with the target in the sample
+        assert rec.evidence.get("rule") != "app_shortcut", rec.rel_path
+        assert rec.list_ == "1", rec.rel_path
+
+
+def test_public_certificate_is_list_2_and_one_with_a_private_key_is_keep():
+    public = _fact("Users/Jan/Desktop/ProxyRootCA.crt", certificate={"format": "der", "private_key": False})
+    secret = _fact("Users/Jan/Desktop/server.crt", certificate={"format": "pem", "private_key": True})
+    decide_all([public, secret], _ctx())
+    assert public.list_ == "2"
+    assert public.evidence["rule"] == "public_certificate"
+    assert secret.list_ == "1"
+    assert secret.verdict == "KEEP"
+    assert secret.subcategory == "KEEP_HIGH_VALUE"
+
+
+def test_signed_msi_and_msix_are_list_2_candidates_in_a_protected_area():
+    valid = {"status": "valid", "code": "0x00000000"}
+    msi = _fact("Users/Jan/Desktop/node-x64.msi", authenticode=valid)
+    msi.magic_type = "ole"
+    msix = _fact("Users/Jan/Desktop/VROC_x64.msix", authenticode=valid)
+    msix.magic_type = "zip"
+    unsigned = _fact("Users/Jan/Desktop/tool.msi", authenticode={"status": "unsigned", "code": "0x800B0100"})
+    unsigned.magic_type = "ole"
+    decide_all([msi, msix, unsigned], _ctx())
+    assert msi.list_ == "2" and msi.evidence["rule"] == "signed_executable"
+    assert msix.list_ == "2" and msix.evidence["rule"] == "signed_executable"
+    assert unsigned.list_ == "1" and unsigned.evidence["rule"] == "unsigned_executable"
+
+
+def test_nuget_package_from_nuget_org_is_list_2_and_an_unsigned_one_stays_review():
+    public = _fact("Users/Jan/Downloads/system.memory.4.5.5.nupkg", package={"kind": "nuget", "public": True})
+    private = _fact("Users/Jan/Desktop/Intel.RST.MW.1.0.0.25.nupkg", package={"kind": "nuget", "public": False})
+    # A confident model DELETE in a reproducible folder must not outvote the missing signature.
+    private.ai = _ai_result(verdict="DELETE", confidence=0.99, category="download", origin_assessment="probably_download")
+    private.evidence["folder_role"] = {"role": "reproducible", "what": "downloads", "named_unique": False}
+    decide_all([public, private], _ctx())
+    assert public.list_ == "2"
+    assert public.evidence["rule"] == "public_package"
+    assert private.list_ == "1"
+    assert private.evidence["rule"] == "private_package"
+    assert "nuget.org" in private.reasons[0]
+
+
+def test_jenkins_plugin_from_the_jenkins_project_is_list_2():
+    public = _fact(
+        "Users/Jan/Desktop/bouncycastle-api.hpi",
+        package={
+            "kind": "jenkins",
+            "public": True,
+            "url": "https://github.com/jenkinsci/bouncycastle-api-plugin",
+            "name": "bouncycastle-api",
+            "version": "2.30.1",
+        },
+    )
+    unknown = _fact("Users/Jan/Downloads/jfrog.hpi", package={"kind": "jenkins", "public": False, "name": "jfrog"})
+    decide_all([public, unknown], _ctx())
+    assert public.list_ == "2"
+    assert public.evidence["rule"] == "public_package"
+    assert unknown.evidence["rule"] == "pool_c"  # no proof either way: the model decides
+
+
+def test_fact_rule_is_not_held_back_by_model_doubts():
+    rec = _fact("Users/Jan/Desktop/root.cer", certificate={"format": "der", "private_key": False})
+    rec.ai = _ai_result(verdict="REVIEW", confidence=0.45, uncertainties=["subject unknown"])
+    decide_all([rec], _ctx())
+    assert rec.list_ == "2"
+
+
+def test_fact_rules_never_wait_for_the_model():
+    from partition_auditor.engine import decided_without_model
+
+    empty = _fact("Users/Jan/Documents/Default.rdp")
+    empty.size = 0
+    cert = _fact("Users/Jan/Desktop/root.cer", certificate={"format": "pem", "private_key": False})
+    link = _fact("Users/Jan/Desktop/App.lnk", shortcut={"target": "C:\\Program Files\\App\\app.exe", "arguments": ""})
+    package = _fact("Users/Jan/Downloads/system.memory.nupkg", package={"kind": "nuget", "public": True})
+    internal = _fact("Users/Jan/Desktop/Intel.RST.MW.nupkg", package={"kind": "nuget", "public": False})
+    other = _fact("Users/Jan/Desktop/notes.txt")
+    skip = decided_without_model([empty, cert, link, package, internal, other], _ctx())
+    assert skip == {rec.path for rec in (empty, cert, link, package, internal)}
+
+
+def _copy(rel: str, *, sha: str = "aa", verdict: str | None = "KEEP", **kwargs):
+    rec = _file(rel, quick_hash="q-" + sha, sha256=sha * 32, mtime=1700000000.0, ctime=1700000000.0, **kwargs)
+    if verdict:
+        rec.ai = _ai_result(verdict=verdict, confidence=0.99, category="document", origin_assessment="user_created")
+    return rec
+
+
+def test_exact_copies_keep_one_and_send_the_rest_to_list_2():
+    kept = _copy("Users/Jan/Documents/plan.md")
+    desk = _copy("Users/Jan/Desktop/plan.md")
+    numbered = _copy("Users/Jan/Documents/plan (1).md")
+    decide_all([desk, numbered, kept], _ctx())
+    assert kept.list_ == "1" and kept.verdict == "KEEP"
+    for rec in (desk, numbered):
+        assert rec.list_ == "2", rec.rel_path
+        assert rec.evidence["rule"] == "exact_duplicate", rec.rel_path
+        assert rec.dup_of == kept.path, rec.rel_path
+        assert "SHA-256" in rec.reasons[0], rec.rel_path
+    assert any("2 identical copies" in reason for reason in kept.reasons)
+
+
+def test_exact_copy_of_a_personal_file_goes_to_list_2_and_the_original_stays():
+    photo = _copy("Users/Jan/Pictures/2019/morze.jpg", verdict=None, magic_type="jpeg")
+    again = _copy("Users/Jan/Desktop/morze.jpg", verdict=None, magic_type="jpeg")
+    decide_all([again, photo], _ctx())
+    assert photo.list_ == "1" and photo.verdict == "KEEP"
+    assert again.list_ == "2"
+    assert again.evidence["rule"] == "exact_duplicate"
+
+
+def test_same_quick_hash_but_a_different_sha256_is_not_a_copy():
+    one = _copy("Users/Jan/Documents/a.md", sha="aa")
+    two = _copy("Users/Jan/Documents/b.md", sha="bb")
+    two.quick_hash = one.quick_hash
+    decide_all([one, two], _ctx())
+    assert one.dup_of is None and two.dup_of is None
+    assert one.verdict == two.verdict == "KEEP"
+
+
+def test_copies_inside_projects_stay_where_they_are():
+    solution = _file("Users/Jan/Desktop/App/App.sln")
+    repo = _file("Users/Jan/src/tool/.git", is_dir=True)
+    in_app = _copy("Users/Jan/Desktop/App/LICENSE.txt")
+    in_repo = _copy("Users/Jan/src/tool/LICENSE.txt")
+    loose = _copy("Users/Jan/Documents/LICENSE.txt")
+    decide_all([solution, repo, in_app, in_repo, loose], _ctx())
+    assert in_app.list_ == "1" and in_app.verdict == "KEEP"
+    assert in_repo.list_ == "1" and in_repo.verdict == "KEEP"
+    assert loose.list_ == "2"
+    assert loose.evidence["rule"] == "exact_duplicate"
+
+
+def test_empty_files_are_not_copies_of_each_other():
+    one = _file("Users/Jan/Documents/a.log", quick_hash="empty", sha256="e" * 64)
+    two = _file("Users/Jan/Intel/Logs/b.log", quick_hash="empty", sha256="e" * 64)
+    one.size = two.size = 0
+    decide_all([one, two], _ctx())
+    assert one.dup_of is None and two.dup_of is None
+    assert one.evidence["rule"] == two.evidence["rule"] == "empty_file"
+
+
+def test_verified_copy_from_a_7z_with_a_top_folder_reaches_list_2_in_a_protected_area():
+    # "Extract here" on logs/run.7z, whose members sit under run/, gives logs/run/...
+    archive = _file("Users/Jan/Desktop/logs/run.7z", magic_type="sevenzip")
+    archive.evidence["archive_sizes"] = {"run/trace.etl": 10, "run/notes.txt": 10}
+    archive.evidence["archive_crcs"] = {"run/trace.etl": 1, "run/notes.txt": 2}
+    trace = _fact("Users/Jan/Desktop/logs/run/trace.etl", archive_crc32="match")
+    trace.ai = _ai_result(verdict="REVIEW", confidence=0.76, category="unknown", uncertainties=["trace contents"])
+    edited = _fact("Users/Jan/Desktop/logs/run/notes.txt", archive_crc32="mismatch")
+    decide_all([archive, trace, edited], _ctx())
+    assert trace.list_ == "2"
+    assert trace.evidence["rule"] == "archive_copy"
+    assert "CRC32" in trace.reasons[0]
+    assert edited.evidence.get("rule") != "archive_copy"
+    assert archive.list_ == "1"
+
+
+def test_scan_proves_copies_by_sha256_and_crc32_without_touching_the_source(tmp_path: Path):
+    import os
+    import zipfile
+
+    source = tmp_path / "part"
+    docs = source / "Users" / "Jan" / "Documents"
+    desk = source / "Users" / "Jan" / "Desktop"
+    docs.mkdir(parents=True)
+    desk.mkdir(parents=True)
+    # Above 256 KiB the quick hash reads only three 64 KiB windows: a byte changed at
+    # 100 000 keeps the quick hash but not the SHA-256.
+    payload = os.urandom(300_000)
+    edited = bytearray(payload)
+    edited[100_000] ^= 0xFF
+    (docs / "plan.bin").write_bytes(payload)
+    (desk / "plan.bin").write_bytes(payload)
+    (desk / "plan-edited.bin").write_bytes(bytes(edited))
+    (docs / "alone.bin").write_bytes(os.urandom(1000))
+    with zipfile.ZipFile(desk / "pack.zip", "w") as archive:
+        archive.writestr("pack/tool.cfg", "level=1\n")
+        archive.writestr("pack/other.cfg", "level=2\n")
+    (desk / "pack").mkdir()
+    (desk / "pack" / "tool.cfg").write_bytes(b"level=1\n")
+    (desk / "pack" / "other.cfg").write_bytes(b"level=9\n")  # same size, changed
+    before = content_snapshot(source)
+    summary = run_scan(source, tmp_path / "out", enable_ai=False)
+    assert content_snapshot(source) == before
+    with Database(summary.database) as db:
+        rec = {r.rel_path: r for r in db.iter_files() if not r.is_dir}
+    original, copy, changed = (rec[f"Users/Jan/{p}"] for p in ("Documents/plan.bin", "Desktop/plan.bin", "Desktop/plan-edited.bin"))
+    assert original.quick_hash == copy.quick_hash == changed.quick_hash
+    assert original.sha256 == copy.sha256 != changed.sha256
+    assert rec["Users/Jan/Documents/alone.bin"].sha256 is None  # no twin, not read again
+    assert copy.list_ == "2" and copy.evidence["rule"] == "exact_duplicate"
+    assert original.list_ == "1" and changed.list_ == "1" and changed.dup_of is None
+    tool, other = rec["Users/Jan/Desktop/pack/tool.cfg"], rec["Users/Jan/Desktop/pack/other.cfg"]
+    assert tool.evidence["archive_crc32"] == "match"
+    assert tool.list_ == "2" and tool.evidence["rule"] == "archive_copy"
+    assert other.evidence["archive_crc32"] == "mismatch"
+    assert other.evidence.get("rule") != "archive_copy"
+    assert rec["Users/Jan/Desktop/pack.zip"].list_ == "1"
+
+
+def test_kept_copy_note_counts_only_copies_that_reached_list_2():
+    first = _copy("Users/Jan/Documents/umowa.doc", verdict=None, magic_type="ole")
+    second = _copy("Users/Jan/Desktop/umowa.doc", verdict=None, magic_type="ole")
+    decide_all([first, second], _ctx())
+    assert second.list_ == "1"  # a .doc stays on manual review, even as a copy
+    assert not any(reason.startswith("kept copy") for reason in first.reasons + second.reasons)
+
+
+def test_archive_says_it_holds_the_unpacked_copies_on_list_2():
+    archive = _file("Users/Jan/Desktop/logs/run.7z", magic_type="sevenzip")
+    archive.evidence["archive_sizes"] = {"run/trace.etl": 10, "run/notes.txt": 10}
+    trace = _fact("Users/Jan/Desktop/logs/run/trace.etl", archive_crc32="match")
+    notes = _fact("Users/Jan/Desktop/logs/run/notes.txt", archive_crc32="match")
+    decide_all([archive, trace, notes], _ctx())
+    assert trace.list_ == notes.list_ == "2"
+    assert archive.list_ == "1"
+    assert any("2 unpacked files" in reason for reason in archive.reasons)

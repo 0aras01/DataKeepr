@@ -1227,7 +1227,7 @@ def query_files(out: Path | str, query: dict[str, list[str]]) -> dict:
         if group_filter and group != group_filter:
             continue
         thumb = _thumbnail_url(out, rec.path)
-        last_reason = rec.reasons[-1] if rec.reasons else ""
+        blocked = bool(_last_starting(rec.reasons or [], _BLOCKED))
         chosen.append(
             {
                 "path": rec.path,
@@ -1246,7 +1246,7 @@ def query_files(out: Path | str, query: dict[str, list[str]]) -> dict:
                 "group": group,
                 "why": "; ".join(rec.reasons)[:400],
                 # A REVIEW whose confidence belongs to the blocked delete proposal, not to the REVIEW.
-                "demoted": bool(rec.evidence.get("demoted_from_list_2")) or last_reason.startswith(_BLOCKED),
+                "demoted": bool(rec.evidence.get("demoted_from_list_2")) or blocked,
             }
         )
     sort = _one(query, "sort") or "rel_path"
@@ -1273,6 +1273,11 @@ def query_files(out: Path | str, query: dict[str, list[str]]) -> dict:
 
 
 _BLOCKED = "safety rules blocked List 2: "
+
+
+def _last_starting(reasons: list[str], prefix: str) -> str:
+    """Notes such as "kept copy: ..." may follow the safety block, so look at every reason."""
+    return next((reason for reason in reversed(reasons) if reason.startswith(prefix)), "")
 _DETAIL = re.compile(r"\s*\([^)]*\)")
 
 
@@ -1285,11 +1290,12 @@ def _review_group(rec) -> str:
     if rec.verdict != "REVIEW":
         return ""
     reasons = rec.reasons or []
-    last = reasons[-1] if reasons else ""
-    if last.startswith(_BLOCKED):
-        return "blocked: " + _DETAIL.sub("", last[len(_BLOCKED) :])
-    if last.startswith("file is older than"):
-        return last.split(" — ")[0]
+    blocked = _last_starting(reasons, _BLOCKED)
+    if blocked:
+        return "blocked: " + _DETAIL.sub("", blocked[len(_BLOCKED) :])
+    old = _last_starting(reasons, "file is older than")
+    if old:
+        return old.split(" — ")[0]
     if rec.subcategory == "REVIEW_DUPLICATE":
         return "duplicate of a file kept for review"
     ai = rec.ai or {}

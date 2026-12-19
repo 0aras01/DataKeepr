@@ -295,7 +295,7 @@ The model runs locally so that no file content leaves the machine and no token c
 | OneDrive placeholder, reparse point, offline attribute | Register 3 (`UNSCANNED_REPARSE_POINT`), never List 2 |
 | Access denied, read error, encrypted or corrupted file | Register 3, never List 2 |
 | Extension / content mismatch | never List 2 by rule; goes to AI |
-| Duplicate (same hash or file ID) of a List 1 file | stays on List 1, flagged `REVIEW_DUPLICATE` with a reference to the original |
+| Identical copy (same size and full SHA-256) of a file that stays on List 1 | List 2 with a reference to the kept copy, whatever its type (owner decision 2026-12-20). The kept copy is a KEEP file before a REVIEW one, then one not named like a copy (`x (1)`, `x - Copy`) and not on the Desktop or in Downloads; its reasons say how many copies went to List 2. Copies inside a project, a repository or a system tree stay where they are. Without a full digest for every copy (fast mode, a read error) a copy of a List 1 file stays on List 1, flagged `REVIEW_DUPLICATE` |
 | Duplicate of a known system file (WinSxS hard link, identical system binary) | List 2 with reason "duplicate of system file" |
 | AI response fails validation | `REVIEW` |
 | `$Recycle.Bin` | contents enumerated with original paths (from the `$I*` files) and listed in Register 3 / a dedicated REVIEW section; the user decides |
@@ -323,7 +323,7 @@ A file may appear on List 2 only when **all** of the following hold:
 1. the combined confidence is at least 0.90 (rule-based Pool A entries count as 1.0 with the rule as evidence);
 2. type and role of the file were recognised with sufficient certainty;
 3. no indication of personal, unique or future value was found;
-4. the file is outside every high-risk category (§6.4), and outside every protected area unless a second, independent proof says it can be obtained again (owner decision 2026-12-19): a valid Authenticode signature, or a model `DELETE` of at least 0.95 (`protected_area_delete_confidence`) with no uncertainties in a folder the folder pass judged `reproducible`. A file the folder pass named unique, a `user_content` folder and the Visual Studio caches `.vs`/`ipch` never qualify; build output next to its project already does (rule-based);
+4. the file is outside every high-risk category (§6.4), and outside every protected area unless a second, independent proof says it can be obtained again (owner decision 2026-12-19): a valid Authenticode signature, a model `DELETE` of at least 0.95 (`protected_area_delete_confidence`) with no uncertainties in a folder the folder pass judged `reproducible`, or a fact read from the file itself (owner decision 2026-12-20): an empty file outside projects and system trees (not a personal type), a certificate without a private key, a shortcut that only starts a program, a NuGet package signed by the nuget.org repository, a Jenkins plugin whose manifest names the Jenkins project, an identical copy (SHA-256) of a file that stays on List 1, or a copy of an archive member next to it whose CRC32 agrees. Apart from the facts, a file the folder pass named unique, a `user_content` folder and the Visual Studio caches `.vs`/`ipch` never qualify; build output next to its project already does (rule-based). A fact needs no model answer, so the model's doubts do not hold it back; a certificate that holds a private key is KEEP and a NuGet package without the nuget.org signature is REVIEW;
 5. extraction revealed no relevant user content;
 6. there are no unresolved conflicts, read errors or uncertainties;
 7. the recommendation is backed by concrete, recorded evidence.
@@ -393,7 +393,8 @@ Reports are sortable and filterable by path, size, category, confidence and reco
 
 ## 11. Duplicate and similarity analysis
 
-- Identical files: xxHash64 during the scan, SHA-256 confirmation for the final lists; NTFS file ID to collapse WinSxS ↔ System32 hard links.
+- Identical files: xxHash64 during the scan; above 256 KiB it samples three windows, so the content pass reads the full SHA-256 of every file that shares size and quick hash with another, and only an equal SHA-256 makes a copy (§9.1). Empty files are never copies of each other. NTFS file ID collapses WinSxS ↔ System32 hard links.
+- Unpacked archives: a file in `X/` (or in the archive's own folder when the members sit under a top folder `X/`) next to `X.zip`, `X.7z` or `X.tar` with the same path and size as a member is a copy; the content pass compares its CRC32 with the member's (zip, 7z), and a different CRC32 means the file changed after unpacking. A `.7z` is only listed, by 7-Zip when it is installed (`7z l`, never unpacked), and the archive itself stays on manual review; its reasons say how many unpacked files on List 2 rely on it.
 - Similar images: perceptual hashing.
 - Similar documents: optional BGE-M3 embeddings with clustering.
 - A similar or identical file is **never** declared redundant on that basis alone; the group is reported and the decision follows the rules in §9.1.

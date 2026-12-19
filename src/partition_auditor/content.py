@@ -8,19 +8,25 @@ otherwise the file is still recorded and the report says the tool was absent.
 from __future__ import annotations
 
 import gzip
+import hashlib
 import io
+import os
+import re
 import shutil
 import sqlite3
+import struct
 import subprocess
+import sys
 import tarfile
 import zipfile
+import zlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO
 from xml.etree import ElementTree as ET
 
-from .authenticode import authenticode_status
+from .authenticode import SIGNABLE, authenticode_status
 from .manual_review import MANUAL_REVIEW_REASON, is_manual_review
 from .readonly_io import connect_immutable
 from .scanner import open_read_only
@@ -29,10 +35,21 @@ from .walk_policy import default_walk_policy, under_meta_only_dir
 SAMPLE_CHARS = 2048
 MAX_PDF_PAGES = 5
 MAX_ARCHIVE_ENTRIES = 200
+# Member sizes and CRCs kept for matching an unpacked copy. Listing reads no member
+# bytes, so the zip-bomb cap on the listing does not apply here.
+MAX_MATCH_ENTRIES = 5000
 MAX_DECLARED_UNCOMPRESSED = 64 * 1024 * 1024
 MAX_MEMBER_BYTES = 2 * 1024 * 1024
 MAX_GZIP_BYTES = 64 * 1024
 MAX_PARSE_BYTES = 32 * 1024 * 1024
+MAX_SMALL_FILE_BYTES = 64 * 1024  # shortcuts, certificates, manifests
+_CERT_EXT = {"cer", "crt", "der"}
+# Every package on nuget.org carries this repository countersignature (since 2018).
+_NUGET_REPOSITORY = b"NuGet.org Repository by Microsoft"
+_JENKINS_URL = re.compile(
+    r"^https?://(?:github\.com/jenkinsci/|(?:[\w-]+\.)*jenkins(?:-ci)?\.(?:io|org)/)", re.IGNORECASE
+)
+_ANSI = "mbcs" if sys.platform == "win32" else "cp1252"
 
 _TEXT_EXT = {
     "txt",
@@ -146,6 +163,7 @@ def extract_file(
     opener: Callable[[str], BinaryIO] | None = None,
     ocr_runner: Callable | None = None,
     ffprobe_runner: Callable[[str], dict | None] | None = None,
+    sevenzip_runner: Callable[[str], str | None] | None = None,
 ) -> Extraction:
     """Extract one file. `opener` defaults to the scanner's read-only open."""
     open_fn = opener or open_read_only
@@ -154,9 +172,14 @@ def extract_file(
     if kind:
         evidence["profile_kind"] = kind
     if is_manual_review(ext, magic):
-        # Legacy OLE, PST, 7z and RAR are not opened. They stay on manual review.
+        # Legacy OLE, PST, 7z and RAR are not opened. They stay on manual review; a 7z is
+        # only listed (by 7-Zip, when installed) so a copy unpacked next to it is found.
         evidence["manual_review"] = True
         evidence["reason"] = MANUAL_REVIEW_REASON
+        if ext == "7z" or magic == "sevenzip":
+            listing = (sevenzip_runner or run_7z_list)(path)
+            if listing is not None:
+                return _sevenzip(listing, evidence)
         return _finish(None, evidence=evidence, status="metadata_only", summary=MANUAL_REVIEW_REASON)
     try:
         if size > MAX_PARSE_BYTES and ext not in _TEXT_EXT:
@@ -170,7 +193,16 @@ def extract_file(
                 return _gzip(handle, evidence)
         if magic == "zip" or ext == "zip":
             with open_fn(path) as handle:
-                return _zip(handle, evidence)
+                return _zip(handle, evidence, ext)
+        if ext in _CERT_EXT:
+            with open_fn(path) as handle:
+                return _certificate(handle.read(MAX_SMALL_FILE_BYTES), evidence)
+        if ext == "lnk":
+            with open_fn(path) as handle:
+                return _shortcut(handle.read(MAX_SMALL_FILE_BYTES), evidence)
+        if ext == "url":
+            with open_fn(path) as handle:
+                return _internet_shortcut(handle.read(MAX_SMALL_FILE_BYTES), evidence)
         if ext == "tar":
             with open_fn(path) as handle:
                 return _tar(handle, evidence)
@@ -219,6 +251,7 @@ def enrich_content(db, output: Path, *, opener: Callable[[str], BinaryIO] | None
             on_item(rec)
         if on_progress is not None:
             on_progress(rec)
+        changed = False
         if _should_extract(rec):
             result = extract_file(
                 rec.path,
@@ -234,17 +267,23 @@ def enrich_content(db, output: Path, *, opener: Callable[[str], BinaryIO] | None
             if result.language:
                 rec.language = result.language
             rec.evidence.update(result.evidence)
-            batch.append(rec)
-        elif _should_check_signature(rec):
+            changed = True
+        # An .msi or .msix is also extracted (OLE / zip listing); its signature is read too.
+        if _should_check_signature(rec):
             info = authenticode_status(rec.path)
             if info is not None:
                 rec.evidence["authenticode"] = info
-                batch.append(rec)
+                changed = True
+        if changed:
+            batch.append(rec)
         if len(batch) >= batch_size:
             db.upsert_files(batch)
             batch.clear()
     if batch:
         db.upsert_files(batch)
+    open_fn = opener or open_read_only
+    _hash_duplicate_candidates(db, open_fn)
+    _verify_archive_copies(db, open_fn)
     report = output / "extraction.md"
     rows = [rec for rec in db.iter_files() if rec.extraction_status in {"failed", "partial"}]
     lines = [
@@ -274,15 +313,16 @@ _WALK_POLICY = default_walk_policy()
 
 
 def _should_check_signature(rec) -> bool:
-    """Only plain .exe and .dll: a valid Authenticode signature makes it a published program.
+    """.exe, .dll, .msi and .msix/.appx whose content agrees with the extension.
 
-    Bulk trees (WinSxS, Windows\\Installer, node_modules) are skipped — they are
-    rule-based delete candidates and never asked about.
+    A valid Authenticode signature makes the file a published program. Bulk trees
+    (WinSxS, Windows\\Installer, node_modules) are skipped — they are rule-based delete
+    candidates and never asked about.
     """
     if rec.is_dir or rec.is_reparse_point or rec.scan_error:
         return False
     # ponytail: about 2-4 ms per file, so ~2 min for 40k DLLs; skip pool A/B trees if that hurts.
-    if rec.ext not in {"exe", "dll"} or (rec.magic_type or "").casefold() != "pe":
+    if SIGNABLE.get(rec.ext) != (rec.magic_type or "").casefold():
         return False
     if "authenticode" in (rec.evidence or {}):
         return False
@@ -468,18 +508,65 @@ def _core_props(archive: zipfile.ZipFile) -> dict:
     return found
 
 
-def _zip(handle: BinaryIO, evidence: dict) -> Extraction:
+def _zip(handle: BinaryIO, evidence: dict, ext: str = "zip") -> Extraction:
     evidence["extractor"] = "zip"
     with zipfile.ZipFile(handle) as archive:
-        members = [(info.filename, info.file_size) for info in archive.infolist() if not info.is_dir()]
+        infos = [info for info in archive.infolist() if not info.is_dir()]
+        package = _package_evidence(archive, ext)
+    if package is not None:
+        evidence["package"] = package
+    members = [(info.filename, info.file_size) for info in infos]
     listed, status, warnings = classify_archive_members(members)
     evidence["archive_entries"] = listed
-    # The engine matches an unpacked copy next to the archive by path and size.
-    evidence["archive_sizes"] = dict(members[: len(listed)])
+    # The engine matches an unpacked copy next to the archive by path and size; the
+    # content pass then confirms it with the member's CRC32.
+    evidence["archive_sizes"] = dict(members[:MAX_MATCH_ENTRIES])
+    evidence["archive_crcs"] = {info.filename: info.CRC for info in infos[:MAX_MATCH_ENTRIES]}
     if warnings:
         evidence["archive_warnings"] = warnings
     sample = "\n".join(listed)
     return _finish(sample, evidence=evidence, status=status, summary=f"{len(listed)} archive entries")
+
+
+def _package_evidence(archive: zipfile.ZipFile, ext: str) -> dict | None:
+    """Where a NuGet package or Jenkins plugin comes from, read from the package itself."""
+    names = set(archive.namelist())
+    if ext in {"nupkg", "snupkg"}:
+        public = False
+        if ".signature.p7s" in names:
+            with archive.open(".signature.p7s") as member:
+                public = _NUGET_REPOSITORY in member.read(MAX_MEMBER_BYTES)
+        return {"kind": "nuget", "public": public}
+    if ext in {"hpi", "jpi"} and "META-INF/MANIFEST.MF" in names:
+        with archive.open("META-INF/MANIFEST.MF") as member:
+            fields = _manifest_fields(member.read(MAX_SMALL_FILE_BYTES).decode("utf-8", "replace"))
+        url = fields.get("url", "")
+        return {
+            "kind": "jenkins",
+            "public": bool(_JENKINS_URL.match(url)),
+            "url": url,
+            "name": fields.get("short-name", ""),
+            "version": fields.get("plugin-version", ""),
+        }
+    return None
+
+
+def _manifest_fields(text: str) -> dict[str, str]:
+    """JAR manifest main section; a line starting with one space continues the previous one."""
+    lines: list[str] = []
+    for line in text.splitlines():
+        if line.startswith(" ") and lines:
+            lines[-1] += line[1:]
+        elif line.strip():
+            lines.append(line)
+        else:
+            break  # the main section ends at the first blank line
+    fields = {}
+    for line in lines:
+        key, sep, value = line.partition(":")
+        if sep:
+            fields[key.strip().casefold()] = value.strip()
+    return fields
 
 
 def _tar(handle: BinaryIO, evidence: dict) -> Extraction:
@@ -494,10 +581,255 @@ def _tar(handle: BinaryIO, evidence: dict) -> Extraction:
                 break
     listed, status, warnings = classify_archive_members(members)
     evidence["archive_entries"] = listed
-    evidence["archive_sizes"] = dict(members[: len(listed)])
+    evidence["archive_sizes"] = dict(members[:MAX_MATCH_ENTRIES])
     if warnings:
         evidence["archive_warnings"] = warnings
     return _finish("\n".join(listed), evidence=evidence, status=status, summary=f"{len(listed)} archive entries")
+
+
+def run_7z_list(path: str) -> str | None:
+    """`7z l -slt` output, or None when 7-Zip is missing, the archive is unreadable or locked.
+
+    Listing only: 7-Zip never unpacks here. -pX stops a password prompt on an archive
+    with encrypted headers; that archive simply stays unlisted.
+    """
+    exe = _sevenzip_exe()
+    if exe is None:
+        return None
+    try:
+        done = subprocess.run(
+            [exe, "l", "-slt", "-ba", "-sccUTF-8", "-pX", "--", path],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=120,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if done.returncode != 0:
+        return None
+    return done.stdout.decode("utf-8", "replace")
+
+
+def _sevenzip_exe() -> str | None:
+    found = shutil.which("7z") or shutil.which("7za")
+    if found:
+        return found
+    for variable in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"):
+        base = os.environ.get(variable)
+        if base and (Path(base) / "7-Zip" / "7z.exe").is_file():
+            return str(Path(base) / "7-Zip" / "7z.exe")
+    return None
+
+
+def parse_7z_listing(text: str) -> list[tuple[str, int, int | None]]:
+    """(member path with forward slashes, size, CRC32 or None) for every file in the listing."""
+    members = []
+    for block in re.split(r"\r?\n[ \t]*\r?\n", text):
+        fields = {}
+        for line in block.splitlines():
+            key, sep, value = line.partition(" = ")
+            if sep:
+                fields[key.strip()] = value.strip()
+        path = fields.get("Path")
+        if not path or fields.get("Folder") == "+" or "D" in fields.get("Attributes", "").split(" ")[0]:
+            continue
+        crc = fields.get("CRC") or ""
+        try:
+            size = int(fields.get("Size") or 0)
+            members.append((path.replace("\\", "/"), size, int(crc, 16) if crc else None))
+        except ValueError:
+            continue
+    return members
+
+
+def _sevenzip(listing: str, evidence: dict) -> Extraction:
+    """7-Zip only listed the archive and no member bytes are read, so the zip-bomb cap on
+    the declared size does not apply; the entry cap and the unsafe-name check do."""
+    evidence["extractor"] = "7z"
+    members = parse_7z_listing(listing)
+    listed = [name for name, _size, _crc in members[:MAX_ARCHIVE_ENTRIES]]
+    warnings = [f"unsafe member name: {name}" for name in listed if unsafe_archive_name(name)]
+    if len(members) > MAX_ARCHIVE_ENTRIES:
+        warnings.append(f"stopped at {MAX_ARCHIVE_ENTRIES} entries")
+    status = "partial" if warnings else "full"
+    evidence["archive_entries"] = listed
+    evidence["archive_sizes"] = {name: size for name, size, _crc in members[:MAX_MATCH_ENTRIES]}
+    evidence["archive_crcs"] = {name: crc for name, _size, crc in members[:MAX_MATCH_ENTRIES] if crc is not None}
+    if warnings:
+        evidence["archive_warnings"] = warnings
+    return _finish(
+        "\n".join(listed), evidence=evidence, status=status, summary=f"{len(members)} archive entries (listed by 7-Zip)"
+    )
+
+
+def parse_shortcut(data: bytes) -> dict:
+    """Target, arguments and working folder of a Windows .lnk (MS-SHLLINK)."""
+    flags = struct.unpack_from("<I", data, 0x14)[0]
+    pos = 0x4C
+    if flags & 0x01:  # HasLinkTargetIDList
+        pos += 2 + struct.unpack_from("<H", data, pos)[0]
+    target = ""
+    if flags & 0x02:  # HasLinkInfo
+        size, header, info_flags, _volume, base, _network, suffix = struct.unpack_from("<7I", data, pos)
+        if info_flags & 0x01:  # VolumeIDAndLocalBasePath
+            if header >= 0x24:  # Unicode offsets follow the ANSI ones
+                base_u, suffix_u = struct.unpack_from("<2I", data, pos + 0x1C)
+                target = _wide_string(data, pos + base_u) + _wide_string(data, pos + suffix_u)
+            else:
+                target = _ansi_string(data, pos + base) + _ansi_string(data, pos + suffix)
+        pos += size
+    found = {"target": target}
+    unicode = bool(flags & 0x80)
+    for bit, key in ((0x04, "description"), (0x08, "relative_path"), (0x10, "working_dir"), (0x20, "arguments"), (0x40, "icon")):
+        if flags & bit:
+            count = struct.unpack_from("<H", data, pos)[0]
+            pos += 2
+            width = 2 if unicode else 1
+            raw = data[pos : pos + count * width]
+            if len(raw) < count * width:
+                raise ValueError("truncated shortcut")
+            found[key] = raw.decode("utf-16-le" if unicode else _ANSI, "replace")
+            pos += count * width
+    return {
+        "target": found["target"],
+        "arguments": found.get("arguments", ""),
+        "working_dir": found.get("working_dir", ""),
+        "description": found.get("description", ""),
+        "relative_path": found.get("relative_path", ""),
+    }
+
+
+def _ansi_string(data: bytes, start: int) -> str:
+    end = data.index(b"\0", start)
+    return data[start:end].decode(_ANSI, "replace")
+
+
+def _wide_string(data: bytes, start: int) -> str:
+    end = start
+    while data[end : end + 2] not in (b"\0\0", b""):
+        end += 2
+    return data[start:end].decode("utf-16-le", "replace")
+
+
+def _shortcut(data: bytes, evidence: dict) -> Extraction:
+    evidence["extractor"] = "shortcut"
+    if not data.startswith(b"\x4c\x00\x00\x00"):
+        evidence["extraction_error"] = "not a Windows shortcut"
+        return _finish(None, evidence=evidence, status="failed", summary="not a Windows shortcut")
+    shortcut = parse_shortcut(data)
+    evidence["shortcut"] = shortcut
+    lines = ["Windows shortcut", f"Target: {shortcut['target'] or shortcut['relative_path'] or '(not a file path)'}"]
+    for key, label in (("arguments", "Arguments"), ("working_dir", "Start in"), ("description", "Comment")):
+        if shortcut[key]:
+            lines.append(f"{label}: {shortcut[key]}")
+    return _finish("\n".join(lines), evidence=evidence, status="full")
+
+
+def _internet_shortcut(data: bytes, evidence: dict) -> Extraction:
+    evidence["extractor"] = "shortcut"
+    text = data.decode("utf-8", "replace")
+    found = re.search(r"^\s*URL\s*=\s*(\S.*?)\s*$", text, re.IGNORECASE | re.MULTILINE)
+    if not found:
+        return _finish(None, evidence=evidence, status="metadata_only", summary="internet shortcut without a URL")
+    evidence["shortcut"] = {"url": found.group(1)}
+    return _finish(f"Internet shortcut\nURL: {found.group(1)}", evidence=evidence, status="full")
+
+
+def _certificate(data: bytes, evidence: dict) -> Extraction:
+    """PEM or DER certificate, and whether the file also holds a private key."""
+    evidence["extractor"] = "certificate"
+    if b"-----BEGIN " in data:
+        private_key = b"PRIVATE KEY-----" in data
+        if not private_key and b"CERTIFICATE-----" not in data:
+            return _finish(None, evidence=evidence, status="metadata_only", summary="PEM file without a certificate")
+        evidence["certificate"] = {"format": "pem", "private_key": private_key}
+    elif data[:1] == b"\x30" and data[1:2] in (b"\x81", b"\x82", b"\x83"):  # DER X.509: one ASN.1 SEQUENCE
+        evidence["certificate"] = {"format": "der", "private_key": False}
+    else:
+        return _finish(None, evidence=evidence, status="metadata_only", summary="not a certificate")
+    info = evidence["certificate"]
+    summary = f"certificate ({info['format'].upper()}{', with a private key' if info['private_key'] else ''})"
+    return _finish(None, evidence=evidence, status="metadata_only", summary=summary)
+
+
+def _hash_duplicate_candidates(db, open_fn: Callable[[str], BinaryIO]) -> None:
+    """Full SHA-256 for files that share size and quick hash (FINAL_PLAN.md §11).
+
+    Above 256 KiB the quick hash samples three windows, so only a full digest proves
+    two files are the same. Files with no twin are not read again.
+    """
+    groups: dict[tuple[str, int], list] = {}
+    for rec in db.iter_files():
+        if rec.is_dir or rec.scan_error or rec.is_reparse_point or rec.size <= 0 or not rec.quick_hash:
+            continue
+        groups.setdefault((rec.quick_hash, rec.size), []).append(rec)
+    changed = []
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        for rec in members:
+            if rec.sha256:
+                continue
+            try:
+                rec.sha256 = _file_digest(rec.path, open_fn, hashlib.sha256())
+            except OSError:
+                continue  # no digest: the engine falls back to the quick-hash review rule
+            changed.append(rec)
+    for start in range(0, len(changed), 500):
+        db.upsert_files(changed[start : start + 500])
+
+
+def _verify_archive_copies(db, open_fn: Callable[[str], BinaryIO]) -> None:
+    """Compare each file unpacked next to its archive with the member's CRC32."""
+    from .engine import archive_copy_targets
+
+    records = [rec for rec in db.iter_files() if not rec.is_dir]
+    targets = archive_copy_targets(records)
+    if not targets:
+        return
+    archives = {rec.rel_path.replace("\\", "/"): rec for rec in records}
+    changed = []
+    for rec in records:
+        hit = targets.get(rec.path)
+        if hit is None:
+            continue
+        archive = archives.get(hit[0])
+        crcs = (archive.evidence or {}).get("archive_crcs") if archive is not None else None
+        if not isinstance(crcs, dict):
+            continue  # tar keeps no checksum: path and size only
+        expected = {str(name).replace("\\", "/").removeprefix("./"): crc for name, crc in crcs.items()}.get(hit[1])
+        if expected is None:
+            continue
+        try:
+            actual = int(_file_digest(rec.path, open_fn, _Crc32()), 16)
+        except OSError:
+            continue
+        rec.evidence["archive_crc32"] = "match" if actual == int(expected) else "mismatch"
+        changed.append(rec)
+    for start in range(0, len(changed), 500):
+        db.upsert_files(changed[start : start + 500])
+
+
+class _Crc32:
+    """hashlib-style wrapper so CRC32 and SHA-256 share one read loop."""
+
+    def __init__(self) -> None:
+        self.value = 0
+
+    def update(self, chunk: bytes) -> None:
+        self.value = zlib.crc32(chunk, self.value)
+
+    def hexdigest(self) -> str:
+        return f"{self.value:08x}"
+
+
+def _file_digest(path: str, open_fn: Callable[[str], BinaryIO], digest) -> str:
+    with open_fn(path) as handle:
+        while chunk := handle.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _gzip(handle: BinaryIO, evidence: dict) -> Extraction:
