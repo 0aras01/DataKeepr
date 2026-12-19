@@ -95,3 +95,15 @@ def test_entropy_uses_only_the_first_kilobyte():
 
 def test_empty_buffer_has_zero_entropy():
     assert shannon_entropy(b"") == 0.0
+
+
+def test_zip_based_packages_are_not_a_mismatch():
+    for ext in ("hpi", "nupkg", "vsix", "whl", "war"):
+        magic, mismatch = detect_type(b"PK\x03\x04" + b"\x00" * 16, ext, rules_path=RULES)
+        assert (magic, mismatch) == ("zip", False), ext
+
+
+def test_pe_family_extensions_are_not_a_mismatch():
+    for ext in ("acm", "ds", "ax", "mui", "pyd"):
+        magic, mismatch = detect_type(b"MZ" + b"\x00" * 62, ext, rules_path=RULES)
+        assert (magic, mismatch) == ("pe", False), ext

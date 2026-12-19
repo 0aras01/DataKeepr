@@ -104,6 +104,7 @@ class RuleSet:
     groups: dict[str, frozenset[str]]
     protected_groups: tuple[str, ...]
     delete_threshold: float = 0.90
+    protected_delete_threshold: float = 0.95
     near_low: float = 0.70
     near_high: float = 0.90
     old_file_years: float = 15.0
@@ -151,6 +152,7 @@ def load_rules(path: Path | None = None) -> RuleSet:
         groups=groups,
         protected_groups=tuple(types.get("protected_type_groups") or []),
         delete_threshold=float(decision.get("delete_confidence_threshold", 0.90)),
+        protected_delete_threshold=float(decision.get("protected_area_delete_confidence", 0.95)),
         near_low=float(band[0]),
         near_high=float(band[1]),
         old_file_years=float(decision.get("old_file_years", 15.0)),
@@ -236,6 +238,7 @@ def list2_blockers(rec: FileRecord, rules: RuleSet) -> list[str]:
         and not _is_cache_artifact(rec, rules)
         and not _is_paging_file(rec, rules)
         and not build
+        and not _second_proof(rec, rules)
     ):
         blockers.append("protected area")
     if rec.is_reparse_point or rec.is_offline:
@@ -261,6 +264,39 @@ def list2_blockers(rec: FileRecord, rules: RuleSet) -> list[str]:
     if not rec.ext and not rec.magic_type:
         blockers.append("type was not recognised")
     return blockers
+
+
+_VS_CACHE_DIRS = frozenset({".vs", "ipch"})  # owner decision: reviewed by hand
+
+
+def _second_proof(rec: FileRecord, rules: RuleSet) -> bool:
+    """Independent evidence that a file in a protected area can be obtained again.
+
+    A protected area alone no longer forces REVIEW (owner decision 2026-12-19); it asks
+    for one of: a valid Authenticode signature, or a model DELETE at or above
+    `protected_delete_threshold` with no uncertainties in a folder the folder pass judged
+    reproducible. A file the folder pass named unique, a user_content folder and the
+    Visual Studio caches never qualify. Every other blocker still applies.
+    """
+    role = rec.evidence.get("folder_role") if isinstance(rec.evidence.get("folder_role"), dict) else {}
+    if role.get("named_unique") or role.get("role") == "user_content":
+        return False
+    if rec.evidence.get("rule") == "signed_executable":
+        return (rec.evidence.get("authenticode") or {}).get("status") == "valid"
+    if any(part.casefold() in _VS_CACHE_DIRS for part in _rel(rec).split("/")[:-1]):
+        return False
+    ai = rec.ai or {}
+    result = ai.get("result") if isinstance(ai.get("result"), dict) else {}
+    try:
+        confidence = float(result.get("confidence"))
+    except (TypeError, ValueError):
+        return False
+    return (
+        result.get("verdict") == "DELETE"
+        and confidence >= rules.protected_delete_threshold
+        and not result.get("uncertainties")
+        and role.get("role") == "reproducible"
+    )
 
 
 def _decide_one(rec: FileRecord, context: DecisionContext) -> None:
@@ -397,7 +433,9 @@ def _apply_executable(rec: FileRecord) -> bool:
     """A signed .exe is a published program, not personal data (owner decision).
 
     Valid Authenticode signature -> List 2 candidate (still gated by list2_blockers:
-    a protected area or an extension mismatch demotes it to REVIEW). A missing or
+    in a protected area the signature is the second proof unless the folder pass named
+    the file unique or the folder holds user content; an extension mismatch still
+    demotes it to REVIEW). A missing or
     broken signature keeps the executable on REVIEW with an explicit reason instead
     of the generic "no model result". Returns False when there is no signature
     evidence, so the executable keeps its usual decision path.
@@ -617,7 +655,11 @@ def _apply_model(rec: FileRecord, rules: RuleSet) -> None:
 
 
 def _folder_brake(rec: FileRecord) -> str | None:
-    """The folder pass can only make a model DELETE safer, never push a file to List 2."""
+    """A unique file or a user_content folder holds a model DELETE back.
+
+    Outside protected areas the folder pass only ever makes a DELETE safer; inside one,
+    a reproducible role is half of the second proof (see _second_proof).
+    """
     role = (rec.evidence or {}).get("folder_role")
     if not isinstance(role, dict):
         return None

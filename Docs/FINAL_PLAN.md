@@ -150,7 +150,7 @@ The map answers "which files belong to an installed application?". It is built o
 
 `Windows`, `Program Files`, `Program Files (x86)`, `ProgramData` (partially — requires analysis, not wholly system), `$Recycle.Bin`, `System Volume Information`, `Recovery`, `WinSxS` (inside `Windows`), `pagefile.sys`, `hiberfil.sys`, `swapfile.sys`, Windows Update download folders.
 
-**Protected areas** (never treated as cache, always analysed):
+**Protected areas** (never treated as cache, always analysed; List 2 only with a second proof, §9.3 point 4):
 
 `Users\<name>\Desktop`, `Documents`, `Pictures`, `Videos`, `Music`, `Downloads`, `Favorites`, `OneDrive`, `AppData` (Local and Roaming), application data and profile folders, `ProgramData` subfolders of unknown origin, and *custom top-level folders* such as `D:\Backup`, `D:\Projekty`, `D:\Dane`. The user can add further protected paths in `rules/protected_paths.yaml`.
 
@@ -323,7 +323,7 @@ A file may appear on List 2 only when **all** of the following hold:
 1. the combined confidence is at least 0.90 (rule-based Pool A entries count as 1.0 with the rule as evidence);
 2. type and role of the file were recognised with sufficient certainty;
 3. no indication of personal, unique or future value was found;
-4. the file is outside every protected area and outside every high-risk category (§6.4);
+4. the file is outside every high-risk category (§6.4), and outside every protected area unless a second, independent proof says it can be obtained again (owner decision 2026-12-19): a valid Authenticode signature, or a model `DELETE` of at least 0.95 (`protected_area_delete_confidence`) with no uncertainties in a folder the folder pass judged `reproducible`. A file the folder pass named unique, a `user_content` folder and the Visual Studio caches `.vs`/`ipch` never qualify; build output next to its project already does (rule-based);
 5. extraction revealed no relevant user content;
 6. there are no unresolved conflicts, read errors or uncertainties;
 7. the recommendation is backed by concrete, recorded evidence.

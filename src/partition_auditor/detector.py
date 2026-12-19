@@ -23,13 +23,25 @@ _AGREEING_EXTENSIONS: dict[str, frozenset[str]] = {
     "png": frozenset({"png"}),
     "jpeg": frozenset({"jpg", "jpeg", "jpe", "jfif"}),
     "gif": frozenset({"gif"}),
-    "zip": frozenset({"zip", "jar", "docx", "xlsx", "xlsm", "pptx", "odt", "ods", "odp", "epub"}),
+    "zip": frozenset({
+        "zip", "jar", "docx", "xlsx", "xlsm", "pptx", "odt", "ods", "odp", "epub",
+        # Packages that are ZIP files inside: Jenkins plugins, NuGet, VSIX, Python wheels,
+        # Java web archives, Android, Firefox add-ons, MSIX/AppX, KMZ.
+        "hpi", "jpi", "nupkg", "snupkg", "vsix", "whl", "war", "ear", "apk", "aar", "xpi",
+        "msix", "msixbundle", "appx", "appxbundle", "kmz", "docm", "pptm", "dotx", "xltx",
+    }),
     "rar": frozenset({"rar"}),
     "sevenzip": frozenset({"7z"}),
     "gzip": frozenset({"gz", "tgz", "gzip"}),
     "bzip2": frozenset({"bz2"}),
     "xz": frozenset({"xz"}),
-    "pe": frozenset({"exe", "dll", "sys", "scr", "ocx", "cpl", "drv", "efi", "com"}),
+    # Windows PE images under other names: codecs (.acm), DirectShow filters (.ax), TWAIN
+    # sources (.ds), TAPI providers (.tsp), resource DLLs (.mui/.mun/.rll), font resources,
+    # Python/Node native modules, Excel add-ins and WinRT metadata.
+    "pe": frozenset({
+        "exe", "dll", "sys", "scr", "ocx", "cpl", "drv", "efi", "com",
+        "acm", "ax", "ds", "tsp", "mui", "mun", "rll", "fon", "pyd", "node", "xll", "winmd",
+    }),
     "elf": frozenset({"so", "elf", "out", "bin"}),
     "ole": frozenset({"doc", "xls", "ppt", "msi", "mst", "msp", "pst", "msg"}),
     "sqlite": frozenset({"sqlite", "sqlite3", "db"}),

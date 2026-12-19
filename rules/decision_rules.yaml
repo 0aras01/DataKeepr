@@ -1,5 +1,6 @@
 # Decision rules (FINAL_PLAN.md §9).
 delete_confidence_threshold: 0.90     # List 2 requires >= this AND every hard override satisfied
+protected_area_delete_confidence: 0.95  # in a protected area a model DELETE also needs >= this and a folder the folder pass judged reproducible
 near_threshold_band: [0.70, 0.90]     # shown in a separate report section for optional manual review
 old_file_years: 15                    # older files never get an automatic DELETE from the model; REVIEW instead (rule-based system files stay exempt)
 pass1_confident_keep: 0.85            # pass 1 may finish a file as KEEP at/above this
