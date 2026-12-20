@@ -157,8 +157,8 @@ summary { cursor: pointer; color: var(--accent); }
   <p class="lede">Reads the scanned disk only. Nothing there is deleted, moved, or renamed.</p>
   <nav class="tabs">
     <button type="button" id="tab-scan" class="tab on" aria-selected="true">Scan</button>
-    <button type="button" id="tab-review" class="tab" aria-selected="false">Review and copy</button>
-    <button type="button" id="tab-help" class="tab" aria-selected="false" title="How the scan, lists, and copy work">Help</button>
+    <button type="button" id="tab-review" class="tab" aria-selected="false">Review and export</button>
+    <button type="button" id="tab-help" class="tab" aria-selected="false" title="How the scan, lists, review, and export work">Help</button>
   </nav>
   <div class="status" aria-live="polite">
     <strong id="scan-state" class="pill idle">idle</strong>
@@ -371,7 +371,7 @@ summary { cursor: pointer; color: var(--accent); }
 <section id="panel-help" class="help" hidden>
   <div class="card">
     <h2>Help</h2>
-    <p>This page listens only on this computer. It can start a scan and copy files you select. It cannot delete, move, or rename anything on the scanned disk.</p>
+    <p>This page listens only on this computer. It can start a scan, record which files you want to keep, and export files to another disk. It cannot delete, move, or rename anything on the scanned disk.</p>
     <h3>Scan</h3>
     <ul>
       <li><strong>Source</strong> is the drive or folder to audit. It is only read.</li>
@@ -381,7 +381,7 @@ summary { cursor: pointer; color: var(--accent); }
       <li><strong>Start</strong> begins the scan. <strong>Pause</strong> holds after the current file is saved. <strong>Continue</strong> goes on from the next file. <strong>Stop</strong> ends it the way Ctrl+C does: what was already written stays consistent, and a later scan can resume.</li>
     </ul>
     <h3>Model</h3>
-    <p>These are the extra settings from <code>partition-auditor scan</code>. Disable AI skips the model; rules still run, and files that need a person stay for review. Pass 1 is the bulk model. Pass 2 is only for files that are still uncertain. Leave a model field empty to use the default from the rules file. Temperature is sent with every model request; empty means 0, and some models accept only 1. The API key is not shown in the scan status.</p>
+    <p>These are the extra settings from <code>partition-auditor scan</code>. Disable AI skips the model; rules still run, and files that need a person stay for review. Pass 1 is the bulk model. Pass 2 is only for files that are still uncertain. Leave a model field empty to use the default from the rules file. Temperature is sent with every model request; empty means 0, and some models accept only 1. The API key is not shown in the scan status. Load models asks the endpoint which models it serves; Check sends each model the short test request the scan sends at its start. While a scan runs the page shows an estimate of the time left, and the browser tab title shows the progress.</p>
     <p>Options given to <code>partition-auditor ui</code> on the command line fill this form each time the page opens; the others keep the values the page remembers. An API key given there stays in the program: leave the field empty to use it.</p>
     <h3>Lists</h3>
     <ul>
@@ -391,11 +391,16 @@ summary { cursor: pointer; color: var(--accent); }
       <li><strong>Register 3</strong> — files that could not be read or classified.</li>
     </ul>
     <p>A model DELETE is only a proposal until the decision step. Formats the scan does not open, including doc, xls, ppt, pst, 7z and rar, stay REVIEW and are never deletion candidates.</p>
-    <h3>Review and copy</h3>
-    <p>Under the verdict counts, REVIEW files are grouped by why they need a person, for example a safety rule that blocked a delete proposal or a model that was unsure. Click a group to show only it; Select all filtered then selects the whole group. Each row ends with the reasons the scan recorded. A REVIEW that a safety rule moved off List 2 shows no percentage: that number belonged to the blocked delete proposal.</p>
-    <p>Changing page or filters does not clear the selection. A folder checkbox selects that folder on every page. Select all filtered selects every match, not only this page. The destination must not be inside the scanned partition. Copy keeps the relative path and timestamps and checks each file with SHA-256. Run it again to skip files that are already identical. Failures are listed on this page and in <code>copy_log.csv</code> under the output folder.</p>
+    <h3>Review and export</h3>
+    <p>Under the verdict counts, REVIEW files are grouped by why they need a person, for example a safety rule that blocked a delete proposal or a model that was unsure. Click a group to show only it; Select all filtered then selects the whole group. Each row ends with the reasons the scan recorded. A REVIEW that a safety rule moved off List 2 shows no percentage: that number belonged to the blocked delete proposal. A size is shown next to every count.</p>
+    <p>Changing page or filters does not clear the selection. A folder checkbox selects that folder on every page. Select all filtered selects every match, not only this page.</p>
+    <p>Marks are your own decision per file: keep or not needed. Mark keep, Mark not needed and Clear mark act on the selected files; the Owner filter shows the marked or the unmarked files. The chips read "Marked keep N · not needed M · REVIEW not marked K"; the last one counts the REVIEW files nobody has marked yet. Marks are stored in the audit database and kept when the folder is scanned again; a file that changed since you marked it shows "(file changed)". A mark does not change the verdict.</p>
+    <p>Keys: with a row focused, <kbd>k</kbd> marks keep, <kbd>n</kbd> marks not needed, <kbd>u</kbd> clears the mark, <kbd>j</kbd> or the down arrow moves to the next row, the up arrow to the previous one, Space selects or unselects the row, Enter opens the details. Click a file name to open the details too: every field of the file's record, its mark, and a button that copies the path.</p>
+    <p>Folders shows the folders below the current one with their number of files and size under the current filters. Click a folder to go into it; the breadcrumbs lead back. At most the 1,000 largest folders are listed. Keep, Not needed and Clear on a folder row mark the listed files below it; the page asks first, and an earlier mark on those files is replaced.</p>
+    <p>Export copies files to another disk; nothing is preselected. Choose the files: List 1 without “not needed” (List 1 minus the files marked not needed, plus the files marked keep), KEEP only (the KEEP verdict plus the files marked keep, minus those marked not needed), or the files you selected. Then choose a destination, and Start export. The destination must not be inside the scanned partition and its drive needs enough free space. An export is refused while a scan runs, and a scan while an export runs. Stop ends the export; it keeps running when this page is closed.</p>
+    <p>Format Folder keeps the relative path and timestamps and checks each file with SHA-256. Run it again to skip files that are already identical. <code>_partition_auditor_export.csv</code> at the destination lists every file with its status; <code>copy_log.csv</code> under the output folder logs the copies. Stop ends after the file in progress. Format 7z writes one new archive <code>partition-audit-YYYYMMDD-HHMMSS.7z</code> at the destination (compression fast, normal or store; Split into, for example 4g, makes volumes), tests it with 7-Zip and compares its listing with the audit: a missing file is failed, a file of another size changed since the scan. The manifest is inside the archive and <code>partition-audit-YYYYMMDD-HHMMSS.csv</code> next to it lists the status of each file. Stop deletes the unfinished archive. There is no password, and 7-Zip never writes to the scanned disk. The same from the command line: <code>partition-auditor export --out AUDIT --to DEST --select list1|keep</code>.</p>
     <h3>Reports</h3>
-    <p>Under the output folder: <code>database/file_audit.sqlite</code>, <code>keep_review.md</code>, <code>delete_candidates_over_90.md</code>, <code>unscanned_and_errors.md</code>, <code>files.csv</code>, <code>report.html</code> and <code>logs/scan.log</code>.</p>
+    <p>Under the output folder: <code>database/file_audit.sqlite</code>, <code>keep_review.md</code>, <code>delete_candidates_over_90.md</code>, <code>unscanned_and_errors.md</code>, <code>files.csv</code>, <code>report.html</code> and <code>logs/scan.log</code>. Rebuild reports (or <code>partition-auditor report --out AUDIT</code>) rewrites them from the database with your marks: an <code>owner_decision</code> column in <code>files.csv</code>, "Owner: keep" or "Owner: not needed" in <code>keep_review.md</code>, and "Marked by the owner" in <code>report.md</code>. It is refused while a scan runs.</p>
   </div>
 </section>
 </main>

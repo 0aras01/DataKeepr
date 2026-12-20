@@ -137,9 +137,9 @@ def main(argv: list[str] | None = None) -> int:
     models.add_argument("--timeout", type=float, default=30, help="Seconds to wait for the model list (default 30)")
     ui = sub.add_parser(
         "ui",
-        help="Local page to run a scan and copy KEEP/REVIEW files. Binds to 127.0.0.1 only.",
+        help="Local page to run a scan, mark files and export them. Binds to 127.0.0.1 only.",
         description=(
-            "Open a page on this computer. It can start a scan and copy files you select. "
+            "Open a page on this computer. It can start a scan, record which files you keep, and export files. "
             "It cannot delete, move, or rename anything on the scanned disk. "
             "The scan options fill the page's scan form each time it opens; options left out keep the values "
             "the page remembers. --api-key stays in this program and is never sent to the page."
@@ -151,7 +151,7 @@ def main(argv: list[str] | None = None) -> int:
         ),
         formatter_class=_FORMAT,
     )
-    ui.add_argument("--out", required=True, help="Audit directory for the database, reports, and copy log")
+    ui.add_argument("--out", required=True, help="Audit directory for the database, reports, and export log")
     ui.add_argument("--port", type=int, default=None, help="Port on 127.0.0.1 (default: the first free one from 8765)")
     ui.add_argument("--source", default=None, help="Drive or directory for the scan form. Never written to.")
     _add_scan_settings(ui)
