@@ -210,6 +210,34 @@ def test_a_stopped_7z_export_removes_its_partial_archive(tmp_path: Path, monkeyp
     assert [p.name for p in (tmp_path / "rescue").iterdir()] == []
 
 
+def test_a_failed_7z_run_leaves_no_archive_that_looks_like_a_backup(tmp_path: Path, monkeypatch):
+    _source, output = _audit(tmp_path)
+
+    def broken(command, cwd, on_progress, stop):
+        Path(command[-2]).write_bytes(b"7z partial")
+        return 2, "fatal error"
+
+    monkeypatch.setattr("partition_auditor.export.run_archive", broken)
+    monkeypatch.setattr("partition_auditor.export._sevenzip_exe", lambda: "7z.exe")
+    monkeypatch.setattr("partition_auditor.export.knows_keep_access_time", lambda exe, work: False)
+    job = ExportJob()
+    job.start(output, ExportSettings(select="list1", format="7z", destination=str(tmp_path / "rescue")))
+    status = job.wait(timeout=30)
+    assert status["state"] == "failed" and "exit code 2" in status["error"]
+    assert [p.name for p in (tmp_path / "rescue").iterdir()] == []
+
+
+@needs_7z
+def test_a_split_7z_export_names_its_first_volume(tmp_path: Path):
+    _source, output = _audit(tmp_path)
+    job = ExportJob()
+    settings = ExportSettings(select="list1", format="7z", destination=str(tmp_path / "rescue"), volume_size="1k")
+    job.start(output, settings)
+    status = job.wait(timeout=120)
+    assert (status["state"], status["failed"]) == ("finished", 0)
+    assert status["archive"].endswith(".7z.001") and Path(status["archive"]).is_file()
+
+
 def test_a_7z_export_with_a_bad_option_or_an_existing_archive_is_refused(tmp_path: Path, monkeypatch):
     _source, output = _audit(tmp_path)
     monkeypatch.setattr("partition_auditor.export._sevenzip_exe", lambda: "7z.exe")

@@ -241,6 +241,7 @@ class ExportJob:
         archive = self._archive
         stem = archive.stem
         first = archive.with_name(archive.name + ".001") if settings.volume_size else archive
+        self._update(archive=str(first))
         work = destination / f".{stem}.tmp"
         work.mkdir(parents=True, exist_ok=True)
         try:
@@ -291,6 +292,9 @@ class ExportJob:
                     failures=[{"rel_path": p["rel_path"], "error": p["error"]} for p in problems[:50]],
                 )  # fmt: skip
             return False
+        except Exception:
+            _remove_archive(archive)  # a broken archive must not look like a finished backup
+            raise
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
