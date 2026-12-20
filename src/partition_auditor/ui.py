@@ -491,15 +491,19 @@ function showTab(name) {
     tab.setAttribute("aria-selected", name === id ? "true" : "false");
   });
 }
-function labelLists(lists) {
+function fileCount(n) {
+  const count = Number(n) || 0;
+  return count.toLocaleString() + (count === 1 ? " file" : " files");
+}
+function labelLists(lists, sizes) {
   if (!lists) return;
   Array.from(document.getElementById("list").options).forEach(opt => {
     const base = listNames[opt.value] || opt.value;
     const n = lists[opt.value];
-    opt.textContent = n == null ? base : base + " (" + Number(n).toLocaleString() + ")";
+    opt.textContent = n == null ? base : base + " · " + fileCount(n) + " · " + formatSize((sizes || {})[opt.value]);
   });
 }
-function renderCounts(counts) {
+function renderCounts(counts, sizes) {
   const host = document.getElementById("verdict-counts");
   host.innerHTML = "";
   const active = document.getElementById("verdict").value;
@@ -507,7 +511,7 @@ function renderCounts(counts) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "chip " + (key || "unset").toLowerCase();
-    btn.textContent = (key || "Unset") + " " + Number(counts[key]).toLocaleString();
+    btn.textContent = (key || "Unset") + " " + Number(counts[key]).toLocaleString() + " · " + formatSize((sizes || {})[key]);
     if (key && key === active) btn.classList.add("on");
     btn.addEventListener("click", () => {
       groupFilter = "";
@@ -525,7 +529,7 @@ function renderCounts(counts) {
     host.appendChild(btn);
   });
 }
-function renderGroups(groups) {
+function renderGroups(groups, sizes) {
   // REVIEW files grouped by why they need a person; a chosen group narrows the list,
   // so "Select all filtered" then selects that whole group.
   const host = document.getElementById("group-counts");
@@ -534,7 +538,7 @@ function renderGroups(groups) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "chip group" + (key === groupFilter ? " on" : "");
-    btn.textContent = key + " " + Number(groups[key]).toLocaleString();
+    btn.textContent = key + " " + Number(groups[key]).toLocaleString() + " · " + formatSize((sizes || {})[key]);
     btn.title = key === groupFilter ? "Show every group again" : "Show only this group";
     btn.addEventListener("click", () => { groupFilter = key === groupFilter ? "" : key; load(true); });
     host.appendChild(btn);
@@ -828,10 +832,10 @@ async function load(reset) {
   if (payload.no_scan) emptyMessage = "No scan in this folder yet. Start one on the Scan tab, or open the output folder of an earlier scan.";
   else if (!total && !(payload.lists && payload.lists.all)) emptyMessage = "No files yet. Start a scan, then review them here.";
   else if (!total) emptyMessage = "No files match these filters.";
-  labelLists(payload.lists);
+  labelLists(payload.lists, payload.list_sizes);
   renderOwnerCounts(payload.owner_counts);
-  renderCounts(payload.counts);
-  renderGroups(payload.groups);
+  renderCounts(payload.counts, payload.count_sizes);
+  renderGroups(payload.groups, payload.group_sizes);
   render();
 }
 document.getElementById("apply").addEventListener("click", () => { remember(); load(true); });
@@ -1653,11 +1657,15 @@ def query_files(out: Path | str, query: dict[str, list[str]]) -> dict:
         "source": "",
         "files": [],
         "total": 0,
+        "total_size": 0,
         "offset": offset,
         "limit": limit,
         "counts": {},
+        "count_sizes": {},
         "groups": {},
+        "group_sizes": {},
         "lists": {"1": 0, "2": 0, "3": 0, "near": 0, "all": 0},
+        "list_sizes": {"1": 0, "2": 0, "3": 0, "near": 0, "all": 0},
         "owner_counts": {"keep": 0, "discard": 0},
         "no_scan": not path.is_file(),
     }
@@ -1697,9 +1705,13 @@ _SORTS = {
 def _fill_page(conn, out: Path | str, query: dict[str, list[str]], result: dict) -> None:
     files = "coalesce(is_dir, 0) = 0"
     row = conn.execute(
-        f"SELECT count(*), sum(list_ = '1'), sum(list_ = '2'), sum(list_ = '3'), sum({_NEAR}) FROM files WHERE {files}"
+        f"SELECT count(*), sum(list_ = '1'), sum(list_ = '2'), sum(list_ = '3'), sum({_NEAR}), sum(size), "
+        "sum(CASE WHEN list_ = '1' THEN size END), sum(CASE WHEN list_ = '2' THEN size END), "
+        f"sum(CASE WHEN list_ = '3' THEN size END), sum(CASE WHEN {_NEAR} THEN size END) FROM files WHERE {files}"
     ).fetchone()
-    result["lists"] = dict(zip(("all", "1", "2", "3", "near"), (value or 0 for value in row), strict=True))
+    lists = ("all", "1", "2", "3", "near")
+    result["lists"] = dict(zip(lists, (value or 0 for value in row[:5]), strict=True))
+    result["list_sizes"] = dict(zip(lists, (value or 0 for value in row[5:]), strict=True))
     where, params = [files], []
 
     def keep(clause: str, *values) -> None:
@@ -1737,16 +1749,21 @@ def _fill_page(conn, out: Path | str, query: dict[str, list[str]], result: dict)
     verdict = _one(query, "verdict").casefold()
     group_filter = _one(query, "group")
     # One pass: verdict chips (before the verdict filter), group chips (before the group filter), total.
-    for found, group, count in conn.execute(
-        f"SELECT coalesce(verdict, ''), {_GROUP}, count(*) {_OWNED} WHERE {' AND '.join(where)} GROUP BY 1, 2", params
+    for found, group, count, size in conn.execute(
+        f"SELECT coalesce(verdict, ''), {_GROUP}, count(*), coalesce(sum(size), 0) {_OWNED} "
+        f"WHERE {' AND '.join(where)} GROUP BY 1, 2",
+        params,
     ):
         result["counts"][found] = result["counts"].get(found, 0) + count
+        result["count_sizes"][found] = result["count_sizes"].get(found, 0) + size
         if verdict and found.casefold() != verdict:
             continue
         if group:
             result["groups"][group] = result["groups"].get(group, 0) + count
+            result["group_sizes"][group] = result["group_sizes"].get(group, 0) + size
         if not group_filter or group == group_filter:
             result["total"] += count
+            result["total_size"] += size
     if verdict:
         keep("casefold(coalesce(verdict, '')) = ?", verdict)
     if group_filter:
