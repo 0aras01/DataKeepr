@@ -34,6 +34,7 @@ _COLUMNS = (
     "confidence",
     "subcategory",
     "reasons",
+    "owner_decision",
 )
 
 
@@ -44,7 +45,7 @@ def write_inventory(db: Database, output: Path, *, source: str, status: str) -> 
     csv_path = output / "files.csv"
     md_path = output / "inventory.md"
     log_path = output / "logs" / "scan.log"
-    _write_csv(csv_path, records)
+    _write_csv(csv_path, records, {path: item["decision"] for path, item in db.owner_decisions().items()})
     _write_markdown(md_path, records, source=source, status=status)
     files = sum(1 for rec in records if not rec.is_dir)
     directories = sum(1 for rec in records if rec.is_dir)
@@ -80,15 +81,17 @@ def _append_status(path: Path, *, source: str, status: str, files: int, director
         handle.write(f"status={status} source={source} files={files} directories={directories} errors={errors}\n")
 
 
-def _write_csv(path: Path, records: list) -> None:
+def _write_csv(path: Path, records: list, owner: dict[str, str]) -> None:
     with path.open("w", encoding="utf-8-sig", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=_COLUMNS)
         writer.writeheader()
         for rec in records:
-            writer.writerow({column: _csv_value(rec, column) for column in _COLUMNS})
+            writer.writerow({column: _csv_value(rec, column, owner) for column in _COLUMNS})
 
 
-def _csv_value(rec, column: str):
+def _csv_value(rec, column: str, owner: dict[str, str]):
+    if column == "owner_decision":
+        return owner.get(rec.path, "")
     if column in {"ads_names", "reasons"}:
         return json.dumps(rec.ads_names, ensure_ascii=False)
     value = getattr(rec, column)

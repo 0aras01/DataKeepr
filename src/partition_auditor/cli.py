@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
 
 from .benchmark import format_benchmark, run_benchmark
 from .classifier import LLMUnreachable, config_from_rules, list_models, resolve_api_key
 from .controller import ConsoleLog, ScanDatabaseError, run_scan
+from .report import rebuild_reports
 from .safety import OutputInsideSource, ScanSourceError
 from .ui import serve_ui
 
@@ -173,6 +175,18 @@ def main(argv: list[str] | None = None) -> int:
     modes = bench.add_mutually_exclusive_group()
     modes.add_argument("--fast", action="store_true", help="Inventory and rules only. This is the default.")
     modes.add_argument("--full", action="store_true", help="Include content extraction and full reports.")
+    report = sub.add_parser(
+        "report",
+        help="Write the reports again from the database, with the owner's decisions.",
+        description=(
+            "Read the audit database under --out and rewrite the report files there "
+            "(keep_review.md, files.csv, report.html and the others) with the keep / not needed marks. "
+            "The scanned source is not touched. Do not run it while a scan writes to the same folder."
+        ),
+        epilog=_examples("partition-auditor report --out E:\\audit"),
+        formatter_class=_FORMAT,
+    )
+    report.add_argument("--out", required=True, help="Audit directory that holds database/file_audit.sqlite")
     help_cmd = sub.add_parser(
         "help",
         help="Show this help, or help for one command.",
@@ -186,10 +200,10 @@ def main(argv: list[str] | None = None) -> int:
     help_cmd.add_argument(
         "topic",
         nargs="?",
-        choices=("scan", "list-models", "ui", "benchmark", "help"),
+        choices=("scan", "list-models", "ui", "benchmark", "report", "help"),
         help="Command to describe. Omit it to list every command.",
     )
-    commands = {"scan": scan, "list-models": models, "ui": ui, "benchmark": bench, "help": help_cmd}
+    commands = {"scan": scan, "list-models": models, "ui": ui, "benchmark": bench, "report": report, "help": help_cmd}
     args = parser.parse_args(argv)
     if args.command == "help":
         (commands[args.topic] if args.topic else parser).print_help()
@@ -198,6 +212,8 @@ def main(argv: list[str] | None = None) -> int:
         return _benchmark(args)
     if args.command == "list-models":
         return _list_models(args)
+    if args.command == "report":
+        return _report(args)
     if args.command == "ui":
         try:
             serve_ui(args.out, args.port, preset=_form_preset(args), api_key=args.api_key)
@@ -260,6 +276,15 @@ def _benchmark(args) -> int:
         print(exc, file=sys.stderr)
         return 2
     print(format_benchmark(result))
+    return 0
+
+
+def _report(args) -> int:
+    if not (Path(args.out) / "database" / "file_audit.sqlite").is_file():
+        print(f"no scan database under {args.out}", file=sys.stderr)
+        return 2
+    rebuild_reports(args.out)
+    print(f"reports rewritten under {args.out}")
     return 0
 
 

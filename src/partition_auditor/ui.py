@@ -28,6 +28,7 @@ from .classifier import (
 )
 from .copy_keep import copy_selected
 from .db import Database
+from .report import rebuild_reports
 from .scan_session import ScanRequestError, ScanSession, parse_scan_settings
 
 BIND_HOST = "127.0.0.1"
@@ -268,6 +269,8 @@ summary { cursor: pointer; color: var(--accent); }
       <button id="apply" type="button">Apply</button>
       <button id="clear-filters" type="button">Clear filters</button>
       <button id="refresh" type="button">Refresh</button>
+      <button id="rebuild-reports" type="button">Rebuild reports</button>
+      <span id="reports-status"></span>
     </div>
     <div id="owner-counts" class="counts"></div>
     <div id="verdict-counts" class="counts"></div>
@@ -941,6 +944,30 @@ document.getElementById("copy").addEventListener("click", async () => {
   }
 });
 
+document.getElementById("rebuild-reports").addEventListener("click", async (ev) => {
+  const status = document.getElementById("reports-status");
+  ev.target.disabled = true;
+  status.textContent = "Rebuilding...";
+  try {
+    const response = await fetch("/api/reports", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: "{}",
+    });
+    if (response.ok) {
+      status.textContent = "Reports rewritten with your marks.";
+    } else {
+      let message = "";
+      try { message = (await response.json()).error || ""; } catch (err) { message = ""; }
+      status.textContent = message || "The reports were not rebuilt (" + response.status + ").";
+    }
+  } catch (err) {
+    status.textContent = "The reports were not rebuilt.";
+  } finally {
+    ev.target.disabled = false;
+  }
+});
+
 function scanSettings() {
   const temperature = document.getElementById("scan-temperature").value;
   const temperaturePass2 = document.getElementById("scan-temperature-pass2").value;
@@ -1427,6 +1454,17 @@ class AuditHandler(BaseHTTPRequestHandler):
             return
         if path in {"/api/models", "/api/models/check"}:
             self._models(path.endswith("/check"))
+            return
+        if path == "/api/reports":
+            # The scan writes the same report files, so rebuilding waits until it ends.
+            if self.server.scan_session.status(self.server.audit_out)["state"] in ("running", "paused"):
+                self._send_json(409, {"error": "a scan is running; rebuild the reports after it ends"})
+                return
+            if not (Path(self.server.audit_out) / "database" / "file_audit.sqlite").is_file():
+                self._send(404, "text/plain", b"no scan in the output folder")
+                return
+            rebuild_reports(self.server.audit_out)
+            self._send_json(200, {"rebuilt": True})
             return
         if path != "/api/copy":
             self._send(404, "text/plain", b"not found")
