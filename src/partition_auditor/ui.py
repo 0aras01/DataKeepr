@@ -136,6 +136,7 @@ summary { cursor: pointer; color: var(--accent); }
 #details .name-link { cursor: pointer; }
 .name.open-details { cursor: pointer; }
 .name.open-details:hover { text-decoration: underline; }
+#rows tr[data-path]:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
 </style>
 </head>
 <body>
@@ -236,6 +237,14 @@ summary { cursor: pointer; color: var(--accent); }
           <option value="DELETE">DELETE</option>
         </select>
       </label>
+      <label>Owner
+        <select id="owner">
+          <option value="">Any</option>
+          <option value="keep">Marked keep</option>
+          <option value="discard">Marked not needed</option>
+          <option value="none">Not marked</option>
+        </select>
+      </label>
       <label>Category <input id="category"></label>
       <label>Pool
         <select id="pool">
@@ -260,11 +269,15 @@ summary { cursor: pointer; color: var(--accent); }
       <button id="clear-filters" type="button">Clear filters</button>
       <button id="refresh" type="button">Refresh</button>
     </div>
+    <div id="owner-counts" class="counts"></div>
     <div id="verdict-counts" class="counts"></div>
     <div id="group-counts" class="counts" title="Why these REVIEW files need a person"></div>
     <div class="row">
       <button id="all" type="button">Select all filtered</button>
       <button id="none" type="button">Clear selection</button>
+      <button id="mark-keep" type="button" title="Mark the selected files keep (key k on a row)">Mark keep</button>
+      <button id="mark-discard" type="button" title="Mark the selected files not needed (key n on a row)">Mark not needed</button>
+      <button id="mark-clear" type="button" title="Remove the mark from the selected files (key u on a row)">Clear mark</button>
       <label>Destination folder
         <span class="with-btn"><input id="dest" spellcheck="false" placeholder="E:/rescue"><button type="button" class="browse" data-target="dest">Browse</button></span>
       </label>
@@ -284,6 +297,7 @@ summary { cursor: pointer; color: var(--accent); }
           <th>Preview</th>
           <th><button type="button" data-sort="rel_path">File</button></th>
           <th><button type="button" data-sort="verdict">Verdict</button></th>
+          <th>Owner</th>
           <th><button type="button" data-sort="category">Category</button></th>
           <th><button type="button" data-sort="pool">Pool</button></th>
           <th><button type="button" data-sort="size">Size</button></th>
@@ -411,7 +425,7 @@ function formatElapsed(sec) {
 }
 function params() {
   const q = new URLSearchParams();
-  ["list","verdict","category","pool","path","ext","q"].forEach(id => {
+  ["list","verdict","owner","category","pool","path","ext","q"].forEach(id => {
     const el = document.getElementById(id);
     if (el && el.value) q.set(id, el.value);
   });
@@ -432,6 +446,7 @@ function remember() {
     source: document.getElementById("scan-source").value,
     dest: document.getElementById("dest").value,
     list: document.getElementById("list").value,
+    owner: document.getElementById("owner").value,
     sha256: document.getElementById("scan-sha256").value,
     resume: document.getElementById("scan-resume").checked,
     noAi: document.getElementById("scan-no-ai").checked,
@@ -452,6 +467,7 @@ function restoreLocal() {
   if (data.source) document.getElementById("scan-source").value = data.source;
   if (data.dest) document.getElementById("dest").value = data.dest;
   if (data.list) document.getElementById("list").value = data.list;
+  if (data.owner) document.getElementById("owner").value = data.owner;
   if (data.sha256) document.getElementById("scan-sha256").value = data.sha256;
   if (typeof data.resume === "boolean") document.getElementById("scan-resume").checked = data.resume;
   if (typeof data.noAi === "boolean") document.getElementById("scan-no-ai").checked = data.noAi;
@@ -539,7 +555,7 @@ function render() {
   if (!files.length) {
     const tr = document.createElement("tr");
     const td = document.createElement("td");
-    td.colSpan = 8;
+    td.colSpan = 9;
     td.className = "empty";
     td.textContent = emptyMessage;
     tr.appendChild(td);
@@ -567,13 +583,15 @@ function render() {
       box.addEventListener("change", () => setFolderSelected(folder, box.checked));
       cell.appendChild(box);
       const label = document.createElement("td");
-      label.colSpan = 7;
+      label.colSpan = 8;
       label.textContent = folder || "(top)";
       head.appendChild(cell);
       head.appendChild(label);
       body.appendChild(head);
     }
     const tr = document.createElement("tr");
+    tr.tabIndex = 0;
+    tr.dataset.path = file.path;
     const pick = document.createElement("td");
     const fileBox = document.createElement("input");
     fileBox.type = "checkbox";
@@ -630,6 +648,8 @@ function render() {
       badge.textContent = text;
       verdict.appendChild(badge);
     }
+    const ownerCell = document.createElement("td");
+    ownerCell.textContent = ownerText(file);
     const category = document.createElement("td");
     category.textContent = file.category || "";
     const pool = document.createElement("td");
@@ -650,11 +670,105 @@ function render() {
       why.textContent = "Why: " + file.why;
       summary.appendChild(why);
     }
-    [pick, preview, pathCell, verdict, category, pool, size, summary].forEach(cell => tr.appendChild(cell));
+    [pick, preview, pathCell, verdict, ownerCell, category, pool, size, summary].forEach(cell => tr.appendChild(cell));
     body.appendChild(tr);
   });
   updateCount();
 }
+const OWNER_WORDS = {keep: "keep", discard: "not needed"};
+function ownerText(file) {
+  if (!file.owner) return "";
+  return (OWNER_WORDS[file.owner] || file.owner) + (file.owner_stale ? " (file changed)" : "");
+}
+function renderOwnerCounts(counts) {
+  const host = document.getElementById("owner-counts");
+  host.innerHTML = "";
+  if (!counts) return;
+  const active = document.getElementById("owner").value;
+  [["keep", "Marked keep " + Number(counts.keep || 0).toLocaleString()],
+   ["discard", "not needed " + Number(counts.discard || 0).toLocaleString()],
+   ["none", "not marked"]].forEach(([key, text]) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "chip group" + (key === active ? " on" : "");
+    btn.textContent = text;
+    btn.title = key === active ? "Show every file again" : "Show only these files";
+    btn.addEventListener("click", () => {
+      document.getElementById("owner").value = key === active ? "" : key;
+      remember();
+      load(true);
+    });
+    host.appendChild(btn);
+  });
+}
+async function markPaths(paths, decision) {
+  if (!paths.length) return false;
+  let response;
+  try {
+    response = await fetch("/api/decide", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({paths: paths, decision: decision})
+    });
+  } catch (err) {
+    document.getElementById("log").textContent = "Could not save the mark.";
+    return false;
+  }
+  if (!response.ok) {
+    document.getElementById("log").textContent = "Could not save the mark.";
+    return false;
+  }
+  await load(false);
+  return true;
+}
+function focusRow(path) {
+  const row = Array.from(document.querySelectorAll("#rows tr[data-path]")).find(item => item.dataset.path === path);
+  if (row) row.focus();
+}
+function markSelected(decision) {
+  return markPaths(Array.from(selected.keys()), decision);
+}
+function fillOwnerActions(path) {
+  const host = document.getElementById("details-owner-actions");
+  host.innerHTML = "";
+  [["Mark keep", "keep"], ["Mark not needed", "discard"], ["Clear mark", null]].forEach(([text, decision]) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = text;
+    btn.addEventListener("click", async () => {
+      if (await markPaths([path], decision)) openDetails(path);
+    });
+    host.appendChild(btn);
+  });
+}
+document.getElementById("mark-keep").addEventListener("click", () => markSelected("keep"));
+document.getElementById("mark-discard").addEventListener("click", () => markSelected("discard"));
+document.getElementById("mark-clear").addEventListener("click", () => markSelected(null));
+document.addEventListener("keydown", async ev => {
+  if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+  const row = ev.target && ev.target.closest ? ev.target.closest("#rows tr[data-path]") : null;
+  if (!row) return;
+  const tag = ev.target.tagName;
+  if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA" || tag === "BUTTON") return;
+  const path = row.dataset.path;
+  const marks = {k: "keep", n: "discard", u: null};
+  if (Object.prototype.hasOwnProperty.call(marks, ev.key)) {
+    ev.preventDefault();
+    if (await markPaths([path], marks[ev.key])) focusRow(path);
+  } else if (ev.key === "j" || ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+    ev.preventDefault();
+    const rows = Array.from(document.querySelectorAll("#rows tr[data-path]"));
+    const next = rows[rows.indexOf(row) + (ev.key === "ArrowUp" ? -1 : 1)];
+    if (next) next.focus();
+  } else if (ev.key === " ") {
+    ev.preventDefault();
+    const box = row.querySelector("input.file");
+    if (box) box.click();
+  } else if (ev.key === "Enter") {
+    ev.preventDefault();
+    openDetails(path);
+  }
+});
 async function setFolderSelected(folder, on) {
   const gen = (folderGen.get(folder) || 0) + 1;
   folderGen.set(folder, gen);
@@ -712,6 +826,7 @@ async function load(reset) {
   else if (!total && !(payload.lists && payload.lists.all)) emptyMessage = "No files yet. Start a scan, then review them here.";
   else if (!total) emptyMessage = "No files match these filters.";
   labelLists(payload.lists);
+  renderOwnerCounts(payload.owner_counts);
   renderCounts(payload.counts);
   renderGroups(payload.groups);
   render();
@@ -719,12 +834,12 @@ async function load(reset) {
 document.getElementById("apply").addEventListener("click", () => { remember(); load(true); });
 document.getElementById("refresh").addEventListener("click", () => load(false));
 document.getElementById("clear-filters").addEventListener("click", () => {
-  ["verdict","category","pool","path","ext","min","max","q"].forEach(id => { document.getElementById(id).value = ""; });
+  ["verdict","owner","category","pool","path","ext","min","max","q"].forEach(id => { document.getElementById(id).value = ""; });
   groupFilter = "";
   load(true);
 });
-["list","verdict","pool"].forEach(id => {
-  document.getElementById(id).addEventListener("change", () => { if (id !== "pool") groupFilter = ""; load(true); });
+["list","verdict","owner","pool"].forEach(id => {
+  document.getElementById(id).addEventListener("change", () => { if (id !== "pool") groupFilter = ""; if (id === "owner") remember(); load(true); });
 });
 ["category","path","ext","min","max","q"].forEach(id => {
   document.getElementById(id).addEventListener("keydown", ev => {
@@ -1214,6 +1329,7 @@ async function openDetails(path) {
   const response = await fetch("/api/file?path=" + encodeURIComponent(path));
   if (!response.ok) return;
   fillDetails(await response.json());
+  fillOwnerActions(path);
   const dialog = document.getElementById("details");
   if (!dialog.open) dialog.showModal();
 }
