@@ -13,6 +13,8 @@ from pathlib import Path
 from jinja2 import Environment
 from markupsafe import Markup, escape
 
+from .db import Database
+from .inventory import write_inventory
 from .scanner import open_read_only
 
 _HTML = """<!DOCTYPE html>
@@ -76,10 +78,12 @@ def write_decision_reports(
     source: str,
     rules_note: str,
     compact: bool = False,
+    owner: dict[str, str] | None = None,
 ) -> None:
     """Write the plan's Markdown, JSON and HTML reports under `output`.
 
     `compact=True` skips thumbnails and writes one-line List entries (fast mode).
+    `owner` maps a path to the owner's "keep" or "discard"; List 1 entries show it.
     """
     output.mkdir(parents=True, exist_ok=True)
     files = [rec for rec in records if not rec.is_dir]
@@ -88,7 +92,7 @@ def write_decision_reports(
     unscanned = [rec for rec in files if rec.list_ == "3"]
     near = [rec for rec in files if rec.evidence.get("near_threshold") and rec.list_ != "2"]
     thumbs: dict[str, str] = {} if compact else _thumbnails(keep, output)
-    _markdown_list(output / "keep_review.md", "List 1 — KEEP / REVIEW", keep, thumbs, compact=compact)
+    _markdown_list(output / "keep_review.md", "List 1 — KEEP / REVIEW", keep, thumbs, compact=compact, owner=owner)
     _markdown_list(
         output / "delete_candidates_over_90.md",
         "List 2 — DELETE_CANDIDATE (> 90%)",
@@ -142,6 +146,10 @@ def write_decision_reports(
             + (" — resume the scan with the endpoint running to classify the unreachable ones." if ai_unreachable else ".")
         )
     counts = {"1": len(keep), "2": len(delete), "3": len(unscanned)}
+    marked = {
+        name: sum(1 for rec in files if (owner or {}).get(rec.path) == decision)
+        for name, decision in (("keep", "keep"), ("not_needed", "discard"))
+    }
     headline = (
         f"{counts['1']} files to rescue or review, {counts['2']} deletion candidates above 90%, "
         f"{counts['3']} unscanned or unreadable."
@@ -157,6 +165,7 @@ def write_decision_reports(
                 "",
                 f"- Source: `{source}`",
                 f"- Rules: {rules_note}",
+                f"- Marked by the owner: {marked['keep']} keep, {marked['not_needed']} not needed",
                 (
                     f"- Driver package folders recognised: {len(packages)} "
                     "(whole folders proposed for deletion, see driver_packages.md)"
@@ -178,6 +187,7 @@ def write_decision_reports(
                 "headline": headline,
                 "counts": counts,
                 "near_threshold": len(near),
+                "owner": marked,
                 "compact": compact,
                 "driver_packages": len(packages),
                 "ai": {"unreachable": ai_unreachable, "invalid": ai_invalid},
@@ -214,6 +224,20 @@ def write_decision_reports(
     (output / "report.html").write_text(html, encoding="utf-8")
 
 
+def rebuild_reports(out: Path | str) -> None:
+    """Write the reports again from the database, with the owner's decisions.
+
+    The source is only read, for the thumbnails; one that is gone just has none.
+    """
+    out = Path(out)
+    with Database(out / "database" / "file_audit.sqlite") as db:
+        records = list(db.iter_files())
+        owner = {path: item["decision"] for path, item in db.owner_decisions().items()}
+        source = db.get_meta("source_root") or ""
+        write_decision_reports(records, out, source=source, rules_note="rules/*.yaml", compact=False, owner=owner)
+        write_inventory(db, out, source=source, status="complete")
+
+
 def _markdown_list(
     path: Path,
     title: str,
@@ -221,6 +245,7 @@ def _markdown_list(
     thumbs: dict[str, str],
     *,
     compact: bool = False,
+    owner: dict[str, str] | None = None,
 ) -> None:
     lines = [f"# {title}", "", f"{len(records)} files.", ""]
     if compact:
@@ -247,6 +272,8 @@ def _markdown_list(
         lines.append(f"- Extraction: {rec.extraction_status}  ")
         lines.append(f"- SHA-256: {rec.sha256 or ''}  ")
         lines.append(f"- Reason: {reason}  ")
+        if owner and rec.path in owner:
+            lines.append(f"- Owner: {'keep' if owner[rec.path] == 'keep' else 'not needed'}  ")
         if rec.dup_of:
             lines.append(f"- Duplicate of: `{rec.dup_of}`  ")
         if rec.path in thumbs:

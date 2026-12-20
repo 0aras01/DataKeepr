@@ -192,6 +192,11 @@ class ScanSession:
         self._source: str | None = None
         self._terminal: dict | None = None
 
+    @property
+    def api_key(self) -> str | None:
+        """The `ui --api-key` key, for model requests the page sends without one. Never sent to the page."""
+        return self._api_key
+
     def start(self, settings: ScanSettings) -> dict:
         with self._lock:
             if self._alive_locked():

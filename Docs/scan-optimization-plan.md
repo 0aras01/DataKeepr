@@ -16,7 +16,7 @@
 
 ## 3. Reports
 - Write `keep_review.md` and `report.html` as a summary with folder totals and a top-N sample when a list has tens of thousands of rows. The full list remains in `files.csv` and the SQLite database.
-- Add `partition-auditor report --out` so reports can be generated after the scan. The scan itself can finish without building the large Markdown and HTML files.
+- Add `partition-auditor report --out` so reports can be generated after the scan. The scan itself can finish without building the large Markdown and HTML files. Done (2026-12-20): `partition-auditor report --out AUDIT` and the "Rebuild reports" button rewrite the report files from the database, including the owner's keep / not needed marks.
 - Add `--reports minimal|full`, with CSV always written and Markdown inventory optional. `files.csv` and the FTS index are enough for lookup when the Markdown inventory is not needed.
 
 ## 4. Database

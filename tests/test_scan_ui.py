@@ -200,7 +200,7 @@ def test_scan_page_stays_on_localhost_and_keeps_the_copy_controls(tmp_path: Path
         assert "scan-pause" in page
         assert "scan-continue" in page
         assert "scan-stop" in page
-        assert "Copy selected" in page
+        assert 'id="export-start"' in page
         assert 'querySelectorAll(".file, .folder")' in page
         assert 'querySelectorAll("input[type=checkbox]")' not in page
         code, payload = _request(server, "GET", "/api/scan")
@@ -232,21 +232,21 @@ def test_every_answer_arrives_even_when_the_body_was_not_needed(tmp_path: Path):
 
 
 def test_other_sites_cannot_drive_the_local_server(tmp_path: Path):
-    """A page on another site must not start a scan (it would get the key) or a copy, even via DNS rebinding."""
+    """A page on another site must not start a scan (it would get the key) or an export, even via DNS rebinding."""
     source, output = _tree(tmp_path)
     calls: list = []
     server = make_server(output, 0, scan_runner=lambda *args, **kwargs: calls.append(args), api_key=SECRET)
     port = server.server_address[1]
     start = _settings(source, output)
-    copy = {"destination": str(tmp_path / "rescue"), "paths": []}
+    export = {"select": "list1", "format": "folder", "destination": str(tmp_path / "rescue")}
     plain = {"Content-Type": "text/plain"}
     rebound = {"Host": f"evil.example:{port}"}
     with _served(server):
         # text/plain is a "simple" request: any site can send it cross-origin without a preflight.
         assert _request(server, "POST", "/api/scan/start", start, headers=plain)[0] == 415
-        assert _request(server, "POST", "/api/copy", copy, headers=plain)[0] == 415
+        assert _request(server, "POST", "/api/export/start", export, headers=plain)[0] == 415
         assert _request(server, "POST", "/api/scan/start", start, headers={"Origin": "https://evil.example"})[0] == 403
-        assert _request(server, "POST", "/api/copy", copy, headers={"Origin": "null"})[0] == 403
+        assert _request(server, "POST", "/api/export/start", export, headers={"Origin": "null"})[0] == 403
         assert _request(server, "POST", "/api/scan/start", start, headers=rebound)[0] == 403
         assert _request(server, "GET", "/api/scan", headers=rebound)[0] == 403
         assert _request(server, "GET", "/api/files", headers=rebound)[0] == 403
@@ -257,6 +257,7 @@ def test_other_sites_cannot_drive_the_local_server(tmp_path: Path):
         assert _request(server, "POST", "/api/scan/start", start, headers=own)[0] == 200
         _wait_terminal(server)
     assert len(calls) == 1
+    assert not (tmp_path / "rescue").exists()
 
 
 def test_bad_settings_do_not_touch_the_source(tmp_path: Path):
@@ -403,14 +404,15 @@ def test_start_reports_finished_progress_errors_and_the_copy_list(tmp_path: Path
         names = {Path(item["path"]).name for item in listing["files"]}
         assert "note.txt" in names
         destination = tmp_path / "rescue"
-        code, copied = _request(
-            server,
-            "POST",
-            "/api/copy",
-            {"destination": str(destination), "paths": [os.path.join(os.path.abspath(source), "note.txt")]},
-        )
+        note = os.path.join(os.path.abspath(source), "note.txt")
+        body = {"select": "paths", "paths": [note], "format": "folder", "destination": str(destination)}
+        code, exported = _request(server, "POST", "/api/export/start", body)
         assert code == 200
-        assert "copied" in copied
+        deadline = time.monotonic() + 30
+        while exported["state"] in {"running", "stopping"} and time.monotonic() < deadline:
+            time.sleep(0.05)
+            exported = _request(server, "GET", "/api/export/status")[1]
+        assert (exported["state"], exported["copied"]) == ("finished", 1)
     with Database(output / "database" / "file_audit.sqlite") as db:
         stored = db.get_file(os.path.join(os.path.abspath(source), "note.txt"))
         assert stored is not None
@@ -614,7 +616,7 @@ def test_query_files_filters_counts_and_pages_in_sql(tmp_path: Path, monkeypatch
     assert whole["groups"] == {"file is older than 2015": 1, "no reason recorded": 1}
     assert set(whole["files"][0]) == {"path", "rel_path", "name", "ext", "size", "verdict", "category", "pool",
                                       "list_", "confidence", "summary", "content_sample", "thumbnail", "group",
-                                      "why", "demoted"}
+                                      "why", "demoted", "owner", "owner_stale"}
     assert names(list="all") == ["setup.exe", "notes.txt", "cache.tmp", "Umowa.PDF", "odd.dat"]
     assert names(list="all", path="łukasz") == ["Umowa.PDF"]  # SQLite's lower() leaves Ł alone
     assert names(list="all", q="UMOWA") == ["Umowa.PDF"]
@@ -687,7 +689,7 @@ def test_page_offers_folder_browse_and_file_paging(tmp_path: Path):
         assert isinstance(page, str)
         assert "Browse" in page
         assert 'id="prev"' in page
-        assert "Copy selected" in page
+        assert 'id="export-start"' in page
         assert "scan-start" in page
         assert 'id="tab-help"' in page
         assert 'id="panel-help"' in page

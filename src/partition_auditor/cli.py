@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
+from pathlib import Path
 
 from .benchmark import format_benchmark, run_benchmark
 from .classifier import LLMUnreachable, config_from_rules, list_models, resolve_api_key
 from .controller import ConsoleLog, ScanDatabaseError, run_scan
+from .export import ExportJob, ExportRequestError, ExportSettings
+from .report import rebuild_reports
 from .safety import OutputInsideSource, ScanSourceError
 from .ui import serve_ui
 
@@ -90,6 +94,7 @@ def main(argv: list[str] | None = None) -> int:
             "partition-auditor list-models",
             "partition-auditor ui --out E:\\audit",
             "partition-auditor benchmark --out E:\\bench",
+            "partition-auditor export --out E:\\audit --to F:\\rescue --select list1",
             "partition-auditor help scan",
         ),
         formatter_class=_FORMAT,
@@ -132,9 +137,9 @@ def main(argv: list[str] | None = None) -> int:
     models.add_argument("--timeout", type=float, default=30, help="Seconds to wait for the model list (default 30)")
     ui = sub.add_parser(
         "ui",
-        help="Local page to run a scan and copy KEEP/REVIEW files. Binds to 127.0.0.1 only.",
+        help="Local page to run a scan, mark files and export them. Binds to 127.0.0.1 only.",
         description=(
-            "Open a page on this computer. It can start a scan and copy files you select. "
+            "Open a page on this computer. It can start a scan, record which files you keep, and export files. "
             "It cannot delete, move, or rename anything on the scanned disk. "
             "The scan options fill the page's scan form each time it opens; options left out keep the values "
             "the page remembers. --api-key stays in this program and is never sent to the page."
@@ -146,7 +151,7 @@ def main(argv: list[str] | None = None) -> int:
         ),
         formatter_class=_FORMAT,
     )
-    ui.add_argument("--out", required=True, help="Audit directory for the database, reports, and copy log")
+    ui.add_argument("--out", required=True, help="Audit directory for the database, reports, and export log")
     ui.add_argument("--port", type=int, default=None, help="Port on 127.0.0.1 (default: the first free one from 8765)")
     ui.add_argument("--source", default=None, help="Drive or directory for the scan form. Never written to.")
     _add_scan_settings(ui)
@@ -173,6 +178,45 @@ def main(argv: list[str] | None = None) -> int:
     modes = bench.add_mutually_exclusive_group()
     modes.add_argument("--fast", action="store_true", help="Inventory and rules only. This is the default.")
     modes.add_argument("--full", action="store_true", help="Include content extraction and full reports.")
+    report = sub.add_parser(
+        "report",
+        help="Write the reports again from the database, with the owner's decisions.",
+        description=(
+            "Read the audit database under --out and rewrite the report files there "
+            "(keep_review.md, files.csv, report.html and the others) with the keep / not needed marks. "
+            "The scanned source is not touched. Do not run it while a scan writes to the same folder."
+        ),
+        epilog=_examples("partition-auditor report --out E:\\audit"),
+        formatter_class=_FORMAT,
+    )
+    report.add_argument("--out", required=True, help="Audit directory that holds database/file_audit.sqlite")
+    export = sub.add_parser(
+        "export",
+        help="Copy the files worth keeping to a folder or a verified 7-Zip archive.",
+        description=(
+            "Copy the chosen files out of the scanned source into a folder, or pack them into a new 7z archive "
+            "that is tested and compared with the audit. The source is only read. --to must not be inside it. "
+            "--select has no default: say which files you want. Exit code 0 when nothing failed, "
+            "1 when some files failed, 2 when the export was refused, 130 after Ctrl+C."
+        ),
+        epilog=_examples(
+            "partition-auditor export --out E:\\audit --to F:\\rescue --select list1",
+            "partition-auditor export --out E:\\audit --to F:\\rescue --select keep --format 7z",
+            "partition-auditor export --out E:\\audit --to F:\\rescue --select list1 --format 7z --volume-size 4g",
+        ),
+        formatter_class=_FORMAT,
+    )
+    export.add_argument("--out", required=True, help="Audit directory that holds database/file_audit.sqlite")
+    export.add_argument("--to", required=True, help="Destination folder, on another disk than the source")
+    export.add_argument(
+        "--select",
+        required=True,
+        choices=("list1", "keep"),
+        help='list1: List 1 without the files marked "not needed", plus the files marked keep. keep: the KEEP verdict plus keep marks.',
+    )
+    export.add_argument("--format", choices=("folder", "7z"), default="folder", help="folder (default) or one 7z archive")
+    export.add_argument("--compression", choices=("fast", "normal", "store"), default="fast", help="7z only (default fast)")
+    export.add_argument("--volume-size", default=None, help="7z only: split into volumes, for example 4g")
     help_cmd = sub.add_parser(
         "help",
         help="Show this help, or help for one command.",
@@ -186,10 +230,10 @@ def main(argv: list[str] | None = None) -> int:
     help_cmd.add_argument(
         "topic",
         nargs="?",
-        choices=("scan", "list-models", "ui", "benchmark", "help"),
+        choices=("scan", "list-models", "ui", "benchmark", "report", "export", "help"),
         help="Command to describe. Omit it to list every command.",
     )
-    commands = {"scan": scan, "list-models": models, "ui": ui, "benchmark": bench, "help": help_cmd}
+    commands = {"scan": scan, "list-models": models, "ui": ui, "benchmark": bench, "report": report, "export": export, "help": help_cmd}
     args = parser.parse_args(argv)
     if args.command == "help":
         (commands[args.topic] if args.topic else parser).print_help()
@@ -198,6 +242,10 @@ def main(argv: list[str] | None = None) -> int:
         return _benchmark(args)
     if args.command == "list-models":
         return _list_models(args)
+    if args.command == "report":
+        return _report(args)
+    if args.command == "export":
+        return _export(args)
     if args.command == "ui":
         try:
             serve_ui(args.out, args.port, preset=_form_preset(args), api_key=args.api_key)
@@ -261,6 +309,58 @@ def _benchmark(args) -> int:
         return 2
     print(format_benchmark(result))
     return 0
+
+
+def _report(args) -> int:
+    if not (Path(args.out) / "database" / "file_audit.sqlite").is_file():
+        print(f"no scan database under {args.out}", file=sys.stderr)
+        return 2
+    rebuild_reports(args.out)
+    print(f"reports rewritten under {args.out}")
+    return 0
+
+
+def _export(args) -> int:
+    job = ExportJob()
+    settings = ExportSettings(
+        select=args.select,
+        format=args.format,
+        destination=args.to,
+        level=args.compression,
+        volume_size=args.volume_size,
+    )
+    try:
+        job.start(args.out, settings)
+    except (ExportRequestError, ValueError, OSError) as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    last = 0.0
+    try:
+        while job.wait(timeout=0.2)["state"] in ("running", "stopping"):
+            if time.monotonic() - last >= 2:
+                last = time.monotonic()
+                status = job.status()
+                print(
+                    f"export: {status['files_done']:,}/{status['files_total']:,} files, "
+                    f"{status['bytes_done'] / 1e9:.1f}/{status['bytes_total'] / 1e9:.1f} GB",
+                    flush=True,
+                )
+    except KeyboardInterrupt:
+        job.stop()
+        job.wait()
+        print("export stopped", file=sys.stderr)
+        return 130
+    status = job.status()
+    if status["state"] == "failed":
+        print(f"export failed: {status['error']}", file=sys.stderr)
+        return 1
+    for failure in status["failures"]:
+        print(f"{failure['rel_path']}: {failure['error']}", file=sys.stderr)
+    if args.format == "7z":
+        print(f"archived {status['copied']}, changed {status['changed']}, failed {status['failed']}: {status['archive']}")
+    else:
+        print(f"copied {status['copied']}, skipped {status['skipped']}, failed {status['failed']}")
+    return 1 if status["failed"] or status["changed"] else 0
 
 
 def _list_models(args) -> int:

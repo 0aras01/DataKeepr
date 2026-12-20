@@ -1,24 +1,36 @@
-"""Local page to run a scan and copy KEEP/REVIEW files. Binds to 127.0.0.1 only.
+"""Local page to run a scan and export the files worth keeping. Binds to 127.0.0.1 only.
 
 The scan uses the same options as ``partition-auditor scan``. Pause holds the
 worker between committed files. Stop records an interrupted scan that can be
 resumed. The page pages long file lists, remembers the last paths, and can browse for a folder.
 Nothing on the scanned disk is written, moved, renamed, or deleted.
-Copying uses copy_keep, which only reads the scanned tree.
+An export runs in the background through export.ExportJob, which only reads the scanned tree.
+An export and a scan never run at the same time.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import re
+import threading
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from .copy_keep import copy_selected
+from .classifier import (
+    LLMUnreachable,
+    UrllibChatClient,
+    check_endpoint,
+    config_from_rules,
+    list_models,
+    resolve_api_key,
+)
 from .db import Database
+from .export import ExportJob, ExportRequestError, ExportSettings, plan_export
+from .report import rebuild_reports
 from .scan_session import ScanRequestError, ScanSession, parse_scan_settings
 
 BIND_HOST = "127.0.0.1"
@@ -108,8 +120,12 @@ img.thumb { max-width: 96px; max-height: 64px; cursor: zoom-in; display: block; 
 .why { color: var(--muted); font-size: 0.82rem; margin-top: 0.15rem; }
 .meter { height: 8px; background: #e6ebf1; border-radius: 999px; overflow: hidden; margin: 0.45rem 0; }
 .meter span { display: block; height: 100%; width: 0; background: var(--accent); }
-#log { white-space: pre-wrap; overflow-wrap: anywhere; background: #f7f9fb; border-radius: 6px; padding: 0.6rem; min-height: 2.4rem; }
-#copy-failures { margin: 0.4rem 0 0; padding-left: 1.2rem; }
+.choices { grid-column: 1 / -1; border: 0; margin: 0; padding: 0; min-width: 0; }
+.choices legend { padding: 0; margin-bottom: 0.25rem; font-size: 0.82rem; color: var(--muted); }
+.choices label { display: inline-flex; flex-direction: row; align-items: center; gap: 0.35rem; margin-right: 1.2rem; font-size: 0.95rem; color: var(--text); }
+.choices input { width: auto; }
+.size-note { color: var(--muted); font-size: 0.85rem; }
+#export-result ul { margin: 0.4rem 0 0; padding-left: 1.2rem; overflow-wrap: anywhere; }
 #browse-list { list-style: none; padding: 0; margin: 0.6rem 0 0; max-height: 50vh; overflow: auto; }
 #browse-list button { width: 100%; text-align: left; margin-bottom: 0.25rem; }
 dialog { border: 1px solid var(--line); border-radius: 8px; max-width: 36rem; width: calc(100% - 2rem); }
@@ -118,6 +134,21 @@ dialog::backdrop { background: rgba(20, 28, 40, 0.35); }
 .empty { color: var(--muted); padding: 1rem; }
 details { margin-top: 0.7rem; }
 summary { cursor: pointer; color: var(--accent); }
+#details { max-width: 60rem; max-height: 90vh; }
+#details h3 { margin: 0.9rem 0 0.3rem; font-size: 1rem; }
+#details dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.15rem 0.8rem; margin: 0; }
+#details dt { color: var(--muted); }
+#details dd { margin: 0; overflow-wrap: anywhere; }
+#details pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #f7f9fb; border-radius: 6px; padding: 0.6rem; max-height: 14rem; overflow: auto; }
+#details .name-link { cursor: pointer; }
+.name.open-details { cursor: pointer; }
+.name.open-details:hover { text-decoration: underline; }
+#rows tr[data-path]:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
+.folder-bar { display: flex; flex-wrap: wrap; gap: 0.6rem; align-items: center; }
+#folders-card button.link { background: transparent; border: 0; padding: 0; color: var(--accent); }
+#folders-card button.link:hover { text-decoration: underline; }
+#folders-view { overflow: auto; max-height: calc(100vh - 15rem); margin-top: 0.6rem; }
+#folder-rows button:not(.link) { padding: 0.1rem 0.45rem; margin-right: 0.25rem; font-size: 0.85rem; }
 </style>
 </head>
 <body>
@@ -126,8 +157,8 @@ summary { cursor: pointer; color: var(--accent); }
   <p class="lede">Reads the scanned disk only. Nothing there is deleted, moved, or renamed.</p>
   <nav class="tabs">
     <button type="button" id="tab-scan" class="tab on" aria-selected="true">Scan</button>
-    <button type="button" id="tab-review" class="tab" aria-selected="false">Review and copy</button>
-    <button type="button" id="tab-help" class="tab" aria-selected="false" title="How the scan, lists, and copy work">Help</button>
+    <button type="button" id="tab-review" class="tab" aria-selected="false">Review and export</button>
+    <button type="button" id="tab-help" class="tab" aria-selected="false" title="How the scan, lists, review, and export work">Help</button>
   </nav>
   <div class="status" aria-live="polite">
     <strong id="scan-state" class="pill idle">idle</strong>
@@ -168,8 +199,8 @@ summary { cursor: pointer; color: var(--accent); }
       <div class="fields">
         <label><span>Disable AI</span><input id="scan-no-ai" type="checkbox"></label>
         <label>Base URL <input id="scan-base-url" value="http://127.0.0.1:8888/v1" spellcheck="false"></label>
-        <label>Model <input id="scan-model" placeholder="qwen3-4b" spellcheck="false"></label>
-        <label>Pass 2 <input id="scan-model-pass2" placeholder="qwen3-8b" spellcheck="false"></label>
+        <label>Model <input id="scan-model" list="model-ids" placeholder="qwen3-4b" spellcheck="false"></label>
+        <label>Pass 2 <input id="scan-model-pass2" list="model-ids" placeholder="qwen3-8b" spellcheck="false"></label>
         <label>API key <input id="scan-api-key" type="password" autocomplete="off"></label>
         <label>Batch <input id="scan-batch-size" type="number" min="1" max="50" value="10"></label>
         <label>Timeout <input id="scan-timeout" type="number" min="1" step="any" value="60"></label>
@@ -177,6 +208,12 @@ summary { cursor: pointer; color: var(--accent); }
         <label title="Pass 2 and the folder pass. Empty = Temperature.">Pass 2 temperature <input id="scan-temperature-pass2" type="number" min="0" max="2" step="any" placeholder="same"></label>
         <label title="Model requests sent at once. 1 = one after another. A remote gateway may take 4.">Parallel requests <input id="scan-parallel-requests" type="number" min="1" max="8" value="1"></label>
       </div>
+      <datalist id="model-ids"></datalist>
+      <div class="row">
+        <button id="scan-load-models" type="button" title="Ask the endpoint which models it serves.">Load models</button>
+        <button id="scan-check" type="button" title="Send the short test request the scan sends at its start. No file data is sent.">Check</button>
+      </div>
+      <p id="model-check" class="message" role="status"></p>
       <p id="ai-note" class="lede" hidden>AI is off. The model settings are ignored.</p>
     </details>
   </div>
@@ -212,6 +249,14 @@ summary { cursor: pointer; color: var(--accent); }
           <option value="DELETE">DELETE</option>
         </select>
       </label>
+      <label>Owner
+        <select id="owner">
+          <option value="">Any</option>
+          <option value="keep">Marked keep</option>
+          <option value="discard">Marked not needed</option>
+          <option value="none">Not marked</option>
+        </select>
+      </label>
       <label>Category <input id="category"></label>
       <label>Pool
         <select id="pool">
@@ -235,22 +280,41 @@ summary { cursor: pointer; color: var(--accent); }
       <button id="apply" type="button">Apply</button>
       <button id="clear-filters" type="button">Clear filters</button>
       <button id="refresh" type="button">Refresh</button>
+      <button id="rebuild-reports" type="button">Rebuild reports</button>
+      <span id="reports-status"></span>
     </div>
+    <div id="owner-counts" class="counts"></div>
     <div id="verdict-counts" class="counts"></div>
     <div id="group-counts" class="counts" title="Why these REVIEW files need a person"></div>
     <div class="row">
       <button id="all" type="button">Select all filtered</button>
       <button id="none" type="button">Clear selection</button>
-      <label>Destination folder
-        <span class="with-btn"><input id="dest" spellcheck="false" placeholder="E:/rescue"><button type="button" class="browse" data-target="dest">Browse</button></span>
-      </label>
-      <button id="copy" class="primary" type="button" title="Copy the selected files. The scanned disk is only read.">Copy selected</button>
+      <button id="mark-keep" type="button" title="Mark the selected files keep (key k on a row)">Mark keep</button>
+      <button id="mark-discard" type="button" title="Mark the selected files not needed (key n on a row)">Mark not needed</button>
+      <button id="mark-clear" type="button" title="Remove the mark from the selected files (key u on a row)">Clear mark</button>
       <span id="count"></span>
       <button type="button" id="prev">Previous</button>
       <span id="page-label"></span>
       <button type="button" id="next">Next</button>
     </div>
-    <p class="lede">Selection stays when you change page or filters. A folder checkbox selects that folder on every page. Identical files already at the destination are skipped.</p>
+    <p id="log" class="message" role="status"></p>
+    <p class="lede">Selection stays when you change page or filters. A folder checkbox selects that folder on every page. To save the selected files, choose “Selected files” under Export below the list.</p>
+  </div>
+  <div class="card" id="folders-card">
+    <div class="folder-bar">
+      <button type="button" id="folders-toggle" title="Show the size of each folder here">Folders</button>
+      <span id="under-crumbs" title="The list shows the files below this folder"></span>
+      <span id="under-total" class="lede"></span>
+    </div>
+    <p id="folder-note" class="message" role="status"></p>
+    <div id="folders-view" hidden>
+      <table>
+        <thead>
+          <tr><th>Folder</th><th>Files</th><th>Size</th><th>KEEP</th><th>REVIEW</th><th>DELETE</th><th>Marks</th><th>Mark the listed files</th></tr>
+        </thead>
+        <tbody id="folder-rows"></tbody>
+      </table>
+    </div>
   </div>
   <div class="table-wrap">
     <table>
@@ -260,6 +324,7 @@ summary { cursor: pointer; color: var(--accent); }
           <th>Preview</th>
           <th><button type="button" data-sort="rel_path">File</button></th>
           <th><button type="button" data-sort="verdict">Verdict</button></th>
+          <th>Owner</th>
           <th><button type="button" data-sort="category">Category</button></th>
           <th><button type="button" data-sort="pool">Pool</button></th>
           <th><button type="button" data-sort="size">Size</button></th>
@@ -270,16 +335,43 @@ summary { cursor: pointer; color: var(--accent); }
     </table>
   </div>
   <div class="card">
-    <h2>Copy progress</h2>
-    <div class="meter" id="copy-meter" hidden><span id="copy-bar"></span></div>
-    <div id="log" aria-live="polite">No copy yet.</div>
-    <ul id="copy-failures"></ul>
+    <h2>Export</h2>
+    <div class="fields">
+      <fieldset id="export-select" class="choices">
+        <legend>Files to export</legend>
+        <label><input type="radio" name="export-select" value="list1">List 1 without “not needed” <span class="size-note" data-export-size="list1"></span></label>
+        <label><input type="radio" name="export-select" value="keep">KEEP only <span class="size-note" data-export-size="keep"></span></label>
+        <label><input type="radio" name="export-select" value="paths">Selected files <span class="size-note" data-export-size="paths"></span></label>
+      </fieldset>
+      <label>Format
+        <select id="export-format"><option value="folder" selected>Folder</option><option value="7z">7z archive</option></select>
+      </label>
+      <label>Destination folder
+        <span class="with-btn"><input id="dest" spellcheck="false" placeholder="E:/rescue"><button type="button" class="browse" data-target="dest">Browse</button></span>
+      </label>
+      <label title="7z only. Photos and videos barely compress; fast is several times quicker than normal.">Compression
+        <select id="export-level" disabled><option value="fast" selected>fast</option><option value="normal">normal</option><option value="store">store</option></select>
+      </label>
+      <label title="7z only. Empty: one archive file. 4g fits a FAT32 stick.">Split into
+        <input id="export-volume" spellcheck="false" placeholder="e.g. 4g" disabled>
+      </label>
+    </div>
+    <div class="row">
+      <button id="export-start" class="primary" type="button" disabled title="Export in the background. The scanned disk is only read.">Start export</button>
+      <button id="export-stop" class="danger" type="button" disabled title="A folder export ends after the file in progress and resumes when started again. A stopped archive is deleted.">Stop</button>
+    </div>
+    <div class="meter" id="export-bar" role="progressbar" aria-label="Export progress" aria-valuemin="0" aria-valuemax="100" hidden><span></span></div>
+    <p id="export-progress" class="message"></p>
+    <p id="export-current" class="pathline"></p>
+    <p id="export-message" class="message" role="status"></p>
+    <div id="export-result" aria-live="polite"></div>
+    <p class="lede">The export keeps running when this page is closed. A folder export skips files already identical at the destination; a 7z export writes a new archive and tests it.</p>
   </div>
 </section>
 <section id="panel-help" class="help" hidden>
   <div class="card">
     <h2>Help</h2>
-    <p>This page listens only on this computer. It can start a scan and copy files you select. It cannot delete, move, or rename anything on the scanned disk.</p>
+    <p>This page listens only on this computer. It can start a scan, record which files you want to keep, and export files to another disk. It cannot delete, move, or rename anything on the scanned disk.</p>
     <h3>Scan</h3>
     <ul>
       <li><strong>Source</strong> is the drive or folder to audit. It is only read.</li>
@@ -289,7 +381,7 @@ summary { cursor: pointer; color: var(--accent); }
       <li><strong>Start</strong> begins the scan. <strong>Pause</strong> holds after the current file is saved. <strong>Continue</strong> goes on from the next file. <strong>Stop</strong> ends it the way Ctrl+C does: what was already written stays consistent, and a later scan can resume.</li>
     </ul>
     <h3>Model</h3>
-    <p>These are the extra settings from <code>partition-auditor scan</code>. Disable AI skips the model; rules still run, and files that need a person stay for review. Pass 1 is the bulk model. Pass 2 is only for files that are still uncertain. Leave a model field empty to use the default from the rules file. Temperature is sent with every model request; empty means 0, and some models accept only 1. The API key is not shown in the scan status.</p>
+    <p>These are the extra settings from <code>partition-auditor scan</code>. Disable AI skips the model; rules still run, and files that need a person stay for review. Pass 1 is the bulk model. Pass 2 is only for files that are still uncertain. Leave a model field empty to use the default from the rules file. Temperature is sent with every model request; empty means 0, and some models accept only 1. The API key is not shown in the scan status. Load models asks the endpoint which models it serves; Check sends each model the short test request the scan sends at its start. While a scan runs the page shows an estimate of the time left, and the browser tab title shows the progress.</p>
     <p>Options given to <code>partition-auditor ui</code> on the command line fill this form each time the page opens; the others keep the values the page remembers. An API key given there stays in the program: leave the field empty to use it.</p>
     <h3>Lists</h3>
     <ul>
@@ -299,11 +391,16 @@ summary { cursor: pointer; color: var(--accent); }
       <li><strong>Register 3</strong> — files that could not be read or classified.</li>
     </ul>
     <p>A model DELETE is only a proposal until the decision step. Formats the scan does not open, including doc, xls, ppt, pst, 7z and rar, stay REVIEW and are never deletion candidates.</p>
-    <h3>Review and copy</h3>
-    <p>Under the verdict counts, REVIEW files are grouped by why they need a person, for example a safety rule that blocked a delete proposal or a model that was unsure. Click a group to show only it; Select all filtered then selects the whole group. Each row ends with the reasons the scan recorded. A REVIEW that a safety rule moved off List 2 shows no percentage: that number belonged to the blocked delete proposal.</p>
-    <p>Changing page or filters does not clear the selection. A folder checkbox selects that folder on every page. Select all filtered selects every match, not only this page. The destination must not be inside the scanned partition. Copy keeps the relative path and timestamps and checks each file with SHA-256. Run it again to skip files that are already identical. Failures are listed on this page and in <code>copy_log.csv</code> under the output folder.</p>
+    <h3>Review and export</h3>
+    <p>Under the verdict counts, REVIEW files are grouped by why they need a person, for example a safety rule that blocked a delete proposal or a model that was unsure. Click a group to show only it; Select all filtered then selects the whole group. Each row ends with the reasons the scan recorded. A REVIEW that a safety rule moved off List 2 shows no percentage: that number belonged to the blocked delete proposal. A size is shown next to every count.</p>
+    <p>Changing page or filters does not clear the selection. A folder checkbox selects that folder on every page. Select all filtered selects every match, not only this page.</p>
+    <p>Marks are your own decision per file: keep or not needed. Mark keep, Mark not needed and Clear mark act on the selected files; the Owner filter shows the marked or the unmarked files. The chips read "Marked keep N · not needed M · REVIEW not marked K"; the last one counts the REVIEW files nobody has marked yet. Marks are stored in the audit database and kept when the folder is scanned again; a file that changed since you marked it shows "(file changed)". A mark does not change the verdict.</p>
+    <p>Keys: with a row focused, <kbd>k</kbd> marks keep, <kbd>n</kbd> marks not needed, <kbd>u</kbd> clears the mark, <kbd>j</kbd> or the down arrow moves to the next row, the up arrow to the previous one, Space selects or unselects the row, Enter opens the details. Click a file name to open the details too: every field of the file's record, its mark, and a button that copies the path.</p>
+    <p>Folders shows the folders below the current one with their number of files and size under the current filters. Click a folder to go into it; the breadcrumbs lead back. At most the 1,000 largest folders are listed. Keep, Not needed and Clear on a folder row mark the listed files below it; the page asks first, and an earlier mark on those files is replaced.</p>
+    <p>Export copies files to another disk; nothing is preselected. Choose the files: List 1 without “not needed” (List 1 minus the files marked not needed, plus the files marked keep), KEEP only (the KEEP verdict plus the files marked keep, minus those marked not needed), or the files you selected. Then choose a destination, and Start export. The destination must not be inside the scanned partition and its drive needs enough free space. An export is refused while a scan runs, and a scan while an export runs. Stop ends the export; it keeps running when this page is closed.</p>
+    <p>Format Folder keeps the relative path and timestamps and checks each file with SHA-256. Run it again to skip files that are already identical. <code>_partition_auditor_export.csv</code> at the destination lists every file with its status; <code>copy_log.csv</code> under the output folder logs the copies. Stop ends after the file in progress. Format 7z writes one new archive <code>partition-audit-YYYYMMDD-HHMMSS.7z</code> at the destination (compression fast, normal or store; Split into, for example 4g, makes volumes), tests it with 7-Zip and compares its listing with the audit: a missing file is failed, a file of another size changed since the scan. The manifest is inside the archive and <code>partition-audit-YYYYMMDD-HHMMSS.csv</code> next to it lists the status of each file. Stop deletes the unfinished archive. There is no password, and 7-Zip never writes to the scanned disk. The same from the command line: <code>partition-auditor export --out AUDIT --to DEST --select list1|keep</code>.</p>
     <h3>Reports</h3>
-    <p>Under the output folder: <code>database/file_audit.sqlite</code>, <code>keep_review.md</code>, <code>delete_candidates_over_90.md</code>, <code>unscanned_and_errors.md</code>, <code>files.csv</code>, <code>report.html</code> and <code>logs/scan.log</code>.</p>
+    <p>Under the output folder: <code>database/file_audit.sqlite</code>, <code>keep_review.md</code>, <code>delete_candidates_over_90.md</code>, <code>unscanned_and_errors.md</code>, <code>files.csv</code>, <code>report.html</code> and <code>logs/scan.log</code>. Rebuild reports (or <code>partition-auditor report --out AUDIT</code>) rewrites them from the database with your marks: an <code>owner_decision</code> column in <code>files.csv</code>, "Owner: keep" or "Owner: not needed" in <code>keep_review.md</code>, and "Marked by the owner" in <code>report.md</code>. It is refused while a scan runs.</p>
   </div>
 </section>
 </main>
@@ -324,6 +421,17 @@ summary { cursor: pointer; color: var(--accent); }
   <form method="dialog">
     <img id="lightbox-img" alt="">
     <div class="row"><button value="close">Close</button></div>
+  </form>
+</dialog>
+<dialog id="details">
+  <div id="details-title" class="name"></div>
+  <div id="details-body"></div>
+  <h3>Owner</h3>
+  <div id="details-owner"></div>
+  <div id="details-owner-actions"></div>
+  <form method="dialog" class="row">
+    <button type="button" id="details-copy">Copy path</button>
+    <button value="close">Close</button>
   </form>
 </dialog>
 <script>
@@ -376,7 +484,7 @@ function formatElapsed(sec) {
 }
 function params() {
   const q = new URLSearchParams();
-  ["list","verdict","category","pool","path","ext","q"].forEach(id => {
+  ["list","verdict","owner","category","pool","path","ext","q"].forEach(id => {
     const el = document.getElementById(id);
     if (el && el.value) q.set(id, el.value);
   });
@@ -390,6 +498,7 @@ function params() {
     q.set(id, String(Math.round(n * unit)));
   });
   if (groupFilter) q.set("group", groupFilter);
+  if (underFolder) q.set("under", underFolder);
   return q;
 }
 function remember() {
@@ -397,6 +506,8 @@ function remember() {
     source: document.getElementById("scan-source").value,
     dest: document.getElementById("dest").value,
     list: document.getElementById("list").value,
+    owner: document.getElementById("owner").value,
+    under: underFolder,
     sha256: document.getElementById("scan-sha256").value,
     resume: document.getElementById("scan-resume").checked,
     noAi: document.getElementById("scan-no-ai").checked,
@@ -409,6 +520,9 @@ function remember() {
     temperaturePass2: document.getElementById("scan-temperature-pass2").value,
     parallelRequests: document.getElementById("scan-parallel-requests").value
   };
+  data.exportFormat = document.getElementById("export-format").value;
+  data.exportLevel = document.getElementById("export-level").value;
+  data.exportVolume = document.getElementById("export-volume").value;
   try { localStorage.setItem(STORE, JSON.stringify(data)); } catch (err) {}
 }
 function restoreLocal() {
@@ -417,6 +531,8 @@ function restoreLocal() {
   if (data.source) document.getElementById("scan-source").value = data.source;
   if (data.dest) document.getElementById("dest").value = data.dest;
   if (data.list) document.getElementById("list").value = data.list;
+  if (data.owner) document.getElementById("owner").value = data.owner;
+  if (typeof data.under === "string") underFolder = data.under;
   if (data.sha256) document.getElementById("scan-sha256").value = data.sha256;
   if (typeof data.resume === "boolean") document.getElementById("scan-resume").checked = data.resume;
   if (typeof data.noAi === "boolean") document.getElementById("scan-no-ai").checked = data.noAi;
@@ -428,6 +544,9 @@ function restoreLocal() {
   if (typeof data.temperature === "string") document.getElementById("scan-temperature").value = data.temperature;
   if (typeof data.temperaturePass2 === "string") document.getElementById("scan-temperature-pass2").value = data.temperaturePass2;
   if (data.parallelRequests) document.getElementById("scan-parallel-requests").value = data.parallelRequests;
+  if (data.exportFormat) document.getElementById("export-format").value = data.exportFormat;
+  if (data.exportLevel) document.getElementById("export-level").value = data.exportLevel;
+  if (typeof data.exportVolume === "string") document.getElementById("export-volume").value = data.exportVolume;
 }
 function showTab(name) {
   ["scan", "review", "help"].forEach(id => {
@@ -437,15 +556,19 @@ function showTab(name) {
     tab.setAttribute("aria-selected", name === id ? "true" : "false");
   });
 }
-function labelLists(lists) {
+function fileCount(n) {
+  const count = Number(n) || 0;
+  return count.toLocaleString() + (count === 1 ? " file" : " files");
+}
+function labelLists(lists, sizes) {
   if (!lists) return;
   Array.from(document.getElementById("list").options).forEach(opt => {
     const base = listNames[opt.value] || opt.value;
     const n = lists[opt.value];
-    opt.textContent = n == null ? base : base + " (" + Number(n).toLocaleString() + ")";
+    opt.textContent = n == null ? base : base + " · " + fileCount(n) + " · " + formatSize((sizes || {})[opt.value]);
   });
 }
-function renderCounts(counts) {
+function renderCounts(counts, sizes) {
   const host = document.getElementById("verdict-counts");
   host.innerHTML = "";
   const active = document.getElementById("verdict").value;
@@ -453,7 +576,7 @@ function renderCounts(counts) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "chip " + (key || "unset").toLowerCase();
-    btn.textContent = (key || "Unset") + " " + Number(counts[key]).toLocaleString();
+    btn.textContent = (key || "Unset") + " " + Number(counts[key]).toLocaleString() + " · " + formatSize((sizes || {})[key]);
     if (key && key === active) btn.classList.add("on");
     btn.addEventListener("click", () => {
       groupFilter = "";
@@ -471,7 +594,7 @@ function renderCounts(counts) {
     host.appendChild(btn);
   });
 }
-function renderGroups(groups) {
+function renderGroups(groups, sizes) {
   // REVIEW files grouped by why they need a person; a chosen group narrows the list,
   // so "Select all filtered" then selects that whole group.
   const host = document.getElementById("group-counts");
@@ -480,7 +603,7 @@ function renderGroups(groups) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "chip group" + (key === groupFilter ? " on" : "");
-    btn.textContent = key + " " + Number(groups[key]).toLocaleString();
+    btn.textContent = key + " " + Number(groups[key]).toLocaleString() + " · " + formatSize((sizes || {})[key]);
     btn.title = key === groupFilter ? "Show every group again" : "Show only this group";
     btn.addEventListener("click", () => { groupFilter = key === groupFilter ? "" : key; load(true); });
     host.appendChild(btn);
@@ -497,6 +620,7 @@ function updateCount() {
   document.getElementById("page-label").textContent = total ? ("Page " + (page + 1) + " of " + pages) : "";
   document.getElementById("prev").disabled = page <= 0;
   document.getElementById("next").disabled = !total || (page + 1) * PAGE >= total;
+  exportReady();
 }
 function render() {
   const body = document.getElementById("rows");
@@ -504,7 +628,7 @@ function render() {
   if (!files.length) {
     const tr = document.createElement("tr");
     const td = document.createElement("td");
-    td.colSpan = 8;
+    td.colSpan = 9;
     td.className = "empty";
     td.textContent = emptyMessage;
     tr.appendChild(td);
@@ -532,13 +656,15 @@ function render() {
       box.addEventListener("change", () => setFolderSelected(folder, box.checked));
       cell.appendChild(box);
       const label = document.createElement("td");
-      label.colSpan = 7;
+      label.colSpan = 8;
       label.textContent = folder || "(top)";
       head.appendChild(cell);
       head.appendChild(label);
       body.appendChild(head);
     }
     const tr = document.createElement("tr");
+    tr.tabIndex = 0;
+    tr.dataset.path = file.path;
     const pick = document.createElement("td");
     const fileBox = document.createElement("input");
     fileBox.type = "checkbox";
@@ -575,6 +701,8 @@ function render() {
     const name = document.createElement("div");
     name.className = "name";
     name.textContent = file.name || file.rel_path || "";
+    name.classList.add("open-details");
+    name.addEventListener("click", () => openDetails(file.path));
     const where = document.createElement("div");
     where.className = "folder-name";
     where.textContent = folder;
@@ -593,6 +721,8 @@ function render() {
       badge.textContent = text;
       verdict.appendChild(badge);
     }
+    const ownerCell = document.createElement("td");
+    ownerCell.textContent = ownerText(file);
     const category = document.createElement("td");
     category.textContent = file.category || "";
     const pool = document.createElement("td");
@@ -613,11 +743,111 @@ function render() {
       why.textContent = "Why: " + file.why;
       summary.appendChild(why);
     }
-    [pick, preview, pathCell, verdict, category, pool, size, summary].forEach(cell => tr.appendChild(cell));
+    [pick, preview, pathCell, verdict, ownerCell, category, pool, size, summary].forEach(cell => tr.appendChild(cell));
     body.appendChild(tr);
   });
   updateCount();
 }
+const OWNER_WORDS = {keep: "keep", discard: "not needed"};
+function ownerText(file) {
+  if (!file.owner) return "";
+  return (OWNER_WORDS[file.owner] || file.owner) + (file.owner_stale ? " (file changed)" : "");
+}
+function renderOwnerCounts(counts) {
+  const host = document.getElementById("owner-counts");
+  host.innerHTML = "";
+  if (!counts) return;
+  const owner = document.getElementById("owner");
+  const verdict = document.getElementById("verdict");
+  [["keep", "Marked keep " + Number(counts.keep || 0).toLocaleString()],
+   ["discard", "not needed " + Number(counts.discard || 0).toLocaleString()],
+   ["none", "REVIEW not marked " + Number(counts.review_unmarked || 0).toLocaleString()]].forEach(([key, text]) => {
+    // "none" also filters the verdict: the REVIEW files nobody has marked yet are the work left.
+    const on = owner.value === key && (key !== "none" || verdict.value === "REVIEW");
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "chip group" + (on ? " on" : "");
+    btn.textContent = text;
+    btn.title = on ? "Show every file again" : "Show only these files";
+    btn.addEventListener("click", () => {
+      owner.value = on ? "" : key;
+      if (key === "none") verdict.value = on ? "" : "REVIEW";
+      remember();
+      load(true);
+    });
+    host.appendChild(btn);
+  });
+}
+async function markPaths(paths, decision) {
+  if (!paths.length) return false;
+  let response;
+  try {
+    response = await fetch("/api/decide", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({paths: paths, decision: decision})
+    });
+  } catch (err) {
+    document.getElementById("log").textContent = "Could not save the mark.";
+    return false;
+  }
+  if (!response.ok) {
+    document.getElementById("log").textContent = "Could not save the mark.";
+    return false;
+  }
+  document.getElementById("log").textContent = "";
+  await load(false);
+  loadExportSummary();
+  return true;
+}
+function focusRow(path) {
+  const row = Array.from(document.querySelectorAll("#rows tr[data-path]")).find(item => item.dataset.path === path);
+  if (row) row.focus();
+}
+function markSelected(decision) {
+  return markPaths(Array.from(selected.keys()), decision);
+}
+function fillOwnerActions(path) {
+  const host = document.getElementById("details-owner-actions");
+  host.innerHTML = "";
+  [["Mark keep", "keep"], ["Mark not needed", "discard"], ["Clear mark", null]].forEach(([text, decision]) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = text;
+    btn.addEventListener("click", async () => {
+      if (await markPaths([path], decision)) openDetails(path);
+    });
+    host.appendChild(btn);
+  });
+}
+document.getElementById("mark-keep").addEventListener("click", () => markSelected("keep"));
+document.getElementById("mark-discard").addEventListener("click", () => markSelected("discard"));
+document.getElementById("mark-clear").addEventListener("click", () => markSelected(null));
+document.addEventListener("keydown", async ev => {
+  if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+  const row = ev.target && ev.target.closest ? ev.target.closest("#rows tr[data-path]") : null;
+  if (!row) return;
+  const tag = ev.target.tagName;
+  if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA" || tag === "BUTTON") return;
+  const path = row.dataset.path;
+  const marks = {k: "keep", n: "discard", u: null};
+  if (Object.prototype.hasOwnProperty.call(marks, ev.key)) {
+    ev.preventDefault();
+    if (await markPaths([path], marks[ev.key])) focusRow(path);
+  } else if (ev.key === "j" || ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+    ev.preventDefault();
+    const rows = Array.from(document.querySelectorAll("#rows tr[data-path]"));
+    const next = rows[rows.indexOf(row) + (ev.key === "ArrowUp" ? -1 : 1)];
+    if (next) next.focus();
+  } else if (ev.key === " ") {
+    ev.preventDefault();
+    const box = row.querySelector("input.file");
+    if (box) box.click();
+  } else if (ev.key === "Enter") {
+    ev.preventDefault();
+    openDetails(path);
+  }
+});
 async function setFolderSelected(folder, on) {
   const gen = (folderGen.get(folder) || 0) + 1;
   folderGen.set(folder, gen);
@@ -674,20 +904,22 @@ async function load(reset) {
   if (payload.no_scan) emptyMessage = "No scan in this folder yet. Start one on the Scan tab, or open the output folder of an earlier scan.";
   else if (!total && !(payload.lists && payload.lists.all)) emptyMessage = "No files yet. Start a scan, then review them here.";
   else if (!total) emptyMessage = "No files match these filters.";
-  labelLists(payload.lists);
-  renderCounts(payload.counts);
-  renderGroups(payload.groups);
+  labelLists(payload.lists, payload.list_sizes);
+  renderOwnerCounts(payload.owner_counts);
+  renderCounts(payload.counts, payload.count_sizes);
+  renderGroups(payload.groups, payload.group_sizes);
+  showFolderBar(payload);
   render();
 }
 document.getElementById("apply").addEventListener("click", () => { remember(); load(true); });
 document.getElementById("refresh").addEventListener("click", () => load(false));
 document.getElementById("clear-filters").addEventListener("click", () => {
-  ["verdict","category","pool","path","ext","min","max","q"].forEach(id => { document.getElementById(id).value = ""; });
+  ["verdict","owner","category","pool","path","ext","min","max","q"].forEach(id => { document.getElementById(id).value = ""; });
   groupFilter = "";
   load(true);
 });
-["list","verdict","pool"].forEach(id => {
-  document.getElementById(id).addEventListener("change", () => { if (id !== "pool") groupFilter = ""; load(true); });
+["list","verdict","owner","pool"].forEach(id => {
+  document.getElementById(id).addEventListener("change", () => { if (id !== "pool") groupFilter = ""; if (id === "owner") remember(); load(true); });
 });
 ["category","path","ext","min","max","q"].forEach(id => {
   document.getElementById(id).addEventListener("keydown", ev => {
@@ -728,66 +960,370 @@ document.getElementById("none").addEventListener("click", () => {
   fullFolders.clear();
   updateCount();
 });
-document.getElementById("copy").addEventListener("click", async () => {
-  const paths = Array.from(selected.keys());
+// The export card. Nothing is chosen for the owner: no option is checked when the page opens,
+// and the choice is never remembered.
+let exportSeen = "idle";
+let exportFormatSeen = "";
+let exportSizes = null;
+let exportSample = null;
+let exportTimer = 0;
+function exportBusy() {
+  return exportSeen === "running" || exportSeen === "stopping";
+}
+function exportChoice() {
+  const picked = document.querySelector('input[name="export-select"]:checked');
+  return picked ? picked.value : "";
+}
+function filesAndSize(count, bytes) {
+  const n = Number(count) || 0;
+  return n.toLocaleString() + (n === 1 ? " file · " : " files · ") + formatSize(bytes);
+}
+function exportReady() {
+  const busy = exportBusy();
+  let bytes = 0;
+  selected.forEach(size => { bytes += Number(size) || 0; });
+  const sizes = Object.assign({}, exportSizes, {paths: {files: selected.size, bytes: bytes}});
+  document.querySelectorAll("[data-export-size]").forEach(el => {
+    const item = sizes[el.dataset.exportSize];
+    el.textContent = item ? "· " + filesAndSize(item.files, item.bytes) : "";
+  });
+  document.querySelectorAll('input[name="export-select"]').forEach(box => { box.disabled = busy; });
+  const archive = document.getElementById("export-format").value === "7z";
+  document.getElementById("export-format").disabled = busy;
+  document.getElementById("dest").disabled = busy;
+  document.getElementById("export-level").disabled = busy || !archive;
+  document.getElementById("export-volume").disabled = busy || !archive;
+  const browse = document.querySelector('.browse[data-target="dest"]');
+  if (browse) browse.disabled = busy;
+  const choice = exportChoice();
+  const ready = choice && document.getElementById("dest").value.trim() && (choice !== "paths" || selected.size > 0);
+  document.getElementById("export-start").disabled = busy || !ready;
+  document.getElementById("export-stop").disabled = exportSeen !== "running";
+}
+async function loadExportSummary() {
+  try {
+    const response = await fetch("/api/export/summary");
+    exportSizes = response.ok ? await response.json() : null;
+  } catch (err) {
+    exportSizes = null;
+  }
+  exportReady();
+}
+function sizePair(done, total) {
+  // "1.2/48.0 GB": both numbers in the unit of the total.
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let scale = 1;
+  let index = 0;
+  while (total / scale >= 1024 && index < units.length - 1) { scale *= 1024; index += 1; }
+  const digits = index ? 1 : 0;
+  return (done / scale).toFixed(digits) + "/" + (total / scale).toFixed(digits) + " " + units[index];
+}
+function exportEta(sec) {
+  if (sec < 60) return "ETA " + Math.max(1, Math.round(sec)) + " s";
+  const minutes = Math.round(sec / 60);
+  return "ETA " + (minutes < 60 ? minutes + " min" : Math.floor(minutes / 60) + " h " + (minutes % 60) + " min");
+}
+function renderExport(status) {
+  const state = status.state || "idle";
+  exportSeen = state;
+  exportFormatSeen = status.format || "";
+  const filesDone = Number(status.files_done) || 0;
+  const filesTotal = Number(status.files_total) || 0;
+  const bytesDone = Number(status.bytes_done) || 0;
+  const bytesTotal = Number(status.bytes_total) || 0;
+  let eta = "";
+  if (state === "running") {
+    // The byte rate this page has seen since the export started or the page opened.
+    const now = Date.now();
+    if (!exportSample) exportSample = {t: now, bytes: bytesDone};
+    const seconds = (now - exportSample.t) / 1000;
+    const rate = seconds >= 3 ? (bytesDone - exportSample.bytes) / seconds : 0;
+    if (rate > 0 && bytesTotal > bytesDone) eta = exportEta((bytesTotal - bytesDone) / rate);
+  } else {
+    exportSample = null;
+  }
+  const share = bytesTotal > 0 ? bytesDone / bytesTotal : (filesTotal > 0 ? filesDone / filesTotal : (state === "finished" ? 1 : 0));
+  const pct = Math.round(100 * Math.max(0, Math.min(1, share)));
+  const bar = document.getElementById("export-bar");
+  bar.hidden = state === "idle";
+  bar.firstElementChild.style.width = pct + "%";
+  bar.setAttribute("aria-valuenow", String(pct));
+  const parts = [];
+  if (state !== "idle") parts.push(filesDone.toLocaleString() + "/" + filesTotal.toLocaleString() + " files", sizePair(bytesDone, bytesTotal));
+  if (eta) parts.push(eta);
+  if (state === "stopping") parts.push("stopping");
+  setText("export-progress", parts.join(" · "));
+  setText("export-current", exportBusy() && status.current ? "Now: " + status.current : "");
+  renderExportResult(status);
+  exportReady();
+}
+function renderExportResult(status) {
+  // textContent only: file names and errors come from the scanned disk.
+  const host = document.getElementById("export-result");
+  const state = status.state || "idle";
+  const failures = status.failures || [];
+  const key = JSON.stringify([state, status.format, status.copied, status.skipped, status.failed, status.changed, status.archive, status.error, failures.length]);
+  if (host.dataset.key === key) return;
+  host.dataset.key = key;
+  host.textContent = "";
+  const line = text => {
+    const p = document.createElement("p");
+    p.className = "message";
+    p.textContent = text;
+    host.appendChild(p);
+  };
+  const ended = state === "finished" || state === "stopped" || state === "failed";
+  const archive = status.format === "7z";
+  if (ended || (state !== "idle" && !archive)) {
+    const count = (word, n) => word + " " + (Number(n) || 0).toLocaleString();
+    const counts = archive
+      ? [count("archived", status.copied), count("changed", status.changed), count("failed", status.failed)]
+      : [count("copied", status.copied), count("skipped", status.skipped), count("failed", status.failed)];
+    line(({finished: "Finished: ", stopped: "Stopped: ", failed: "Failed: "}[state] || "") + counts.join(" · "));
+  }
+  const where = archive ? status.archive : status.destination;
+  if (ended && where) line((archive ? "Archive: " : "Folder: ") + where);
+  if (status.error) line(status.error);
+  if (failures.length) {
+    const list = document.createElement("ul");
+    failures.forEach(item => {
+      const li = document.createElement("li");
+      li.textContent = (item.rel_path || "") + (item.error ? " — " + item.error : "");
+      list.appendChild(li);
+    });
+    host.appendChild(list);
+    if ((Number(status.failed) || 0) + (Number(status.changed) || 0) > failures.length) {
+      line("Only the first " + failures.length + " are listed; the CSV at the destination lists every file.");
+    }
+  }
+}
+async function refreshExport() {
+  // Every second while an export runs, and once when the page opens: an export outlives the page.
+  clearTimeout(exportTimer);
+  try {
+    const response = await fetch("/api/export/status");
+    if (response.ok) renderExport(await response.json());
+  } catch (err) {
+    setText("export-progress", "Lost contact with the local page.");
+  }
+  if (exportBusy()) exportTimer = setTimeout(refreshExport, 1000);
+}
+document.getElementById("export-start").addEventListener("click", async () => {
+  const choice = exportChoice();
   const destination = document.getElementById("dest").value.trim();
-  const log = document.getElementById("log");
-  const meter = document.getElementById("copy-meter");
-  const bar = document.getElementById("copy-bar");
-  const fails = document.getElementById("copy-failures");
-  if (!paths.length) { log.textContent = "Select at least one file."; return; }
-  if (!destination) {
-    log.textContent = "Choose a destination folder that is not on the scanned disk.";
-    document.getElementById("dest").focus();
+  if (!choice || !destination) return;
+  const format = document.getElementById("export-format").value;
+  const body = {select: choice, format: format, destination: destination};
+  if (choice === "paths") body.paths = Array.from(selected.keys());
+  if (format === "7z") {
+    body.level = document.getElementById("export-level").value;
+    body.volume_size = document.getElementById("export-volume").value.trim() || null;
+  }
+  remember();
+  document.getElementById("export-start").disabled = true;
+  setText("export-message", "Checking the files and the free space...");
+  let response;
+  try {
+    response = await fetch("/api/export/start", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+  } catch (err) {
+    setText("export-message", "The page could not reach the local server.");
+    exportReady();
     return;
   }
-  if (paths.length >= 50 && !window.confirm("Copy " + paths.length + " files to " + destination + "?")) return;
-  remember();
-  const button = document.getElementById("copy");
-  button.disabled = true;
-  fails.innerHTML = "";
-  meter.hidden = false;
-  bar.style.width = "0%";
-  log.textContent = "Starting " + paths.length + " file(s)...";
-  let failures = 0;
+  if (!response.ok) {
+    let text = "";
+    try { text = await response.text(); } catch (err) { text = ""; }
+    setText("export-message", text || "The export did not start (" + response.status + ").");
+    exportReady();
+    if (response.status === 409) refreshExport();  // an export started from another tab shows up here
+    return;
+  }
+  setText("export-message", "");
+  exportSample = null;
+  renderExport(await response.json());
+  refreshExport();
+});
+document.getElementById("export-stop").addEventListener("click", async () => {
+  const question = exportFormatSeen === "7z"
+    ? "Stop the export? The unfinished archive is deleted."
+    : "Stop the export after the file in progress? Starting it again skips the files already copied.";
+  if (!window.confirm(question)) return;
+  document.getElementById("export-stop").disabled = true;
   try {
-    const response = await fetch("/api/copy", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({destination, paths})});
-    if (!response.ok || !response.body) { log.textContent = "Copy failed to start."; return; }
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let pending = "";
-    while (true) {
-      const chunk = await reader.read();
-      if (chunk.done) break;
-      pending += decoder.decode(chunk.value, {stream: true});
-      const lines = pending.split(String.fromCharCode(10));
-      pending = lines.pop();
-      lines.forEach(line => {
-        if (!line.trim()) return;
-        let row;
-        try { row = JSON.parse(line); } catch (err) { return; }
-        if (row.finished) {
-          log.textContent = row.error ? row.error : "Copied " + (row.copied || 0) + ", skipped " + (row.skipped || 0) + ", failed " + (row.failed || 0) + ".";
-          bar.style.width = "100%";
-          return;
-        }
-        const name = row.rel_path || row.path || "";
-        log.textContent = (row.done || 0) + "/" + (row.total || 0) + " " + (row.status || "") + " — " + name;
-        if (row.total) bar.style.width = Math.round(100 * row.done / row.total) + "%";
-        if (row.status === "failed" && failures < 20) {
-          failures += 1;
-          const li = document.createElement("li");
-          li.textContent = name + (row.error ? " — " + row.error : "");
-          fails.appendChild(li);
-        }
-      });
+    const response = await fetch("/api/export/stop", {method: "POST", headers: {"Content-Type": "application/json"}, body: "{}"});
+    if (response.ok) renderExport(await response.json());
+  } catch (err) {
+    setText("export-message", "The page could not reach the local server.");
+  }
+  refreshExport();
+});
+document.querySelectorAll('input[name="export-select"]').forEach(box => box.addEventListener("change", exportReady));
+document.getElementById("export-format").addEventListener("change", () => { exportReady(); remember(); });
+document.getElementById("export-level").addEventListener("change", remember);
+document.getElementById("export-volume").addEventListener("change", remember);
+document.getElementById("dest").addEventListener("input", exportReady);
+document.getElementById("browse").addEventListener("close", exportReady);
+refreshExport();
+loadExportSummary();
+
+document.getElementById("rebuild-reports").addEventListener("click", async (ev) => {
+  const status = document.getElementById("reports-status");
+  ev.target.disabled = true;
+  status.textContent = "Rebuilding...";
+  try {
+    const response = await fetch("/api/reports", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: "{}",
+    });
+    if (response.ok) {
+      status.textContent = "Reports rewritten with your marks.";
+    } else {
+      let message = "";
+      try { message = (await response.json()).error || ""; } catch (err) { message = ""; }
+      status.textContent = message || "The reports were not rebuilt (" + response.status + ").";
     }
   } catch (err) {
-    log.textContent = "The copy stopped before it finished.";
+    status.textContent = "The reports were not rebuilt.";
+  } finally {
+    ev.target.disabled = false;
+  }
+});
+
+// Folder view. underFolder is the folder both views show: the file table lists every file below it, and the
+// folder table totals each child folder under the same filters, so its rows add up to the listed total.
+const FOLDER_ROWS = 1000;
+let underFolder = "";
+let foldersOpen = false;
+let folderViewGen = 0;
+function setUnder(folder) {
+  underFolder = folder || "";
+  remember();
+  load(true);
+}
+function showFolderBar(payload) {
+  const crumbs = document.getElementById("under-crumbs");
+  crumbs.innerHTML = "";
+  const parts = underFolder ? underFolder.split("/") : [];
+  ["Root"].concat(parts).forEach((name, index) => {
+    if (index) crumbs.appendChild(document.createTextNode(" / "));
+    const crumb = document.createElement(index < parts.length ? "button" : "strong");
+    crumb.textContent = name;
+    if (index < parts.length) {
+      crumb.type = "button";
+      crumb.className = "link";
+      crumb.addEventListener("click", () => setUnder(parts.slice(0, index).join("/")));
+    }
+    crumbs.appendChild(crumb);
+  });
+  setText("under-total", fileCount(payload.total) + " · " + formatSize(payload.total_size));
+  if (foldersOpen) loadFolders();
+}
+function showFolders(open) {
+  foldersOpen = open;
+  document.getElementById("folders-view").hidden = !open;
+  document.querySelector("#panel-review .table-wrap").hidden = open;
+  const toggle = document.getElementById("folders-toggle");
+  toggle.textContent = open ? "Show files here" : "Folders";
+  toggle.title = open ? "List the files below this folder" : "Show the size of each folder here";
+  if (open) loadFolders();
+}
+async function loadFolders() {
+  const gen = ++folderViewGen;
+  const q = params();
+  q.set("parent", underFolder);
+  let view = null;
+  try {
+    const response = await fetch("/api/folders?" + q.toString());
+    if (response.ok) view = await response.json();
+  } catch (err) {
+    view = null;
+  }
+  if (gen === folderViewGen) renderFolders(view);
+}
+function folderCell(content) {
+  const td = document.createElement("td");
+  if (content instanceof Node) td.appendChild(content);
+  else td.textContent = content;
+  return td;
+}
+function renderFolders(view) {
+  const body = document.getElementById("folder-rows");
+  body.innerHTML = "";
+  const note = text => {
+    const td = folderCell(text);
+    td.colSpan = 8;
+    td.className = "empty";
+    const tr = document.createElement("tr");
+    tr.appendChild(td);
+    body.appendChild(tr);
+  };
+  if (!view) { note("Could not load the folders."); return; }
+  if (view.no_scan) { note("No scan in this folder yet."); return; }
+  const folders = view.folders || [];
+  const here = view.here || {files: 0, size: 0};
+  if (here.files) body.appendChild(folderRow({name: "(files directly here)", files: here.files, size: here.size}));
+  folders.slice(0, FOLDER_ROWS).forEach(row => body.appendChild(folderRow(row)));
+  if (folders.length > FOLDER_ROWS) note("Showing the " + FOLDER_ROWS.toLocaleString() + " largest of " + folders.length.toLocaleString() + " folders.");
+  if (!folders.length && !here.files) note("No files match these filters here.");
+}
+function folderRow(row) {
+  // The row without a path holds the files directly here: nothing to open, and a mark by folder would reach below.
+  const count = n => n ? Number(n).toLocaleString() : "";
+  const counts = row.counts || {};
+  const marks = row.owner_counts || {};
+  let name = row.name;
+  const actions = document.createElement("span");
+  if (row.path) {
+    name = document.createElement("button");
+    name.type = "button";
+    name.className = "link";
+    name.textContent = row.name;
+    name.title = "Open this folder";
+    name.addEventListener("click", () => setUnder(row.path));
+    [["Keep", "keep"], ["Not needed", "discard"], ["Clear", null]].forEach(([label, decision]) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = label;
+      btn.addEventListener("click", () => markFolder(row.path, decision, btn));
+      actions.appendChild(btn);
+    });
+  }
+  const marked = [marks.keep ? "keep " + count(marks.keep) : "", marks.discard ? "not needed " + count(marks.discard) : ""];
+  const tr = document.createElement("tr");
+  [name, count(row.files), formatSize(row.size), count(counts.KEEP), count(counts.REVIEW), count(counts.DELETE),
+    marked.filter(Boolean).join(" · "), actions].forEach(cell => tr.appendChild(folderCell(cell)));
+  return tr;
+}
+async function markFolder(folder, decision, button) {
+  // The files the row counts: the current filters below this folder, gathered across pages like "Select all filtered".
+  const label = decision === "keep" ? "keep" : decision === "discard" ? "not needed" : "";
+  button.disabled = true;
+  try {
+    const q = params();
+    q.set("under", folder);
+    q.set("paths_only", "1");
+    const response = await fetch("/api/files?" + q.toString());
+    const payload = await response.json();
+    const paths = (payload.files || []).map(file => file.path);
+    if (!paths.length) { setText("folder-note", "No listed files in " + folder + "."); return; }
+    const question = label
+      ? "Mark " + fileCount(paths.length) + " in " + folder + " as " + label + "? Any earlier mark is replaced."
+      : "Clear the marks on " + fileCount(paths.length) + " in " + folder + "?";
+    if (!window.confirm(question)) return;
+    const posted = await fetch("/api/decide", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({paths, decision})});
+    if (!posted.ok) { setText("folder-note", (await posted.text()) || "The marks were not saved."); return; }
+    const changed = fileCount((await posted.json()).changed);
+    setText("folder-note", (label ? "Marked " + changed + " as " + label : "Cleared the marks on " + changed) + " in " + folder + ".");
+    load(false);
+    loadExportSummary();
+  } catch (err) {
+    setText("folder-note", "The page could not reach the local server.");
   } finally {
     button.disabled = false;
   }
-});
+}
+document.getElementById("folders-toggle").addEventListener("click", () => showFolders(!foldersOpen));
 
 function scanSettings() {
   const temperature = document.getElementById("scan-temperature").value;
@@ -871,7 +1407,7 @@ function syncLocked(active) {
   document.getElementById("scan-stop").disabled = !active;
   scanInputs.forEach(id => { document.getElementById(id).disabled = active; });
   const aiOff = document.getElementById("scan-no-ai").checked;
-  ["scan-base-url","scan-model","scan-model-pass2","scan-api-key","scan-batch-size","scan-timeout","scan-temperature","scan-temperature-pass2","scan-parallel-requests"].forEach(id => {
+  ["scan-base-url","scan-model","scan-model-pass2","scan-api-key","scan-batch-size","scan-timeout","scan-temperature","scan-temperature-pass2","scan-parallel-requests","scan-load-models","scan-check"].forEach(id => {
     document.getElementById(id).disabled = active || aiOff;
   });
   document.getElementById("ai-note").hidden = !aiOff;
@@ -894,6 +1430,11 @@ async function postScan(path, body) {
     setText("scan-message", "The page could not reach the local server.");
   }
   await refreshScan();
+}
+let phaseSample = null;
+function etaClock(sec) {
+  const minutes = Math.floor(sec / 60);
+  return String(minutes).padStart(2, "0") + ":" + String(sec % 60).padStart(2, "0");
 }
 async function refreshScan() {
   const response = await fetch("/api/scan");
@@ -923,7 +1464,7 @@ async function refreshScan() {
   renderPhases(payload.phase);
   const now = Date.now();
   if (state === "running" || state === "paused") { if (!runSince) runSince = now; }
-  else { runSince = 0; rateSample = null; }
+  else { runSince = 0; rateSample = null; phaseSample = null; }
   let rate = 0;
   if (state === "running") {
     if (!rateSample) rateSample = {t: now, n: payload.files_processed || 0, rate: 0};
@@ -935,11 +1476,31 @@ async function refreshScan() {
     }
     rate = rateSample.rate;
   }
+  // ETA: the phase's own count, sampled at least 10 s apart, so a phase change starts a new sample.
+  let eta = "";
+  const left = Number(payload.phase_total || 0) - Number(payload.phase_done || 0);
+  if (state === "running") {
+    if (!phaseSample || phaseSample.phase !== payload.phase) phaseSample = {phase: payload.phase, t: now, n: payload.phase_done || 0, rate: 0};
+    const pdt = (now - phaseSample.t) / 1000;
+    if (pdt >= 10) {
+      phaseSample.rate = Math.max(0, ((payload.phase_done || 0) - phaseSample.n) / pdt);
+      phaseSample.t = now;
+      phaseSample.n = payload.phase_done || 0;
+    }
+    if (phaseSample.rate > 0 && left > 0) eta = "ETA " + etaClock(Math.round(left / phaseSample.rate));
+  }
   const elapsed = runSince ? Math.round((now - runSince) / 1000) : 0;
   const pace = [];
   if (state === "running" && rate > 0) pace.push(rate.toFixed(1) + " files/s");
+  if (eta) pace.push(eta);
   if (elapsed) pace.push(formatElapsed(elapsed));
   setText("scan-pace", pace.join(" · "));
+  const pctTotal = Number(payload.phase_total || 0);
+  const pctText = pctTotal > 0 ? Math.round(Math.min(1, Number(payload.phase_done || 0) / pctTotal) * 100) + "% " : "";
+  if (state === "running" || state === "paused") document.title = pctText + (phaseNames[payload.phase] || payload.phase || "Scan") + " — Partition Auditor";
+  else if (state === "finished") document.title = "Done — Partition Auditor";
+  else if (state === "stopped" || state === "failed") document.title = "Stopped — Partition Auditor";
+  else document.title = "Partition Auditor";
   const active = state === "running" || state === "paused";
   if (!scanFormReady) {
     if (payload.output) document.getElementById("scan-output").value = payload.output;
@@ -952,9 +1513,45 @@ async function refreshScan() {
   }
   syncLocked(active);
   document.getElementById("scan-done").hidden = !(state === "finished" || state === "stopped");
-  if ((scanSeen === "running" || scanSeen === "paused") && !active) load(true);
+  if ((scanSeen === "running" || scanSeen === "paused") && !active) { load(true); loadExportSummary(); }
   scanSeen = state;
 }
+const modelCheckBody = () => {
+  const body = scanSettings();
+  return {base_url: body.base_url, model: body.model, model_pass2: body.model_pass2, api_key: body.api_key,
+    timeout: body.timeout, temperature: body.temperature, temperature_pass2: body.temperature_pass2};
+};
+async function modelRequest(path, button, working) {
+  button.disabled = true;
+  setText("model-check", working);
+  try {
+    const response = await fetch(path, {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(modelCheckBody())});
+    let payload = {};
+    try { payload = await response.json(); } catch (err) { payload = {}; }
+    return {ok: response.ok, payload};
+  } catch (err) {
+    return {ok: false, payload: {error: "The page could not reach the local server."}};
+  } finally {
+    button.disabled = document.getElementById("scan-start").disabled;
+  }
+}
+document.getElementById("scan-load-models").addEventListener("click", async ev => {
+  const result = await modelRequest("/api/models", ev.target, "Loading models...");
+  if (!result.ok) { setText("model-check", result.payload.error || "Could not load the models."); return; }
+  const list = document.getElementById("model-ids");
+  list.innerHTML = "";
+  (result.payload.models || []).forEach(id => {
+    const option = document.createElement("option");
+    option.value = id;
+    list.appendChild(option);
+  });
+  setText("model-check", (result.payload.models || []).length + " models loaded.");
+});
+document.getElementById("scan-check").addEventListener("click", async ev => {
+  const result = await modelRequest("/api/models/check", ev.target, "Checking...");
+  if (!result.ok) setText("model-check", result.payload.error || "The check failed.");
+  else setText("model-check", result.payload.ok ? "The models answered the test request." : (result.payload.error || "The check failed."));
+});
 document.getElementById("tab-scan").addEventListener("click", () => { tabChosen = true; showTab("scan"); });
 document.getElementById("tab-review").addEventListener("click", () => { tabChosen = true; showTab("review"); });
 document.getElementById("tab-help").addEventListener("click", () => { tabChosen = true; showTab("help"); });
@@ -1030,6 +1627,99 @@ document.getElementById("browse-use").addEventListener("click", () => {
 document.getElementById("browse-jump").addEventListener("keydown", ev => {
   if (ev.key === "Enter") { ev.preventDefault(); loadBrowse(ev.target.value.trim()); }
 });
+let detailsPath = "";
+function detailsRows(pairs) {
+  const dl = document.createElement("dl");
+  pairs.forEach(([label, value]) => {
+    if (value === null || value === undefined || value === "") return;
+    const dt = document.createElement("dt");
+    dt.textContent = label;
+    const dd = document.createElement("dd");
+    dd.textContent = Array.isArray(value) ? value.join("; ") : typeof value === "object" ? JSON.stringify(value) : String(value);
+    dl.appendChild(dt);
+    dl.appendChild(dd);
+  });
+  return dl;
+}
+function detailsTime(seconds) {
+  return seconds == null ? "" : new Date(seconds * 1000).toLocaleString();
+}
+function detailsSection(parent, title, content) {
+  const head = document.createElement("h3");
+  head.textContent = title;
+  parent.appendChild(head);
+  parent.appendChild(content);
+}
+function fillDetails(data) {
+  const f = data.file;
+  const ev = f.evidence || {};
+  const body = document.getElementById("details-body");
+  body.innerHTML = "";
+  document.getElementById("details-title").textContent = f.name || f.path;
+  detailsSection(body, "Where", detailsRows([
+    ["Path", f.path], ["Size", f.size], ["Modified", detailsTime(f.mtime)], ["Created", detailsTime(f.ctime)],
+    ["Accessed", detailsTime(f.atime)], ["Owner", f.owner_name || f.owner_sid], ["Attributes", f.attributes],
+    ["Downloaded from", f.zone_host],
+  ]));
+  const what = document.createElement("div");
+  what.appendChild(detailsRows([
+    ["Content type", f.magic_type], ["Extension", f.ext], ["Extension mismatch", f.ext_mismatch ? "yes" : ""],
+    ["Extraction", f.extraction_status], ["Language", f.language], ["Summary", f.summary],
+  ]));
+  if (f.content_sample) {
+    const pre = document.createElement("pre");
+    pre.textContent = f.content_sample;
+    what.appendChild(pre);
+  }
+  detailsSection(body, "What", what);
+  detailsSection(body, "Why", detailsRows([
+    ["List", f.list_], ["Verdict", f.verdict], ["Category", f.category], ["Subcategory", f.subcategory],
+    ["Pool", f.pool], ["Confidence", f.confidence], ["Reasons", f.reasons],
+  ]));
+  const model = document.createElement("div");
+  const ai = f.ai || null;
+  const result = ai && ai.result ? ai.result : {};
+  model.appendChild(detailsRows([
+    ["Pass", ai && ai.pass], ["Model", ai && ai.model], ["Verdict", result.verdict],
+    ["Confidence", result.confidence], ["Category", result.category], ["Uncertainties", result.uncertainties],
+    ["Error", ai && ai.error], ["Overridden", ai && ai.overridden], ["Folder role", ev.folder_role],
+  ]));
+  detailsSection(body, "Model", model);
+  const copies = detailsRows([["Duplicate of", f.dup_of]].concat(
+    Object.keys(ev).filter(k => /^archive_(?!sizes|crcs)|kept|copy/i.test(k)).map(k => [k, typeof ev[k] === "object" ? JSON.stringify(ev[k]) : ev[k]])
+  ));
+  detailsSection(body, "Copies", copies);
+  const rest = Object.keys(ev).filter(k => !/^archive_|kept|copy|^folder_role$/i.test(k));
+  if (rest.length) {
+    const box = document.createElement("details");
+    const sum = document.createElement("summary");
+    sum.textContent = "Other evidence";
+    const pre = document.createElement("pre");
+    pre.textContent = JSON.stringify(Object.fromEntries(rest.map(k => [k, ev[k]])), null, 2);
+    box.appendChild(sum);
+    box.appendChild(pre);
+    body.appendChild(box);
+  }
+  const owner = document.getElementById("details-owner");
+  owner.innerHTML = "";
+  if (data.owner) {
+    owner.appendChild(detailsRows([["Decision", data.owner.decision], ["Note", data.owner.note]]));
+  } else {
+    owner.textContent = "No decision yet.";
+  }
+}
+async function openDetails(path) {
+  detailsPath = path;
+  const response = await fetch("/api/file?path=" + encodeURIComponent(path));
+  if (!response.ok) return;
+  fillDetails(await response.json());
+  fillOwnerActions(path);
+  const dialog = document.getElementById("details");
+  if (!dialog.open) dialog.showModal();
+}
+document.getElementById("details-copy").addEventListener("click", () => {
+  if (navigator.clipboard) navigator.clipboard.writeText(detailsPath);
+});
 function schedulePoll() {
   const state = document.getElementById("scan-state").textContent;
   const wait = (state === "running" || state === "paused") ? 500 : 2000;
@@ -1048,7 +1738,39 @@ schedulePoll();
 </body>
 </html>
 """
-_MAX_BODY = 64 * 1024 * 1024  # a long list of paths to copy fits; a hostile page cannot fill the memory
+_MAX_BODY = 64 * 1024 * 1024  # a long list of paths to export fits; a hostile page cannot fill the memory
+
+
+def _model_number(body: dict, key: str, default: float | None, low: float, high: float) -> float | None:
+    value = body.get(key)
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= high:
+        raise ScanRequestError(f"{key} must be a number from {low:g} to {high:g}")
+    return float(value)
+
+
+def _export_settings(body: dict) -> ExportSettings:
+    """The export card's fields. Only the types are checked here; ExportJob.start checks the values."""
+    text = {}
+    for key in ("select", "format", "destination", "level", "volume_size"):
+        value = body.get(key)
+        if value is not None and not isinstance(value, str):
+            raise ExportRequestError(f"{key} must be text")
+        text[key] = (value or "").strip()
+    paths = body.get("paths")
+    if paths is not None and not (isinstance(paths, list) and all(isinstance(item, str) for item in paths)):
+        raise ExportRequestError("paths must be a list of file paths")
+    if text["select"] == "paths" and not paths:
+        raise ExportRequestError("select at least one file")
+    return ExportSettings(
+        select=text["select"] or None,
+        paths=paths,
+        format=text["format"] or "folder",
+        destination=text["destination"],
+        level=text["level"] or "fast",
+        volume_size=text["volume_size"] or None,
+    )
 
 
 class AuditHandler(BaseHTTPRequestHandler):
@@ -1072,11 +1794,23 @@ class AuditHandler(BaseHTTPRequestHandler):
             payload = json.dumps(status, ensure_ascii=False).encode("utf-8")
             self._send(200, "application/json; charset=utf-8", payload)
             return
+        if parsed.path == "/api/export/status":
+            self._send_json(200, self.server.export_job.status())
+            return
+        if parsed.path == "/api/export/summary":
+            self._export_summary()
+            return
         if parsed.path == "/api/files":
             payload = json.dumps(query_files(self.server.audit_out, parse_qs(parsed.query)), ensure_ascii=False).encode(
                 "utf-8"
             )
             self._send(200, "application/json; charset=utf-8", payload)
+            return
+        if parsed.path == "/api/file":
+            self._file_details(parse_qs(parsed.query))
+            return
+        if parsed.path == "/api/folders":
+            self._send_json(200, query_folders(self.server.audit_out, parse_qs(parsed.query)))
             return
         if parsed.path == "/api/browse":
             self._browse(parse_qs(parsed.query))
@@ -1104,37 +1838,66 @@ class AuditHandler(BaseHTTPRequestHandler):
         if path in {"/api/scan/start", "/api/scan/pause", "/api/scan/continue", "/api/scan/stop"}:
             self._scan(path.rsplit("/", 1)[-1])
             return
-        if path != "/api/copy":
-            self._send(404, "text/plain", b"not found")
+        if path == "/api/decide":
+            self._decide()
+            return
+        if path in {"/api/models", "/api/models/check"}:
+            self._models(path.endswith("/check"))
+            return
+        if path == "/api/reports":
+            # The scan writes the same report files, so rebuilding waits until it ends.
+            if self.server.scan_session.status(self.server.audit_out)["state"] in ("running", "paused"):
+                self._send_json(409, {"error": "a scan is running; rebuild the reports after it ends"})
+                return
+            if not (Path(self.server.audit_out) / "database" / "file_audit.sqlite").is_file():
+                self._send(404, "text/plain", b"no scan in the output folder")
+                return
+            rebuild_reports(self.server.audit_out)
+            self._send_json(200, {"rebuilt": True})
+            return
+        if path in {"/api/export/start", "/api/export/stop"}:
+            self._export(path.rsplit("/", 1)[-1])
+            return
+        self._send(404, "text/plain", b"not found")
+
+    def _export(self, action: str) -> None:
+        """Start or stop the one export. A refusal is text/plain, shown on the page as it is."""
+        if action == "stop":
+            self._send_json(200, self.server.export_job.stop())
             return
         try:
-            body = self._json_object()
-        except ScanRequestError as exc:
-            self._send(400, "text/plain", str(exc).encode())
+            settings = _export_settings(self._json_object())
+            with self.server.job_lock:  # an export and a scan never run together
+                status = self._start_export(settings)
+        except ExportRequestError as exc:
+            self._send(exc.status, "text/plain; charset=utf-8", str(exc).encode("utf-8"))
             return
-        destination = str(body.get("destination") or "")
-        paths = [str(path) for path in body.get("paths") or []]
-        self.send_response(200)
-        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
-        self.end_headers()
+        except (ValueError, OSError) as exc:  # bad JSON, a destination inside the source, a missing drive
+            self._send(400, "text/plain; charset=utf-8", str(exc).encode("utf-8"))
+            return
+        self._send_json(200, status)
 
-        def progress(result: dict, done: int, total: int) -> None:
-            line = json.dumps({"done": done, "total": total, **result}, ensure_ascii=False) + "\n"
-            self.wfile.write(line.encode("utf-8"))
-            self.wfile.flush()
+    def _start_export(self, settings: ExportSettings) -> dict:
+        out = Path(self.server.audit_out)
+        if self.server.scan_session.status(out)["state"] in ("running", "paused"):
+            raise ExportRequestError("a scan is running; export after it ends", status=409)
+        if not (out / "database" / "file_audit.sqlite").is_file():
+            raise ExportRequestError("no scan in the output folder", status=404)  # never create an empty database
+        return self.server.export_job.start(out, settings)
 
+    def _export_summary(self) -> None:
+        """Files and bytes behind each export choice, for the labels on the page."""
+        out = Path(self.server.audit_out)
+        if not (out / "database" / "file_audit.sqlite").is_file():
+            self._send(404, "text/plain; charset=utf-8", b"no scan in the output folder")  # never create one
+            return
         try:
-            results = copy_selected(self.server.audit_out, destination, paths, progress=progress)
-        except (OSError, ValueError) as exc:
-            self.wfile.write((json.dumps({"finished": True, "error": str(exc)}) + "\n").encode("utf-8"))
+            plans = {select: plan_export(out, select) for select in ("list1", "keep")}
+        except ValueError as exc:  # a database without a source root
+            self._send(404, "text/plain; charset=utf-8", str(exc).encode("utf-8"))
             return
-        summary = {
-            "finished": True,
-            "copied": sum(1 for item in results if item["status"] == "copied"),
-            "skipped": sum(1 for item in results if item["status"] == "skipped"),
-            "failed": sum(1 for item in results if item["status"] == "failed"),
-        }
-        self.wfile.write((json.dumps(summary) + "\n").encode("utf-8"))
+        summary = {name: {"files": len(plan.files), "bytes": plan.total_bytes} for name, plan in plans.items()}
+        self._send_json(200, summary)
 
     def _refused(self) -> bool:
         """Answer only the page itself; another site, or its DNS name rebound to 127.0.0.1, gets 403."""
@@ -1151,7 +1914,10 @@ class AuditHandler(BaseHTTPRequestHandler):
         try:
             if action == "start":
                 settings = parse_scan_settings(self._json_object(), default_output=self.server.audit_out)
-                payload = self.server.scan_session.start(settings)
+                with self.server.job_lock:  # an export and a scan never run together
+                    if self.server.export_job.status()["state"] in ("running", "stopping"):
+                        raise ScanRequestError("an export is running; scan after it ends", status=409)
+                    payload = self.server.scan_session.start(settings)
                 self.server.audit_out = Path(settings.output)
             elif action == "pause":
                 payload = self.server.scan_session.pause()
@@ -1167,6 +1933,62 @@ class AuditHandler(BaseHTTPRequestHandler):
             self._send(exc.status, "application/json; charset=utf-8", body)
             return
         self._send(200, "application/json; charset=utf-8", json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+    def _decide(self) -> None:
+        """Set or clear the owner's decision: {"paths": [...], "decision": "keep" | "discard" | null, "note": "..."}."""
+        try:
+            body = self._json_object()
+            paths, decision, note = body.get("paths"), body.get("decision"), body.get("note", "")
+            if not isinstance(paths, list) or not all(isinstance(item, str) for item in paths):
+                raise ScanRequestError("paths must be a list of file paths")
+            if "decision" not in body or decision not in ("keep", "discard", None):
+                raise ScanRequestError("decision must be 'keep', 'discard' or null")
+            if not isinstance(note, str):
+                raise ScanRequestError("note must be text")
+        except ScanRequestError as exc:
+            self._send(400, "text/plain", str(exc).encode("utf-8"))
+            return
+        database_path = Path(self.server.audit_out) / "database" / "file_audit.sqlite"
+        if not database_path.is_file():
+            self._send(404, "text/plain", b"no scan in the output folder")  # never create an empty database
+            return
+        paths = list(dict.fromkeys(paths))
+        with Database(database_path) as database:
+            changed = database.set_owner_decisions(paths, decision, note)
+        body = json.dumps({"changed": changed, "ignored": len(paths) - changed}).encode("utf-8")
+        self._send(200, "application/json; charset=utf-8", body)
+
+    def _models(self, check: bool) -> None:
+        """The model list, or the probe the scan runs first. The server's own key is used when the form has none."""
+        try:
+            body = self._json_object()
+            config = config_from_rules(
+                base_url=str(body.get("base_url") or "").strip() or None,
+                api_key=resolve_api_key(str(body.get("api_key") or "").strip() or self.server.scan_session.api_key),
+                model_pass1=str(body.get("model") or "").strip() or None,
+                model_pass2=str(body.get("model_pass2") or "").strip() or None,
+                timeout=_model_number(body, "timeout", 15, 0.1, 600),
+                temperature=_model_number(body, "temperature", None, 0, 2),
+                temperature_pass2=_model_number(body, "temperature_pass2", None, 0, 2),
+            )
+        except ScanRequestError as exc:
+            self._send_json(exc.status, {"error": str(exc)})
+            return
+        try:
+            if check:
+                check_endpoint(config, attempts=1, client=UrllibChatClient(config))
+                payload = {"ok": True}
+            else:
+                payload = {"models": list_models(config)}
+        except LLMUnreachable as exc:
+            if not check:
+                self._send_json(502, {"error": str(exc) or "the endpoint did not answer"})
+                return
+            payload = {"ok": False, "error": str(exc)}
+        self._send_json(200, payload)
+
+    def _send_json(self, code: int, payload: dict) -> None:
+        self._send(code, "application/json; charset=utf-8", json.dumps(payload, ensure_ascii=False).encode("utf-8"))
 
     def _json_object(self) -> dict:
         raw = self._body
@@ -1200,6 +2022,22 @@ class AuditHandler(BaseHTTPRequestHandler):
         kind = "image/png" if candidate.suffix.casefold() == ".png" else "image/jpeg"
         self._send(200, kind, data)
 
+    def _file_details(self, query: dict[str, list[str]]) -> None:
+        """Everything the database holds about one file; the scanned file itself is never opened."""
+        path = (query.get("path") or [""])[0]
+        db_path = Path(self.server.audit_out) / "database" / "file_audit.sqlite"
+        if not path or not db_path.is_file():
+            self._send(404, "text/plain", b"not found")
+            return
+        with Database(db_path) as db:
+            rec = db.get_file(path)
+            owner = db.owner_decisions().get(path) if rec else None
+        if rec is None:
+            self._send(404, "text/plain", b"not found")
+            return
+        payload = json.dumps({"file": dataclasses.asdict(rec), "owner": owner}, ensure_ascii=False)
+        self._send(200, "application/json; charset=utf-8", payload.encode("utf-8"))
+
     def _send(self, status: int, content_type: str, body: bytes) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
@@ -1219,11 +2057,16 @@ def query_files(out: Path | str, query: dict[str, list[str]]) -> dict:
         "source": "",
         "files": [],
         "total": 0,
+        "total_size": 0,
         "offset": offset,
         "limit": limit,
         "counts": {},
+        "count_sizes": {},
         "groups": {},
+        "group_sizes": {},
         "lists": {"1": 0, "2": 0, "3": 0, "near": 0, "all": 0},
+        "list_sizes": {"1": 0, "2": 0, "3": 0, "near": 0, "all": 0},
+        "owner_counts": {"keep": 0, "discard": 0, "review_unmarked": 0},
         "no_scan": not path.is_file(),
     }
     if result["no_scan"]:
@@ -1232,8 +2075,7 @@ def query_files(out: Path | str, query: dict[str, list[str]]) -> dict:
     database.open()
     try:
         conn = database.conn
-        conn.create_function("casefold", 1, _casefold, deterministic=True)
-        conn.create_function("review_group", 3, _sql_review_group, deterministic=True)
+        _sql_functions(conn)
         result["source"] = database.get_meta("source_root") or ""
         _fill_page(conn, out, query, result)
     finally:
@@ -1241,6 +2083,12 @@ def query_files(out: Path | str, query: dict[str, list[str]]) -> dict:
     return result
 
 
+def _sql_functions(conn) -> None:
+    conn.create_function("casefold", 1, _casefold, deterministic=True)
+    conn.create_function("review_group", 3, _sql_review_group, deterministic=True)
+
+
+_FILES = "coalesce(is_dir, 0) = 0"  # folders have rows in `files` too
 _NEAR = "coalesce(json_extract(evidence, '$.near_threshold'), 0) != 0"
 # ponytail: the group is worked out in Python for each REVIEW row on every request (about 1 s per 100k REVIEW
 # files); store it at decide time if REVIEW lists grow past that.
@@ -1248,6 +2096,8 @@ _GROUP = (
     "CASE WHEN verdict = 'REVIEW' "
     "THEN review_group(subcategory, reasons, json_extract(ai, '$.result.verdict')) ELSE '' END"
 )
+_OWNED = "FROM files LEFT JOIN owner_decisions USING (path)"
+_OWNER_STALE = "(decision IS NOT NULL AND (seen_size IS NOT size OR seen_mtime IS NOT mtime))"
 _SORTS = {
     "size": "coalesce(size, 0)",
     "verdict": "casefold(coalesce(verdict, ''))",
@@ -1258,12 +2108,63 @@ _SORTS = {
 
 
 def _fill_page(conn, out: Path | str, query: dict[str, list[str]], result: dict) -> None:
-    files = "coalesce(is_dir, 0) = 0"
     row = conn.execute(
-        f"SELECT count(*), sum(list_ = '1'), sum(list_ = '2'), sum(list_ = '3'), sum({_NEAR}) FROM files WHERE {files}"
+        f"SELECT count(*), sum(list_ = '1'), sum(list_ = '2'), sum(list_ = '3'), sum({_NEAR}), sum(size), "
+        "sum(CASE WHEN list_ = '1' THEN size END), sum(CASE WHEN list_ = '2' THEN size END), "
+        f"sum(CASE WHEN list_ = '3' THEN size END), sum(CASE WHEN {_NEAR} THEN size END) FROM files WHERE {_FILES}"
     ).fetchone()
-    result["lists"] = dict(zip(("all", "1", "2", "3", "near"), (value or 0 for value in row), strict=True))
-    where, params = [files], []
+    lists = ("all", "1", "2", "3", "near")
+    result["lists"] = dict(zip(lists, (value or 0 for value in row[:5]), strict=True))
+    result["list_sizes"] = dict(zip(lists, (value or 0 for value in row[5:]), strict=True))
+    # The owner marks count before the owner filter; the verdict and group chips count before theirs.
+    where, params = _filters(query, skip=("owner", "verdict", "group"))
+    joined = f"{_OWNED} WHERE {' AND '.join(where)}"
+    marks = conn.execute(
+        f"SELECT sum(decision = 'keep'), sum(decision = 'discard'), sum(verdict = 'REVIEW' AND decision IS NULL) {joined}",
+        params,
+    ).fetchone()
+    result["owner_counts"] = {"keep": marks[0] or 0, "discard": marks[1] or 0, "review_unmarked": marks[2] or 0}
+    where, params = _filters(query, skip=("verdict", "group"))
+    verdict = _one(query, "verdict").casefold()
+    group_filter = _one(query, "group")
+    # One pass: verdict chips (before the verdict filter), group chips (before the group filter), total.
+    for found, group, count, size in conn.execute(
+        f"SELECT coalesce(verdict, ''), {_GROUP}, count(*), coalesce(sum(size), 0) {_OWNED} "
+        f"WHERE {' AND '.join(where)} GROUP BY 1, 2",
+        params,
+    ):
+        result["counts"][found] = result["counts"].get(found, 0) + count
+        result["count_sizes"][found] = result["count_sizes"].get(found, 0) + size
+        if verdict and found.casefold() != verdict:
+            continue
+        if group:
+            result["groups"][group] = result["groups"].get(group, 0) + count
+            result["group_sizes"][group] = result["group_sizes"].get(group, 0) + size
+        if not group_filter or group == group_filter:
+            result["total"] += count
+            result["total_size"] += size
+    where, params = _filters(query)
+    order = _SORTS.get(_one(query, "sort"), "casefold(coalesce(rel_path, ''))")
+    direction = "DESC" if _one(query, "order").casefold() == "desc" else "ASC"
+    page = f"{_OWNED} WHERE {' AND '.join(where)} ORDER BY {order} {direction}, path LIMIT ? OFFSET ?"
+    paging = [-1 if result["limit"] is None else result["limit"], result["offset"]]
+    if _one(query, "paths_only").casefold() in {"1", "true", "yes"}:
+        rows = conn.execute(f"SELECT path, rel_path, size {page}", params + paging)
+        result["files"] = [{"path": p, "rel_path": rel, "size": size} for p, rel, size in rows]
+        return
+    rows = conn.execute(f"SELECT *, {_GROUP} AS grp, decision AS owner, {_OWNER_STALE} AS owner_stale {page}", params + paging)
+    result["files"] = [
+        _file_row(out, Database._from_row(row), row["grp"], row["owner"] or "", bool(row["owner_stale"])) for row in rows
+    ]
+
+
+def _filters(query: dict[str, list[str]], skip: tuple[str, ...] = ()) -> tuple[list[str], list]:
+    """The WHERE clauses and their values for the filters of /api/files and /api/folders, except those in `skip`.
+
+    The clauses read `files` joined with `owner_decisions` (_OWNED).
+    """
+    query = {key: value for key, value in query.items() if key not in skip}
+    where, params = [_FILES], []
 
     def keep(clause: str, *values) -> None:
         where.append(clause)
@@ -1280,6 +2181,9 @@ def _fill_page(conn, out: Path | str, query: dict[str, list[str]], result: dict)
         keep("casefold(coalesce(pool, '')) = ?", pool)
     if folder := _one(query, "path").casefold():
         keep("(instr(casefold(path), ?) > 0 OR instr(casefold(rel_path), ?) > 0)", folder, folder)
+    if under := _one(query, "under").strip("/"):
+        # Compared as text: LIKE would read the % and _ in a folder such as 50%_off as wildcards.
+        keep("substr(rel_path, 1, ?) = ?", len(under) + 1, under + "/")
     if ext := _one(query, "ext").casefold().lstrip("."):
         keep("ext = ?", ext)
     if (minimum := _int(_one(query, "min"))) is not None:
@@ -1289,36 +2193,58 @@ def _fill_page(conn, out: Path | str, query: dict[str, list[str]], result: dict)
     if text := _one(query, "q").casefold():
         blob = "path || ' ' || rel_path || ' ' || name || ' ' || coalesce(summary, '') || ' ' || coalesce(content_sample, '')"
         keep(f"instr(casefold({blob}), ?) > 0", text)
-    verdict = _one(query, "verdict").casefold()
-    group_filter = _one(query, "group")
-    # One pass: verdict chips (before the verdict filter), group chips (before the group filter), total.
-    for found, group, count in conn.execute(
-        f"SELECT coalesce(verdict, ''), {_GROUP}, count(*) FROM files WHERE {' AND '.join(where)} GROUP BY 1, 2", params
-    ):
-        result["counts"][found] = result["counts"].get(found, 0) + count
-        if verdict and found.casefold() != verdict:
-            continue
-        if group:
-            result["groups"][group] = result["groups"].get(group, 0) + count
-        if not group_filter or group == group_filter:
-            result["total"] += count
-    if verdict:
+    owner = _one(query, "owner").casefold()
+    if owner in {"keep", "discard"}:
+        keep("decision = ?", owner)
+    elif owner == "none":
+        keep("decision IS NULL")
+    if verdict := _one(query, "verdict").casefold():
         keep("casefold(coalesce(verdict, '')) = ?", verdict)
-    if group_filter:
-        keep(f"({_GROUP}) = ?", group_filter)
-    order = _SORTS.get(_one(query, "sort"), "casefold(coalesce(rel_path, ''))")
-    direction = "DESC" if _one(query, "order").casefold() == "desc" else "ASC"
-    page = f"FROM files WHERE {' AND '.join(where)} ORDER BY {order} {direction}, path LIMIT ? OFFSET ?"
-    paging = [-1 if result["limit"] is None else result["limit"], result["offset"]]
-    if _one(query, "paths_only").casefold() in {"1", "true", "yes"}:
-        rows = conn.execute(f"SELECT path, rel_path, size {page}", params + paging)
-        result["files"] = [{"path": p, "rel_path": rel, "size": size} for p, rel, size in rows]
-        return
-    rows = conn.execute(f"SELECT *, {_GROUP} AS grp {page}", params + paging)
-    result["files"] = [_file_row(out, Database._from_row(row), row["grp"]) for row in rows]
+    if group := _one(query, "group"):
+        keep(f"({_GROUP}) = ?", group)
+    return where, params
 
 
-def _file_row(out: Path | str, rec, group: str) -> dict:
+def query_folders(out: Path | str, query: dict[str, list[str]]) -> dict:
+    """Totals per child folder of `parent` and for the files directly in it, under the /api/files filters."""
+    path = Path(out) / "database" / "file_audit.sqlite"
+    parent = _one(query, "parent").strip("/")
+    result = {"parent": parent, "folders": [], "here": {"files": 0, "size": 0}, "no_scan": not path.is_file()}
+    if result["no_scan"]:
+        return result  # as in query_files: never leave an empty database behind
+    prefix = parent + "/" if parent else ""
+    where, params = _filters(query)
+    if prefix:
+        where.append("substr(rel_path, 1, ?) = ?")
+        params += [len(prefix), prefix]
+    rest = f"substr(rel_path, {len(prefix) + 1})"  # the path below `parent`; the start is a number from len()
+    inside = f"{_OWNED} WHERE {' AND '.join(where)}"
+    with Database(path) as database:
+        _sql_functions(database.conn)
+        rows = database.conn.execute(
+            f"SELECT substr({rest}, 1, instr({rest}, '/') - 1) AS child, count(*), sum(size), "
+            "sum(verdict = 'KEEP'), sum(verdict = 'REVIEW'), sum(verdict = 'DELETE'), "
+            f"sum(decision = 'keep'), sum(decision = 'discard') {inside} AND instr({rest}, '/') > 0 "
+            "GROUP BY child ORDER BY sum(size) DESC, child",
+            params,
+        ).fetchall()
+        here = database.conn.execute(f"SELECT count(*), sum(size) {inside} AND instr({rest}, '/') = 0", params).fetchone()
+    result["folders"] = [
+        {
+            "name": child,
+            "path": prefix + child,
+            "files": files,
+            "size": size or 0,
+            "counts": {"KEEP": kept or 0, "REVIEW": review or 0, "DELETE": delete or 0},
+            "owner_counts": {"keep": marked or 0, "discard": discarded or 0},
+        }
+        for child, files, size, kept, review, delete, marked, discarded in rows
+    ]
+    result["here"] = {"files": here[0], "size": here[1] or 0}
+    return result
+
+
+def _file_row(out: Path | str, rec, group: str, owner: str = "", owner_stale: bool = False) -> dict:
     blocked = bool(_last_starting(rec.reasons or [], _BLOCKED))
     return {
         "path": rec.path,
@@ -1338,6 +2264,8 @@ def _file_row(out: Path | str, rec, group: str) -> dict:
         "why": "; ".join(rec.reasons or [])[:400],
         # A REVIEW whose confidence belongs to the blocked delete proposal, not to the REVIEW.
         "demoted": bool((rec.evidence or {}).get("demoted_from_list_2")) or blocked,
+        "owner": owner,  # "keep", "discard" (shown as "not needed") or ""
+        "owner_stale": owner_stale,  # the file changed after the owner decided
     }
 
 
@@ -1430,6 +2358,8 @@ def make_server(
     server.preset = dict(preset or {})
     server.preset_api_key = bool(api_key)
     server.scan_session = ScanSession(runner=scan_runner, api_key=api_key)
+    server.export_job = ExportJob()
+    server.job_lock = threading.Lock()  # held while a scan or an export starts
     return server
 
 
@@ -1481,6 +2411,10 @@ def serve_ui(
         pass
     finally:
         server.scan_session.shutdown()
+        if server.export_job.status()["state"] in ("running", "stopping"):
+            print("Stopping the export...", flush=True)
+            server.export_job.stop()
+            server.export_job.wait()  # a folder export ends after its file, a stopped archive is removed
         server.server_close()
 
 

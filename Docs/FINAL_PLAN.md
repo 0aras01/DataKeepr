@@ -29,7 +29,7 @@ Nothing on the scanned partition is ever deleted, moved, renamed or modified by 
 
 1. **Read-only access.** No write operation of any kind on the scanned partition: no index, no logs, no temporary files, no thumbnails, no SQLite journal files. Source files are opened read-only only (and browser-history SQLite files with `mode=ro&immutable=1`, so that no `-journal` is created next to them). Where possible the partition is also mounted read-only at the OS level (second system or Live USB).
 2. **Results outside the source.** The database, reports, extraction cache and logs live on a different partition or disk chosen by the user. The program verifies that the output directory is not located under the scanned root before it starts.
-3. **No deletion, move or rename by the program.** Also not for files rated above 90 %.
+3. **No deletion, move or rename by the program.** Also not for files rated above 90 %. The export may run 7-Zip (`7z a`, `7z t`, `7z l`) to create a new archive at the destination chosen by the user, never inside the source; 7-Zip never writes to the source. The scan itself still only lists archives.
 4. **No execution of content.** Never run executables, scripts, macros, installers or DLLs from the partition; never invoke shell handlers or file associations. Files are only parsed as data.
 5. **Safe extraction.** Archives are listed, not unpacked. If unpacking is ever needed, it goes to a sandbox on the output disk with hard limits (maximum entries, maximum uncompressed size, no path traversal, no symlink following) — zip-bomb protection.
 6. **Respect permissions.** Never take ownership of files and never modify ACLs. A file that cannot be read is recorded as `UNSCANNED_ACCESS_DENIED`.
@@ -538,7 +538,7 @@ Test on a partition copy; interruption and resume; access-denied files; damaged 
 
 Deletion is a separate stage and a separate tool, run only after the user has reviewed the reports:
 
-1. **Rescue first.** The user picks exceptions from List 1; selected files are copied to a quarantine folder or — preferably — to an external disk, with hash verification of every copy.
+1. **Rescue first.** The user picks exceptions from List 1; selected files are copied to a quarantine folder or — preferably — to an external disk, with hash verification of every copy. Built in: the owner's picks (keep / not needed) are recorded on the review page and carried into the reports, and the export (the page, or `partition-auditor export`) copies the chosen files to a folder, each copy checked with SHA-256, or packs them into a new 7z archive that is tested and compared with the audit.
 2. **Dry run.** A script walks List 2 plus the user-confirmed exceptions in dry-run mode and prints what it would remove.
 3. **Deletion.** File-by-file removal with a CSV log (path, hash, size, result). Before each removal the script re-verifies size and hash against the report, so that a file changed since the scan is skipped.
 4. **Final reconciliation.** Comparison of what remains on the partition against List 2; every discrepancy is reported.

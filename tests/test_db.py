@@ -1,3 +1,5 @@
+import pytest
+
 from partition_auditor.db import Database
 from partition_auditor.models import make_record
 
@@ -112,3 +114,24 @@ def test_polish_characters_in_paths_survive(tmp_path):
                            name="Boże Narodzenie ąęł.pdf"))
     assert db.get_file(p).name == "Boże Narodzenie ąęł.pdf"
     assert db.search("święta") == [p]
+
+
+def test_owner_decisions_are_kept_for_files_only(tmp_path):
+    db = Database(tmp_path / "audit.sqlite")
+    db.open()
+    rec = _sample()
+    folder = _sample(path=r"D:\Users\Jan\Documents", rel_path="Users/Jan/Documents", name="Documents", ext="", is_dir=True)
+    db.upsert_files([rec, folder])
+    with pytest.raises(ValueError):
+        db.set_owner_decisions([rec.path], "maybe")
+    assert db.set_owner_decisions([folder.path], "keep") == 0
+    assert db.set_owner_decisions([rec.path, r"D:\elsewhere.txt"], "keep", note="umowa") == 1
+    stored = db.owner_decisions()
+    assert list(stored) == [rec.path]
+    assert set(stored[rec.path]) == {"decision", "note", "seen_size", "seen_mtime", "decided_at"}
+    assert (stored[rec.path]["decision"], stored[rec.path]["note"], stored[rec.path]["seen_size"]) == ("keep", "umowa", 12345)
+    assert db.set_owner_decisions([rec.path], "discard") == 1
+    assert db.owner_decisions()[rec.path]["decision"] == "discard"
+    assert db.set_owner_decisions([rec.path, folder.path], None) == 1
+    assert db.owner_decisions() == {}
+    db.close()
