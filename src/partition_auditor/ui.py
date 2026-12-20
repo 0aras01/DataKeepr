@@ -138,6 +138,11 @@ summary { cursor: pointer; color: var(--accent); }
 .name.open-details { cursor: pointer; }
 .name.open-details:hover { text-decoration: underline; }
 #rows tr[data-path]:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
+.folder-bar { display: flex; flex-wrap: wrap; gap: 0.6rem; align-items: center; }
+#folders-card button.link { background: transparent; border: 0; padding: 0; color: var(--accent); }
+#folders-card button.link:hover { text-decoration: underline; }
+#folders-view { overflow: auto; max-height: calc(100vh - 15rem); margin-top: 0.6rem; }
+#folder-rows button:not(.link) { padding: 0.1rem 0.45rem; margin-right: 0.25rem; font-size: 0.85rem; }
 </style>
 </head>
 <body>
@@ -292,6 +297,22 @@ summary { cursor: pointer; color: var(--accent); }
     </div>
     <p class="lede">Selection stays when you change page or filters. A folder checkbox selects that folder on every page. Identical files already at the destination are skipped.</p>
   </div>
+  <div class="card" id="folders-card">
+    <div class="folder-bar">
+      <button type="button" id="folders-toggle" title="Show the size of each folder here">Folders</button>
+      <span id="under-crumbs" title="The list shows the files below this folder"></span>
+      <span id="under-total" class="lede"></span>
+    </div>
+    <p id="folder-note" class="message" role="status"></p>
+    <div id="folders-view" hidden>
+      <table>
+        <thead>
+          <tr><th>Folder</th><th>Files</th><th>Size</th><th>KEEP</th><th>REVIEW</th><th>DELETE</th><th>Marks</th><th>Mark the listed files</th></tr>
+        </thead>
+        <tbody id="folder-rows"></tbody>
+      </table>
+    </div>
+  </div>
   <div class="table-wrap">
     <table>
       <thead>
@@ -442,6 +463,7 @@ function params() {
     q.set(id, String(Math.round(n * unit)));
   });
   if (groupFilter) q.set("group", groupFilter);
+  if (underFolder) q.set("under", underFolder);
   return q;
 }
 function remember() {
@@ -450,6 +472,7 @@ function remember() {
     dest: document.getElementById("dest").value,
     list: document.getElementById("list").value,
     owner: document.getElementById("owner").value,
+    under: underFolder,
     sha256: document.getElementById("scan-sha256").value,
     resume: document.getElementById("scan-resume").checked,
     noAi: document.getElementById("scan-no-ai").checked,
@@ -471,6 +494,7 @@ function restoreLocal() {
   if (data.dest) document.getElementById("dest").value = data.dest;
   if (data.list) document.getElementById("list").value = data.list;
   if (data.owner) document.getElementById("owner").value = data.owner;
+  if (typeof data.under === "string") underFolder = data.under;
   if (data.sha256) document.getElementById("scan-sha256").value = data.sha256;
   if (typeof data.resume === "boolean") document.getElementById("scan-resume").checked = data.resume;
   if (typeof data.noAi === "boolean") document.getElementById("scan-no-ai").checked = data.noAi;
@@ -836,6 +860,7 @@ async function load(reset) {
   renderOwnerCounts(payload.owner_counts);
   renderCounts(payload.counts, payload.count_sizes);
   renderGroups(payload.groups, payload.group_sizes);
+  showFolderBar(payload);
   render();
 }
 document.getElementById("apply").addEventListener("click", () => { remember(); load(true); });
@@ -971,6 +996,140 @@ document.getElementById("rebuild-reports").addEventListener("click", async (ev) 
     ev.target.disabled = false;
   }
 });
+
+// Folder view. underFolder is the folder both views show: the file table lists every file below it, and the
+// folder table totals each child folder under the same filters, so its rows add up to the listed total.
+const FOLDER_ROWS = 1000;
+let underFolder = "";
+let foldersOpen = false;
+let folderViewGen = 0;
+function setUnder(folder) {
+  underFolder = folder || "";
+  remember();
+  load(true);
+}
+function showFolderBar(payload) {
+  const crumbs = document.getElementById("under-crumbs");
+  crumbs.innerHTML = "";
+  const parts = underFolder ? underFolder.split("/") : [];
+  ["Root"].concat(parts).forEach((name, index) => {
+    if (index) crumbs.appendChild(document.createTextNode(" / "));
+    const crumb = document.createElement(index < parts.length ? "button" : "strong");
+    crumb.textContent = name;
+    if (index < parts.length) {
+      crumb.type = "button";
+      crumb.className = "link";
+      crumb.addEventListener("click", () => setUnder(parts.slice(0, index).join("/")));
+    }
+    crumbs.appendChild(crumb);
+  });
+  setText("under-total", fileCount(payload.total) + " · " + formatSize(payload.total_size));
+  if (foldersOpen) loadFolders();
+}
+function showFolders(open) {
+  foldersOpen = open;
+  document.getElementById("folders-view").hidden = !open;
+  document.querySelector("#panel-review .table-wrap").hidden = open;
+  const toggle = document.getElementById("folders-toggle");
+  toggle.textContent = open ? "Show files here" : "Folders";
+  toggle.title = open ? "List the files below this folder" : "Show the size of each folder here";
+  if (open) loadFolders();
+}
+async function loadFolders() {
+  const gen = ++folderViewGen;
+  const q = params();
+  q.set("parent", underFolder);
+  let view = null;
+  try {
+    const response = await fetch("/api/folders?" + q.toString());
+    if (response.ok) view = await response.json();
+  } catch (err) {
+    view = null;
+  }
+  if (gen === folderViewGen) renderFolders(view);
+}
+function folderCell(content) {
+  const td = document.createElement("td");
+  if (content instanceof Node) td.appendChild(content);
+  else td.textContent = content;
+  return td;
+}
+function renderFolders(view) {
+  const body = document.getElementById("folder-rows");
+  body.innerHTML = "";
+  const note = text => {
+    const td = folderCell(text);
+    td.colSpan = 8;
+    td.className = "empty";
+    const tr = document.createElement("tr");
+    tr.appendChild(td);
+    body.appendChild(tr);
+  };
+  if (!view) { note("Could not load the folders."); return; }
+  if (view.no_scan) { note("No scan in this folder yet."); return; }
+  const folders = view.folders || [];
+  const here = view.here || {files: 0, size: 0};
+  if (here.files) body.appendChild(folderRow({name: "(files directly here)", files: here.files, size: here.size}));
+  folders.slice(0, FOLDER_ROWS).forEach(row => body.appendChild(folderRow(row)));
+  if (folders.length > FOLDER_ROWS) note("Showing the " + FOLDER_ROWS.toLocaleString() + " largest of " + folders.length.toLocaleString() + " folders.");
+  if (!folders.length && !here.files) note("No files match these filters here.");
+}
+function folderRow(row) {
+  // The row without a path holds the files directly here: nothing to open, and a mark by folder would reach below.
+  const count = n => n ? Number(n).toLocaleString() : "";
+  const counts = row.counts || {};
+  const marks = row.owner_counts || {};
+  let name = row.name;
+  const actions = document.createElement("span");
+  if (row.path) {
+    name = document.createElement("button");
+    name.type = "button";
+    name.className = "link";
+    name.textContent = row.name;
+    name.title = "Open this folder";
+    name.addEventListener("click", () => setUnder(row.path));
+    [["Keep", "keep"], ["Not needed", "discard"], ["Clear", null]].forEach(([label, decision]) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = label;
+      btn.addEventListener("click", () => markFolder(row.path, decision, btn));
+      actions.appendChild(btn);
+    });
+  }
+  const marked = [marks.keep ? "keep " + count(marks.keep) : "", marks.discard ? "not needed " + count(marks.discard) : ""];
+  const tr = document.createElement("tr");
+  [name, count(row.files), formatSize(row.size), count(counts.KEEP), count(counts.REVIEW), count(counts.DELETE),
+    marked.filter(Boolean).join(" · "), actions].forEach(cell => tr.appendChild(folderCell(cell)));
+  return tr;
+}
+async function markFolder(folder, decision, button) {
+  // The files the row counts: the current filters below this folder, gathered across pages like "Select all filtered".
+  const label = decision === "keep" ? "keep" : decision === "discard" ? "not needed" : "";
+  button.disabled = true;
+  try {
+    const q = params();
+    q.set("under", folder);
+    q.set("paths_only", "1");
+    const response = await fetch("/api/files?" + q.toString());
+    const payload = await response.json();
+    const paths = (payload.files || []).map(file => file.path);
+    if (!paths.length) { setText("folder-note", "No listed files in " + folder + "."); return; }
+    const question = label
+      ? "Mark " + fileCount(paths.length) + " in " + folder + " as " + label + "? Any earlier mark is replaced."
+      : "Clear the marks on " + fileCount(paths.length) + " in " + folder + "?";
+    if (!window.confirm(question)) return;
+    const posted = await fetch("/api/decide", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({paths, decision})});
+    if (!posted.ok) { setText("folder-note", (await posted.text()) || "The marks were not saved."); return; }
+    const changed = fileCount((await posted.json()).changed);
+    setText("folder-note", (label ? "Marked " + changed + " as " + label : "Cleared the marks on " + changed) + " in " + folder + ".");
+    load(false);
+  } catch (err) {
+    setText("folder-note", "The page could not reach the local server.");
+  } finally {
+    button.disabled = false;
+  }
+}
+document.getElementById("folders-toggle").addEventListener("click", () => showFolders(!foldersOpen));
 
 function scanSettings() {
   const temperature = document.getElementById("scan-temperature").value;
@@ -1427,6 +1586,9 @@ class AuditHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/file":
             self._file_details(parse_qs(parsed.query))
             return
+        if parsed.path == "/api/folders":
+            self._send_json(200, query_folders(self.server.audit_out, parse_qs(parsed.query)))
+            return
         if parsed.path == "/api/browse":
             self._browse(parse_qs(parsed.query))
             return
@@ -1675,8 +1837,7 @@ def query_files(out: Path | str, query: dict[str, list[str]]) -> dict:
     database.open()
     try:
         conn = database.conn
-        conn.create_function("casefold", 1, _casefold, deterministic=True)
-        conn.create_function("review_group", 3, _sql_review_group, deterministic=True)
+        _sql_functions(conn)
         result["source"] = database.get_meta("source_root") or ""
         _fill_page(conn, out, query, result)
     finally:
@@ -1684,6 +1845,12 @@ def query_files(out: Path | str, query: dict[str, list[str]]) -> dict:
     return result
 
 
+def _sql_functions(conn) -> None:
+    conn.create_function("casefold", 1, _casefold, deterministic=True)
+    conn.create_function("review_group", 3, _sql_review_group, deterministic=True)
+
+
+_FILES = "coalesce(is_dir, 0) = 0"  # folders have rows in `files` too
 _NEAR = "coalesce(json_extract(evidence, '$.near_threshold'), 0) != 0"
 # ponytail: the group is worked out in Python for each REVIEW row on every request (about 1 s per 100k REVIEW
 # files); store it at decide time if REVIEW lists grow past that.
@@ -1703,49 +1870,20 @@ _SORTS = {
 
 
 def _fill_page(conn, out: Path | str, query: dict[str, list[str]], result: dict) -> None:
-    files = "coalesce(is_dir, 0) = 0"
     row = conn.execute(
         f"SELECT count(*), sum(list_ = '1'), sum(list_ = '2'), sum(list_ = '3'), sum({_NEAR}), sum(size), "
         "sum(CASE WHEN list_ = '1' THEN size END), sum(CASE WHEN list_ = '2' THEN size END), "
-        f"sum(CASE WHEN list_ = '3' THEN size END), sum(CASE WHEN {_NEAR} THEN size END) FROM files WHERE {files}"
+        f"sum(CASE WHEN list_ = '3' THEN size END), sum(CASE WHEN {_NEAR} THEN size END) FROM files WHERE {_FILES}"
     ).fetchone()
     lists = ("all", "1", "2", "3", "near")
     result["lists"] = dict(zip(lists, (value or 0 for value in row[:5]), strict=True))
     result["list_sizes"] = dict(zip(lists, (value or 0 for value in row[5:]), strict=True))
-    where, params = [files], []
-
-    def keep(clause: str, *values) -> None:
-        where.append(clause)
-        params.extend(values)
-
-    which = _one(query, "list") or "1"
-    if which == "near":
-        keep(_NEAR)
-    elif which != "all":
-        keep("list_ = ?", which)
-    if category := _one(query, "category").casefold():
-        keep("instr(casefold(coalesce(category, '')), ?) > 0", category)
-    if pool := _one(query, "pool").casefold():
-        keep("casefold(coalesce(pool, '')) = ?", pool)
-    if folder := _one(query, "path").casefold():
-        keep("(instr(casefold(path), ?) > 0 OR instr(casefold(rel_path), ?) > 0)", folder, folder)
-    if ext := _one(query, "ext").casefold().lstrip("."):
-        keep("ext = ?", ext)
-    if (minimum := _int(_one(query, "min"))) is not None:
-        keep("size >= ?", minimum)
-    if (maximum := _int(_one(query, "max"))) is not None:
-        keep("size <= ?", maximum)
-    if text := _one(query, "q").casefold():
-        blob = "path || ' ' || rel_path || ' ' || name || ' ' || coalesce(summary, '') || ' ' || coalesce(content_sample, '')"
-        keep(f"instr(casefold({blob}), ?) > 0", text)
+    # The owner marks count before the owner filter; the verdict and group chips count before theirs.
+    where, params = _filters(query, skip=("owner", "verdict", "group"))
     joined = f"{_OWNED} WHERE {' AND '.join(where)}"
     marks = conn.execute(f"SELECT sum(decision = 'keep'), sum(decision = 'discard') {joined}", params).fetchone()
     result["owner_counts"] = {"keep": marks[0] or 0, "discard": marks[1] or 0}
-    owner = _one(query, "owner").casefold()
-    if owner in {"keep", "discard"}:
-        keep("decision = ?", owner)
-    elif owner == "none":
-        keep("decision IS NULL")
+    where, params = _filters(query, skip=("verdict", "group"))
     verdict = _one(query, "verdict").casefold()
     group_filter = _one(query, "group")
     # One pass: verdict chips (before the verdict filter), group chips (before the group filter), total.
@@ -1764,10 +1902,7 @@ def _fill_page(conn, out: Path | str, query: dict[str, list[str]], result: dict)
         if not group_filter or group == group_filter:
             result["total"] += count
             result["total_size"] += size
-    if verdict:
-        keep("casefold(coalesce(verdict, '')) = ?", verdict)
-    if group_filter:
-        keep(f"({_GROUP}) = ?", group_filter)
+    where, params = _filters(query)
     order = _SORTS.get(_one(query, "sort"), "casefold(coalesce(rel_path, ''))")
     direction = "DESC" if _one(query, "order").casefold() == "desc" else "ASC"
     page = f"{_OWNED} WHERE {' AND '.join(where)} ORDER BY {order} {direction}, path LIMIT ? OFFSET ?"
@@ -1780,6 +1915,92 @@ def _fill_page(conn, out: Path | str, query: dict[str, list[str]], result: dict)
     result["files"] = [
         _file_row(out, Database._from_row(row), row["grp"], row["owner"] or "", bool(row["owner_stale"])) for row in rows
     ]
+
+
+def _filters(query: dict[str, list[str]], skip: tuple[str, ...] = ()) -> tuple[list[str], list]:
+    """The WHERE clauses and their values for the filters of /api/files and /api/folders, except those in `skip`.
+
+    The clauses read `files` joined with `owner_decisions` (_OWNED).
+    """
+    query = {key: value for key, value in query.items() if key not in skip}
+    where, params = [_FILES], []
+
+    def keep(clause: str, *values) -> None:
+        where.append(clause)
+        params.extend(values)
+
+    which = _one(query, "list") or "1"
+    if which == "near":
+        keep(_NEAR)
+    elif which != "all":
+        keep("list_ = ?", which)
+    if category := _one(query, "category").casefold():
+        keep("instr(casefold(coalesce(category, '')), ?) > 0", category)
+    if pool := _one(query, "pool").casefold():
+        keep("casefold(coalesce(pool, '')) = ?", pool)
+    if folder := _one(query, "path").casefold():
+        keep("(instr(casefold(path), ?) > 0 OR instr(casefold(rel_path), ?) > 0)", folder, folder)
+    if under := _one(query, "under").strip("/"):
+        # Compared as text: LIKE would read the % and _ in a folder such as 50%_off as wildcards.
+        keep("substr(rel_path, 1, ?) = ?", len(under) + 1, under + "/")
+    if ext := _one(query, "ext").casefold().lstrip("."):
+        keep("ext = ?", ext)
+    if (minimum := _int(_one(query, "min"))) is not None:
+        keep("size >= ?", minimum)
+    if (maximum := _int(_one(query, "max"))) is not None:
+        keep("size <= ?", maximum)
+    if text := _one(query, "q").casefold():
+        blob = "path || ' ' || rel_path || ' ' || name || ' ' || coalesce(summary, '') || ' ' || coalesce(content_sample, '')"
+        keep(f"instr(casefold({blob}), ?) > 0", text)
+    owner = _one(query, "owner").casefold()
+    if owner in {"keep", "discard"}:
+        keep("decision = ?", owner)
+    elif owner == "none":
+        keep("decision IS NULL")
+    if verdict := _one(query, "verdict").casefold():
+        keep("casefold(coalesce(verdict, '')) = ?", verdict)
+    if group := _one(query, "group"):
+        keep(f"({_GROUP}) = ?", group)
+    return where, params
+
+
+def query_folders(out: Path | str, query: dict[str, list[str]]) -> dict:
+    """Totals per child folder of `parent` and for the files directly in it, under the /api/files filters."""
+    path = Path(out) / "database" / "file_audit.sqlite"
+    parent = _one(query, "parent").strip("/")
+    result = {"parent": parent, "folders": [], "here": {"files": 0, "size": 0}, "no_scan": not path.is_file()}
+    if result["no_scan"]:
+        return result  # as in query_files: never leave an empty database behind
+    prefix = parent + "/" if parent else ""
+    where, params = _filters(query)
+    if prefix:
+        where.append("substr(rel_path, 1, ?) = ?")
+        params += [len(prefix), prefix]
+    rest = f"substr(rel_path, {len(prefix) + 1})"  # the path below `parent`; the start is a number from len()
+    inside = f"{_OWNED} WHERE {' AND '.join(where)}"
+    with Database(path) as database:
+        _sql_functions(database.conn)
+        rows = database.conn.execute(
+            f"SELECT substr({rest}, 1, instr({rest}, '/') - 1) AS child, count(*), sum(size), "
+            "sum(verdict = 'KEEP'), sum(verdict = 'REVIEW'), sum(verdict = 'DELETE'), "
+            f"sum(decision = 'keep'), sum(decision = 'discard') {inside} AND instr({rest}, '/') > 0 "
+            "GROUP BY child ORDER BY sum(size) DESC, child",
+            params,
+        ).fetchall()
+        here = database.conn.execute(f"SELECT count(*), sum(size) {inside} AND instr({rest}, '/') = 0", params).fetchone()
+    result["folders"] = [
+        {
+            "name": child,
+            "path": prefix + child,
+            "files": files,
+            "size": size or 0,
+            "counts": {"KEEP": kept or 0, "REVIEW": review or 0, "DELETE": delete or 0},
+            "owner_counts": {"keep": marked or 0, "discard": discarded or 0},
+        }
+        for child, files, size, kept, review, delete, marked, discarded in rows
+    ]
+    result["here"] = {"files": here[0], "size": here[1] or 0}
+    return result
 
 
 def _file_row(out: Path | str, rec, group: str, owner: str = "", owner_stale: bool = False) -> dict:
