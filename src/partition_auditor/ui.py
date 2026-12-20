@@ -1635,7 +1635,7 @@ function detailsRows(pairs) {
     const dt = document.createElement("dt");
     dt.textContent = label;
     const dd = document.createElement("dd");
-    dd.textContent = Array.isArray(value) ? value.join("; ") : String(value);
+    dd.textContent = Array.isArray(value) ? value.join("; ") : typeof value === "object" ? JSON.stringify(value) : String(value);
     dl.appendChild(dt);
     dl.appendChild(dd);
   });
