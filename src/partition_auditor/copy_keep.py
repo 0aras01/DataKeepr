@@ -19,6 +19,7 @@ from .scanner import open_read_only
 
 MANIFEST_NAME = "copy_manifest.json"
 LOG_NAME = "copy_log.csv"
+LOG_FIELDS = ["path", "rel_path", "status", "sha256", "error"]
 
 
 def destination_path(destination: Path, rel_path: str, *, platform: str | None = None) -> Path:
@@ -57,12 +58,26 @@ def copy_selected(out: Path | str, destination: Path | str, paths: list[str], pr
         for index, path in enumerate(paths, start=1):
             result = _copy_one(database, Path(destination), path)
             results.append(result)
+            append_log(out_path, result)
             if progress is not None:
                 progress(result, index, len(paths))
     finally:
         database.close()
     _write_manifest(out_path, results)
     return results
+
+
+def append_log(out: Path | str, result: dict) -> None:
+    """Append one result to copy_log.csv under the audit folder; the header goes in a new file."""
+    out_path = Path(out)
+    out_path.mkdir(parents=True, exist_ok=True)
+    log_path = out_path / LOG_NAME
+    new_file = not log_path.exists()
+    with log_path.open("a", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=LOG_FIELDS)
+        if new_file:
+            writer.writeheader()
+        writer.writerow({key: result.get(key, "") for key in LOG_FIELDS})
 
 
 def _copy_one(database: Database, destination: Path, path: str) -> dict:
@@ -138,11 +153,3 @@ def _is_inside(path: Path, root: Path) -> bool:
 def _write_manifest(out: Path, results: list[dict]) -> None:
     out.mkdir(parents=True, exist_ok=True)
     (out / MANIFEST_NAME).write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
-    log_path = out / LOG_NAME
-    new_file = not log_path.exists()
-    with log_path.open("a", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=["path", "rel_path", "status", "sha256", "error"])
-        if new_file:
-            writer.writeheader()
-        for item in results:
-            writer.writerow({key: item.get(key, "") for key in writer.fieldnames})

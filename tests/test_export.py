@@ -1,11 +1,14 @@
+import csv
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from partition_auditor import copy_keep
 from partition_auditor.controller import run_scan
 from partition_auditor.db import Database
-from partition_auditor.export import plan_export, space_problem
+from partition_auditor.export import ExportJob, ExportRequestError, ExportSettings, plan_export, space_problem
+from tests.fs_snapshot import content_snapshot, metadata_snapshot
 
 LISTS = {
     "umowa.txt": ("1", "KEEP"),
@@ -75,3 +78,60 @@ def test_an_export_without_room_is_refused_before_it_starts(tmp_path: Path, monk
     empty = SimpleNamespace(total=2**40, used=0, free=2**40)
     monkeypatch.setattr("partition_auditor.export.shutil.disk_usage", lambda path: empty)
     assert space_problem(tmp_path / "new" / "rescue", plan, archive=True) is None
+
+
+def test_a_missing_or_unknown_selection_is_refused_by_the_job(tmp_path: Path):
+    _source, output = _audit(tmp_path)
+    with pytest.raises(ExportRequestError, match="select must be list1, keep or paths"):
+        ExportJob().start(output, ExportSettings(destination=str(tmp_path / "rescue")))
+    with pytest.raises(ExportRequestError, match="select must be list1, keep or paths"):
+        ExportJob().start(output, ExportSettings(select="all", destination=str(tmp_path / "rescue")))
+
+
+def test_a_folder_export_runs_in_the_background_and_leaves_the_source_alone(tmp_path: Path):
+    source, output = _audit(tmp_path)
+    before = (metadata_snapshot(source), content_snapshot(source))
+    job = ExportJob()
+    job.start(output, ExportSettings(select="list1", format="folder", destination=str(tmp_path / "rescue")))
+    status = job.wait(timeout=30)
+    assert (status["state"], status["copied"], status["failed"]) == ("finished", 3, 0)
+    assert (tmp_path / "rescue" / "Users" / "Jan" / "umowa.txt").read_bytes() == b"umowa.txt"
+    with (tmp_path / "rescue" / "_partition_auditor_export.csv").open(encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    assert sorted(row["rel_path"] for row in rows) == [
+        "Users/Jan/faktura.pdf",
+        "Users/Jan/umowa.txt",
+        "Users/Jan/zdjecie.jpg",
+    ]
+    assert {row["status"] for row in rows} == {"copied"}
+    assert (metadata_snapshot(source), content_snapshot(source)) == before
+
+
+def test_a_stopped_folder_export_keeps_its_log_and_a_rerun_skips_what_is_done(tmp_path: Path, monkeypatch):
+    _source, output = _audit(tmp_path)
+    job = ExportJob()
+    real = copy_keep._copy_one
+
+    def first_then_stop(database, destination, path):
+        result = real(database, destination, path)
+        job.stop()
+        return result
+
+    monkeypatch.setattr("partition_auditor.export._copy_one", first_then_stop)
+    settings = ExportSettings(select="list1", format="folder", destination=str(tmp_path / "rescue"))
+    job.start(output, settings)
+    status = job.wait(timeout=30)
+    assert (status["state"], status["copied"]) == ("stopped", 1)
+    with (output / "copy_log.csv").open(encoding="utf-8") as handle:
+        assert len(list(csv.DictReader(handle))) == 1
+    monkeypatch.setattr("partition_auditor.export._copy_one", real)
+    job.start(output, settings)
+    status = job.wait(timeout=30)
+    assert (status["state"], status["skipped"], status["copied"]) == ("finished", 1, 2)
+
+
+def test_an_export_into_the_source_is_refused(tmp_path: Path):
+    source, output = _audit(tmp_path)
+    with pytest.raises(ValueError):
+        ExportJob().start(output, ExportSettings(select="list1", destination=str(source / "rescue")))
+    assert not (source / "rescue").exists()
