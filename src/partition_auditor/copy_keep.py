@@ -66,13 +66,11 @@ def _copy_one(database: Database, destination: Path, path: str) -> dict:
         if not _is_inside(source_file, source_root.resolve()):
             return {"path": path, "status": "failed", "error": "path is outside the scanned source"}
         target = destination_path(destination, record.rel_path)
-        if target.exists() and _sha256(target, read_only=False) == _sha256(source_file, read_only=True):
-            return {
-                "path": path,
-                "rel_path": record.rel_path,
-                "status": "skipped",
-                "sha256": _sha256(target, read_only=False),
-            }
+        # A resumed export reads each earlier copy once, and only when its size already matches.
+        if target.exists() and target.stat().st_size == source_file.stat().st_size:
+            existing = _sha256(target, read_only=False)
+            if existing == _sha256(source_file, read_only=True):
+                return {"path": path, "rel_path": record.rel_path, "status": "skipped", "sha256": existing}
         target.parent.mkdir(parents=True, exist_ok=True)
         digest = _copy_bytes(source_file, target)
         _copy_times(source_file, target)

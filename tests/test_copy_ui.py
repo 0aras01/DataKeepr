@@ -44,7 +44,7 @@ def test_copy_verifies_hash_preserves_time_and_resumes(tmp_path: Path):
     assert copied.read_bytes() == original.read_bytes()
     assert copied.stat().st_mtime_ns == original.stat().st_mtime_ns
     assert _export(output, destination, path)["skipped"] == 1
-    copied.write_bytes(b"tampered")
+    copied.write_bytes(b"x" * original.stat().st_size)  # same size, other bytes: only the hash can tell
     assert _export(output, destination, path)["copied"] == 1
     assert copied.read_bytes() == original.read_bytes()
     with (destination / MANIFEST_NAME).open(encoding="utf-8") as handle:
