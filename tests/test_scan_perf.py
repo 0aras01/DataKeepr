@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
-import time
 from pathlib import Path
 
 from partition_auditor.cli import main
@@ -164,3 +162,19 @@ def test_fast_keep_review_is_compact(tmp_path: Path):
     # Compact list: one line per file, not a ## section each.
     assert text.count("## `") == 0
     assert "files." in text or "files" in text.lower()
+
+
+def test_deferred_msi_keeps_a_type_so_its_signature_is_checked(tmp_path: Path):
+    from partition_auditor.content import _should_check_signature
+
+    source = tmp_path / "part"
+    source.mkdir()
+    (source / "setup.msi").write_bytes(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 64)
+    output = tmp_path / "out"
+    run_scan(source, output, enable_ai=False, mode="full")
+    with Database(output / "database" / "file_audit.sqlite") as db:
+        msi = next(rec for rec in db.iter_files() if rec.name == "setup.msi")
+    assert msi.evidence.get("content_deferred") is True
+    assert msi.magic_type == "ole"
+    msi.evidence.pop("authenticode", None)
+    assert _should_check_signature(msi)

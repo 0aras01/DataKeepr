@@ -1,6 +1,7 @@
 """Folder pass (Docs/superpowers/specs/2026-12-18-folder-pass-design.md). No network."""
 
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -176,3 +177,18 @@ def test_scan_runs_the_folder_pass_first_and_files_carry_the_role(tmp_path: Path
     assert any("folder holds user content (trip notes)" in reason for reason in rec.reasons)
     report = (tmp_path / "out" / "classification.md").read_text(encoding="utf-8")
     assert "Folder pass: 1 of 1 folders got a role" in report
+
+
+def test_folder_requests_can_run_side_by_side(tmp_path: Path):
+    db = _db(tmp_path, *(_rec(f"F{i}/a.dat", size=5) for i in range(15)))  # 15 folders = 3 requests of 5
+    together = threading.Barrier(3, timeout=5)  # passes only when three requests wait at once
+    answers = FolderClient()
+
+    class Concurrent:
+        def complete(self, *, model, messages, timeout):
+            together.wait()
+            return answers.complete(model=model, messages=messages, timeout=timeout)
+
+    config = ClassifierConfig(max_retries=0, retry_backoff=0, parallel_requests=3)
+    assert run_folder_pass(db, config, Concurrent()) == (15, 15)
+    db.close()

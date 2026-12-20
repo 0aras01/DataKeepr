@@ -1,34 +1,34 @@
 from partition_auditor.db import Database
-from partition_auditor.models import FileRecord, make_record
+from partition_auditor.models import make_record
 
 
 def _sample(**overrides):
-    fields = dict(
-        path=r"D:\Users\Jan\Documents\umowa.pdf",
-        rel_path="Users/Jan/Documents/umowa.pdf",
-        name="umowa.pdf",
-        ext="pdf",
-        size=12345,
-        owner_sid="S-1-5-21-1000",
-        zone_id=3,
-        zone_host="https://example.pl",
-        ads_names=["Zone.Identifier", "favicon"],
-        magic_type="pdf",
-        quick_hash="abc123",
-        scan_error=None,
-        pool="B",
-        verdict="KEEP",
-        confidence=0.98,
-        subcategory="KEEP_HIGH_VALUE",
-        list_="1",
-        reasons=["Legal document", "Contains contract terms"],
-        evidence={"rule": "pool_b", "model": "test-model", "prompt_version": 1},
-        ai={"category": "legal_document", "language": "pl"},
-        content_sample="Umowa o świadczenie usług…",
-        summary="A service contract.",
-        language="pl",
-        dup_of=None,
-    )
+    fields = {
+        "path": r"D:\Users\Jan\Documents\umowa.pdf",
+        "rel_path": "Users/Jan/Documents/umowa.pdf",
+        "name": "umowa.pdf",
+        "ext": "pdf",
+        "size": 12345,
+        "owner_sid": "S-1-5-21-1000",
+        "zone_id": 3,
+        "zone_host": "https://example.pl",
+        "ads_names": ["Zone.Identifier", "favicon"],
+        "magic_type": "pdf",
+        "quick_hash": "abc123",
+        "scan_error": None,
+        "pool": "B",
+        "verdict": "KEEP",
+        "confidence": 0.98,
+        "subcategory": "KEEP_HIGH_VALUE",
+        "list_": "1",
+        "reasons": ["Legal document", "Contains contract terms"],
+        "evidence": {"rule": "pool_b", "model": "test-model", "prompt_version": 1},
+        "ai": {"category": "legal_document", "language": "pl"},
+        "content_sample": "Umowa o świadczenie usług…",
+        "summary": "A service contract.",
+        "language": "pl",
+        "dup_of": None,
+    }
     fields.update(overrides)
     return make_record(**fields)
 

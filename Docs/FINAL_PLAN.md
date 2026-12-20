@@ -70,7 +70,7 @@ Nothing on the scanned partition is ever deleted, moved, renamed or modified by 
 6. **Metadata Extractor** — EXIF (`Pillow`/ExifTool), ID3 (`mutagen`), Office/PDF properties, video metadata (FFprobe). Read-only; metadata is treated as a hint, not as fact.
 7. **Content Extractor** — text from PDF, DOC/DOCX/ODT/RTF, XLS/XLSX/ODS/CSV, PPT/PPTX/ODP, TXT/MD/HTML/XML/JSON; OCR (Tesseract `pol` + `eng`) for scans and images of documents; archive content *listing*; manifests of code projects; optional local vision model for photos; optional local transcription for audio/video. Every extraction has a time and size limit and reports its status (`full` / `partial` / `metadata_only` / `failed`).
 8. **Duplicate & Similarity Analyzer** — xxHash64 quick hash for identical files, NTFS file ID for hard links, SHA-256 for the final lists (configurable: all files), perceptual hash (pHash/dHash) for similar images, optional BGE-M3 embeddings for near-duplicate documents. Never assumes that a similar file is redundant.
-9. **AI Classifier** — two-pass classification with a local LLM, validated JSON output, result cache keyed by (quick hash, model, prompt version).
+9. **AI Classifier** — two-pass classification with a local LLM, validated JSON output, result cache keyed by (what the model is shown about the file, pass, model, prompt version).
 10. **Rules & Decision Engine** — assigns every file to a triage pool, applies the hard overrides of §9.1, enforces the conjunctive conditions for List 2, and produces List 1, List 2 and Register 3.
 11. **Report Generator** — Markdown, CSV, JSON and a static HTML report with thumbnails (Jinja2), plus the SQLite database.
 
@@ -235,8 +235,9 @@ For each Pool C file the prompt contains:
 
 - **Pass 1 (cheap).** A heuristic scorer or a small local model (e.g. a 4B-class model) evaluates every Pool C file. Files that land clearly in the KEEP or DELETE band with no safety-rule conflict are finished; everything in the uncertain band goes to pass 2.
 - **Pass 2 (strong).** A larger local model (Qwen3-8B Q4_K_M, or bigger if the benchmark on the Arc B50 allows it) re-evaluates only the uncertain files, with few-shot examples drawn from the calibration set (§13).
-- Requests are batched (20–50 files per request for the local model; larger batches are acceptable for an API backend), temperature 0.
-- Results are cached by (quick hash, model, prompt version) and never recomputed for unchanged files.
+- Requests are batched (20–50 files per request for the local model; larger batches are acceptable for an API backend), temperature 0. The pass-2 model, which also runs the folder pass, may get its own temperature (`--temperature-pass2`) when the pass-1 model accepts only its default; repeatable decisions need a pass-2 model at 0.
+- Results are cached by what the model was shown (the file's prompt context and the pass), model and prompt version, so an answer is reused only for unchanged input: a copy in another folder or a sample read better by a newer extractor is asked again. A resumed scan does not ask again about files it already finished.
+- Requests may run side by side (`--parallel-requests`, 1-8, default 1). Worker threads only call the model; the scan's own thread applies the answers in batch order and alone writes the database. A local single-GPU server gains nothing; a remote gateway can usually take 4. HTTP 429/503 with `Retry-After` waits what the server asks, at most 60 s. Every request is counted by phase, model and failure type in `summary.json` (`model_requests`) and `logs/scan.log`.
 
 ### 8.3 Response schema
 
@@ -295,7 +296,7 @@ The model runs locally so that no file content leaves the machine and no token c
 | OneDrive placeholder, reparse point, offline attribute | Register 3 (`UNSCANNED_REPARSE_POINT`), never List 2 |
 | Access denied, read error, encrypted or corrupted file | Register 3, never List 2 |
 | Extension / content mismatch | never List 2 by rule; goes to AI |
-| Duplicate (same hash or file ID) of a List 1 file | stays on List 1, flagged `REVIEW_DUPLICATE` with a reference to the original |
+| Identical copy (same size and full SHA-256) of a file that stays on List 1 | List 2 with a reference to the kept copy, whatever its type (owner decision 2026-12-20). The kept copy is a KEEP file before a REVIEW one, then one not named like a copy (`x (1)`, `x - Copy`) and not on the Desktop or in Downloads; its reasons say how many copies went to List 2. Copies inside a project, a repository or a system tree stay where they are. Without a full digest for every copy (fast mode, a read error) a copy of a List 1 file stays on List 1, flagged `REVIEW_DUPLICATE` |
 | Duplicate of a known system file (WinSxS hard link, identical system binary) | List 2 with reason "duplicate of system file" |
 | AI response fails validation | `REVIEW` |
 | `$Recycle.Bin` | contents enumerated with original paths (from the `$I*` files) and listed in Register 3 / a dedicated REVIEW section; the user decides |
@@ -323,7 +324,7 @@ A file may appear on List 2 only when **all** of the following hold:
 1. the combined confidence is at least 0.90 (rule-based Pool A entries count as 1.0 with the rule as evidence);
 2. type and role of the file were recognised with sufficient certainty;
 3. no indication of personal, unique or future value was found;
-4. the file is outside every high-risk category (§6.4), and outside every protected area unless a second, independent proof says it can be obtained again (owner decision 2026-12-19): a valid Authenticode signature, or a model `DELETE` of at least 0.95 (`protected_area_delete_confidence`) with no uncertainties in a folder the folder pass judged `reproducible`. A file the folder pass named unique, a `user_content` folder and the Visual Studio caches `.vs`/`ipch` never qualify; build output next to its project already does (rule-based);
+4. the file is outside every high-risk category (§6.4), and outside every protected area unless a second, independent proof says it can be obtained again (owner decision 2026-12-19): a valid Authenticode signature, a model `DELETE` of at least 0.95 (`protected_area_delete_confidence`) with no uncertainties in a folder the folder pass judged `reproducible`, or a fact read from the file itself (owner decision 2026-12-20): an empty file outside projects and system trees (not a personal type), a certificate without a private key, a shortcut that only starts a program, a NuGet package signed by the nuget.org repository, a Jenkins plugin whose manifest names the Jenkins project, an identical copy (SHA-256) of a file that stays on List 1, or a copy of an archive member next to it whose CRC32 agrees. Apart from the facts, a file the folder pass named unique, a `user_content` folder and the Visual Studio caches `.vs`/`ipch` never qualify; build output next to its project already does (rule-based). A fact needs no model answer, so the model's doubts do not hold it back; a certificate that holds a private key is KEEP and a NuGet package without the nuget.org signature is REVIEW;
 5. extraction revealed no relevant user content;
 6. there are no unresolved conflicts, read errors or uncertainties;
 7. the recommendation is backed by concrete, recorded evidence.
@@ -393,7 +394,8 @@ Reports are sortable and filterable by path, size, category, confidence and reco
 
 ## 11. Duplicate and similarity analysis
 
-- Identical files: xxHash64 during the scan, SHA-256 confirmation for the final lists; NTFS file ID to collapse WinSxS ↔ System32 hard links.
+- Identical files: xxHash64 during the scan; above 256 KiB it samples three windows, so the content pass reads the full SHA-256 of every file that shares size and quick hash with another, and only an equal SHA-256 makes a copy (§9.1). Empty files are never copies of each other. NTFS file ID collapses WinSxS ↔ System32 hard links.
+- Unpacked archives: a file in `X/` (or in the archive's own folder when the members sit under a top folder `X/`) next to `X.zip`, `X.7z` or `X.tar` with the same path and size as a member is a copy; the content pass compares its CRC32 with the member's (zip, 7z), and a different CRC32 means the file changed after unpacking. A `.7z` is only listed, by 7-Zip when it is installed (`7z l`, never unpacked), and the archive itself stays on manual review; its reasons say how many unpacked files on List 2 rely on it.
 - Similar images: perceptual hashing.
 - Similar documents: optional BGE-M3 embeddings with clustering.
 - A similar or identical file is **never** declared redundant on that basis alone; the group is reported and the decision follows the rules in §9.1.
@@ -505,6 +507,11 @@ Hard overrides; List 1 with sub-categories; List 2 with the conjunctive 90 % che
 
 ### Stage 5 — Safety and performance tests
 Test on a partition copy; interruption and resume; access-denied files; damaged and encrypted files; highly compressed archives; junctions and reparse points; hash comparison before/after; RAM, VRAM, CPU and duration measurements at target scale (100 000+ files).
+**Measured (2026-12-20).**
+- A real 326-file tree without the model: the content pass took 44.9 s, 98% of it pdfminer's text-box grouping on 9 PDFs. Reading PDF text with `LAParams(boxes_flow=None)` brought it to 6.8 s.
+- The same tree with the model through a remote gateway, one request at a time: folder pass 32.9 s, classify 425 s for 291 file answers, 91% of the scan.
+- `--parallel-requests` on a synthetic 102-file tree through the same gateway (pass 1 `gpt-6-luna`, pass 2 `gpt-6.1-terra`): 198 s with one request at a time (folder pass 17.1 s, classify 175.2 s, 19 requests) and 60 s with 4 (6.4 s and 47.9 s, 18 requests). No request was refused as busy, and every file got the same decision in both runs.
+- `benchmark --files 100000 --full`, no model: 172.8 s (578.6 files/s), peak memory 772.7 MB; walk 65.3 s, content 82.9 s, decide 14.7 s, reports 4.9 s. Memory stays under 1 GB, so records are still loaded as whole lists; streaming them waits for a scale where it does not.
 **Exit criterion:** confirmed absence of source modification, correct error reporting, stable operation at target scale.
 
 ---

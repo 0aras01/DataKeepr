@@ -3,11 +3,8 @@
 from __future__ import annotations
 
 import hashlib
-import io
 import os
 from pathlib import Path
-
-import pytest
 
 from partition_auditor.ntfs import FsMetadata
 from partition_auditor.scanner import (
@@ -56,8 +53,8 @@ def test_quick_hash_sampled_for_large_files_detects_middle_and_tail_changes(tmp_
     p3.write_bytes(tail_modified)
 
     h1, q1, d1 = _read_signals(str(p1), size=size, sha256=False, opener=open_read_only)
-    h2, q2, d2 = _read_signals(str(p2), size=size, sha256=False, opener=open_read_only)
-    h3, q3, d3 = _read_signals(str(p3), size=size, sha256=False, opener=open_read_only)
+    _h2, q2, d2 = _read_signals(str(p2), size=size, sha256=False, opener=open_read_only)
+    _h3, q3, d3 = _read_signals(str(p3), size=size, sha256=False, opener=open_read_only)
 
     assert len(h1) == 4096
     assert d1 is None and d2 is None and d3 is None
@@ -83,7 +80,7 @@ def test_parallel_io_workers_preserves_order_and_clean_paths(tmp_path: Path) -> 
     expected_texts = {}
     for idx in range(15):
         f = docs / f"doc_{idx:02d}.txt"
-        content = f"Dokument testowy numer {idx}\n".encode("utf-8")
+        content = f"Dokument testowy numer {idx}\n".encode()
         f.write_bytes(content)
         expected_texts[str(f)] = content
 

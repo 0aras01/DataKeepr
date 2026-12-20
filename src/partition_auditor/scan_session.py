@@ -22,6 +22,8 @@ _DEFAULT_SETTINGS = {
     "batch_size": 10,
     "timeout": 60,
     "temperature": None,
+    "temperature_pass2": None,
+    "parallel_requests": 1,
     "io_workers": 4,
 }
 
@@ -49,6 +51,8 @@ class ScanSettings:
     timeout: float
     io_workers: int = 4
     temperature: float | None = None  # None = the rules default (0)
+    temperature_pass2: float | None = None  # None = temperature
+    parallel_requests: int = 1
 
     def public(self) -> dict:
         timeout = self.timeout
@@ -64,6 +68,8 @@ class ScanSettings:
             "batch_size": self.batch_size,
             "timeout": timeout,
             "temperature": self.temperature,
+            "temperature_pass2": self.temperature_pass2,
+            "parallel_requests": self.parallel_requests,
             "io_workers": self.io_workers,
         }
 
@@ -92,8 +98,13 @@ def parse_scan_settings(body: dict, *, default_output: Path) -> ScanSettings:
     if timeout <= 0:
         raise ScanRequestError("timeout must be greater than 0")
     temperature = _number(body, "temperature", None)
-    if temperature is not None and not 0 <= temperature <= 2:
-        raise ScanRequestError("temperature must be from 0 to 2")
+    temperature_pass2 = _number(body, "temperature_pass2", None)
+    for name, value in (("temperature", temperature), ("temperature_pass2", temperature_pass2)):
+        if value is not None and not 0 <= value <= 2:
+            raise ScanRequestError(f"{name} must be from 0 to 2")
+    parallel_requests = _integer(body, "parallel_requests", _DEFAULT_SETTINGS["parallel_requests"])
+    if not 1 <= parallel_requests <= 8:
+        raise ScanRequestError("parallel_requests must be from 1 to 8")
     io_workers = _integer(body, "io_workers", 4)
     if not 1 <= io_workers <= 32:
         raise ScanRequestError("io_workers must be from 1 to 32")
@@ -115,6 +126,8 @@ def parse_scan_settings(body: dict, *, default_output: Path) -> ScanSettings:
         timeout=timeout,
         io_workers=io_workers,
         temperature=temperature,
+        temperature_pass2=temperature_pass2,
+        parallel_requests=parallel_requests,
     )
 
 
@@ -297,6 +310,8 @@ class ScanSession:
                     batch_size=settings.batch_size,
                     timeout=settings.timeout,
                     temperature=settings.temperature,
+                    temperature_pass2=settings.temperature_pass2,
+                    parallel_requests=settings.parallel_requests,
                 ),
                 "control": control,
                 "log": ConsoleLog(sys.stderr),

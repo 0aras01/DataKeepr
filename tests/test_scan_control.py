@@ -1,5 +1,6 @@
 """Pause and stop a scan between committed files. The source is never written."""
 
+import json
 import os
 import threading
 import time
@@ -182,6 +183,30 @@ def _unique_paths(db: Database) -> bool:
     return len(paths) == len(set(paths))
 
 
+def test_classification_shows_the_batch_the_model_is_reading(tmp_path: Path):
+    source, output = _files(tmp_path)
+    for name in ("a.txt", "b.txt", "c.txt"):
+        (source / name).write_text("hello " + name, encoding="utf-8")
+    control = ScanControl()
+    shown: list = []
+
+    class Watching:
+        def complete(self, *, model: str, messages, timeout: float) -> str:
+            body = json.loads(messages[-1]["content"])
+            if "folders" in body:
+                roles = [{"path": item["path"], "role": "unknown", "what": "", "unique": []} for item in body["folders"]]
+                return json.dumps({"results": roles})
+            shown.append((control.snapshot()["current_path"], [item["path"] for item in body["files"]]))
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        run_scan(source, output, enable_ai=True, control=control, ai_client=Watching(),
+                 ai_config=ClassifierConfig(max_retries=0))
+    current, batch = shown[0]
+    assert len(batch) == 3
+    assert current == f"{batch[0]} (+2 more in this batch)"
+
+
 def test_a_new_phase_drops_the_last_file_path():
     from partition_auditor.models import make_record
 
@@ -191,3 +216,25 @@ def test_a_new_phase_drops_the_last_file_path():
     # The model phases report counts only, so a path from the walk would look stuck.
     control.checkpoint("classification")
     assert control.snapshot()["current_path"] is None
+
+
+def test_the_summary_counts_the_model_requests(tmp_path: Path):
+    source, output = _files(tmp_path)
+    (source / "a.txt").write_text("hello", encoding="utf-8")
+    seen = []
+
+    class Client:
+        def complete(self, *, model: str, messages, timeout: float) -> str:
+            body = json.loads(messages[-1]["content"])
+            seen.append("folders" if "folders" in body else "files")
+            if "folders" in body:
+                roles = [{"path": item["path"], "role": "unknown", "what": "", "unique": []} for item in body["folders"]]
+                return json.dumps({"results": roles})
+            return json.dumps({"results": []})  # invalid for every file: counted, and the files stay REVIEW
+
+    run_scan(source, output, enable_ai=True, ai_client=Client(), ai_config=ClassifierConfig(max_retries=0))
+    summary = json.loads((output / "summary.json").read_text(encoding="utf-8"))
+    assert summary["model_requests"]["requests"] == len(seen)
+    assert summary["model_requests"]["by_phase"]["folders"] == seen.count("folders")
+    log = (output / "logs" / "scan.log").read_text(encoding="utf-8")
+    assert f"model requests={len(seen)}" in log

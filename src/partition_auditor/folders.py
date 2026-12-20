@@ -6,6 +6,7 @@ The role is context for every file in the folder and a brake on model DELETEs
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import time
@@ -16,6 +17,8 @@ from .classifier import (
     LLMRequestRejected,
     LLMTimeout,
     LLMUnreachable,
+    _in_order,
+    back_off,
     parse_results,
     wants_model,
 )
@@ -143,23 +146,28 @@ def run_folder_pass(
     done = len(roles)
     if on_progress is not None:
         on_progress(done, total)
-    for start in range(0, len(queue), FOLDERS_PER_REQUEST):
-        chunk = queue[start : start + FOLDERS_PER_REQUEST]
-        answers = _ask([item for _, item, _ in chunk], model, config, client)
-        if answers is None:
-            raise LLMUnreachable(
-                f"model endpoint did not answer during the folder pass (model {model}); "
-                f"{total - done} of {total} folders are left — run the scan again to resume, "
-                "or rerun with --no-ai to scan without AI."
-            )
-        for rel, item, key in chunk:
-            role = answers.get(item["path"])
-            if role is not None:
-                roles[rel] = role
-                db.put_ai_cache(key, model, config.prompt_version, role)
-        done += len(chunk)
-        if on_progress is not None:
-            on_progress(done, total)
+    chunks = [queue[start : start + FOLDERS_PER_REQUEST] for start in range(0, len(queue), FOLDERS_PER_REQUEST)]
+
+    def ask(chunk):
+        return _ask([item for _, item, _ in chunk], model, config, client)
+
+    with contextlib.closing(_in_order(ask, chunks, config.parallel_requests)) as replies:
+        for chunk, result in replies:
+            answers = result()
+            if answers is None:
+                raise LLMUnreachable(
+                    f"model endpoint did not answer during the folder pass (model {model}); "
+                    f"{total - done} of {total} folders are left — run the scan again to resume, "
+                    "or rerun with --no-ai to scan without AI."
+                )
+            for rel, item, key in chunk:
+                role = answers.get(item["path"])
+                if role is not None:
+                    roles[rel] = role
+                    db.put_ai_cache(key, model, config.prompt_version, role)
+            done += len(chunk)
+            if on_progress is not None:
+                on_progress(done, total)
     db.upsert_files(attach_roles(records, roles))
     return len(roles), total
 
@@ -181,11 +189,10 @@ def _ask(items: list[dict], model: str, config: ClassifierConfig, client) -> dic
             if len(items) > 1:
                 return _ask_each(items, model, config, client)
             return None if isinstance(exc, LLMTimeout) else {}
-        except LLMUnreachable:
+        except LLMUnreachable as exc:
             if attempt + 1 >= attempts:
                 return None
-            if config.retry_backoff > 0:
-                time.sleep(config.retry_backoff * (2**attempt))
+            back_off(config, attempt, exc)
             continue
         parsed, error = parse_results(text)
         if error:

@@ -1,6 +1,7 @@
 """Two-pass classifier with a fake endpoint. No network."""
 
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,9 @@ from partition_auditor.classifier import (
     LLMRequestRejected,
     LLMTimeout,
     LLMUnreachable,
+    MeasuredClient,
+    RequestStats,
+    _in_order,
     check_endpoint,
     classify_records,
     config_from_rules,
@@ -400,16 +404,17 @@ def test_classification_reports_batch_progress(tmp_path: Path):
     db = _store(tmp_path, *records)
     items = [_payload(path, contains_personal_data=True, contains_unique_user_content=True) for path in paths]
     client = FakeClient([_response(items)])
-    seen: list[tuple[int, int]] = []
+    seen: list[tuple] = []
     classify_records(
         db,
         ClassifierConfig(pass1_keep=0.85, batch_size=10),
         client,
         output=tmp_path,
-        on_progress=lambda done, total: seen.append((done, total)),
+        on_progress=lambda done, total, current=None: seen.append((done, total, current)),
     )
-    assert seen[0] == (0, 0)
-    assert seen[-1] == (3, 3)
+    assert seen[0] == (0, 0, None)
+    assert (0, 3, paths[0] + " (+2 more in this batch)") in seen  # sent before the model answers
+    assert seen[-1] == (3, 3, None)
     db.close()
 
 
@@ -516,6 +521,37 @@ def test_client_sends_the_configured_temperature(monkeypatch):
             UrllibChatClient(config).complete(model="m", messages=messages, timeout=5)
     assert captured[0]["temperature"] == 0
     assert captured[-1]["temperature"] == 1
+
+
+def test_the_pass_2_model_can_have_its_own_temperature(monkeypatch):
+    # GNAI's GPT models accept only 1; kimi or deepseek as pass 2 at 0 gives repeatable answers.
+    import urllib.error
+    import urllib.request
+
+    import partition_auditor.classifier as classifier_mod
+    from partition_auditor.classifier import LLMRequestRejected, UrllibChatClient
+
+    captured: list[dict] = []
+
+    def fake_urlopen(request, timeout=None):
+        captured.append(json.loads(request.data))
+        raise urllib.error.HTTPError(request.full_url, 400, "Bad Request", {}, None)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    config = ClassifierConfig(
+        base_url="http://model.example/v1", model_pass1="gpt", model_pass2="kimi", temperature=1, temperature_pass2=0
+    )
+    for model in ("gpt", "kimi"):
+        with pytest.raises(LLMRequestRejected):
+            UrllibChatClient(config).complete(model=model, messages=[{"role": "user", "content": "x"}], timeout=5)
+    assert {body["model"]: body["temperature"] for body in captured} == {"gpt": 1, "kimi": 0}
+    # Left out, pass 2 keeps --temperature as before.
+    assert ClassifierConfig(model_pass1="gpt", model_pass2="kimi", temperature=1).temperature_for("kimi") == 1
+    monkeypatch.setattr(classifier_mod, "list_models", lambda config, *, timeout=None: [])
+    with pytest.raises(LLMUnreachable) as caught:
+        check_endpoint(config, client=_ProbeClient({"kimi": LLMRequestRejected("HTTP Error 400: temperature")}))
+    assert "temperature 0 " in str(caught.value)
+    assert "--temperature-pass2" in str(caught.value)
 
 
 def test_loopback_endpoint_is_reached_without_the_proxy_variables(monkeypatch):
@@ -692,18 +728,42 @@ def test_a_reusable_pass1_keep_below_the_delete_bar_goes_to_pass_2(tmp_path: Pat
     db.close()
 
 
-def test_a_cached_answer_is_reused_for_a_content_duplicate(tmp_path: Path):
-    first = make_record(path=r"D:\a.txt", rel_path="a.txt", name="a.txt", ext="txt", quick_hash="same", size=1)
-    second = make_record(path=r"D:\b.txt", rel_path="b.txt", name="b.txt", ext="txt", quick_hash="same", size=1)
-    db = _store(tmp_path, first, second)
+def test_a_cached_answer_comes_back_only_for_the_same_model_input(tmp_path: Path):
+    """A better extractor, or a copy in another folder, shows the model something else: ask again."""
+    rec = make_record(
+        path=r"D:\a.txt", rel_path="a.txt", name="a.txt", ext="txt", quick_hash="same", size=1, content_sample="old"
+    )
+    db = _store(tmp_path, rec)
     config = ClassifierConfig(batch_size=1, max_retries=0, retry_backoff=0, pass1_keep=0.85)
-    client = FakeClient([_response([_payload(first.path)]), LLMUnreachable("refused")])
-    with pytest.raises(LLMUnreachable):
-        classify_records(db, config, client, output=tmp_path)
-    classify_records(db, config, FakeClient([]), output=tmp_path)
-    stored = db.get_file(second.path)
-    assert stored.ai["valid"] is True
-    assert stored.verdict == "KEEP"
+    classify_records(db, config, FakeClient([_response([_payload(rec.path)])]))
+    db.upsert_file(rec)  # a new scan of the same disk into this output folder keeps the cache
+    classify_records(db, config, FakeClient([]))
+    assert db.get_file(rec.path).verdict == "KEEP"
+    better = make_record(path=rec.path, rel_path=rec.rel_path, name=rec.name, ext="txt", quick_hash="same", size=1,
+                         content_sample="new")  # same bytes, read better by a newer extractor
+    db.upsert_file(better)
+    client = FakeClient([_response([_payload(rec.path, reasons=["Read again."])])])
+    classify_records(db, config, client)
+    assert len(client.calls) == 1
+    assert db.get_file(rec.path).ai["result"]["reasons"] == ["Read again."]
+    copy = make_record(path=r"D:\Old\a.txt", rel_path="Old/a.txt", name="a.txt", ext="txt", quick_hash="same", size=1,
+                       content_sample="new")
+    db.upsert_file(copy)
+    client = FakeClient([_response([_payload(copy.path)])])
+    classify_records(db, config, client)
+    assert len(client.calls) == 1
+    db.close()
+
+
+def test_pass_2_on_the_same_model_asks_again_instead_of_reusing_pass_1(tmp_path: Path):
+    rec = make_record(path=r"D:\a.txt", rel_path="a.txt", name="a.txt", ext="txt", quick_hash="q", size=1)
+    db = _store(tmp_path, rec)
+    config = ClassifierConfig(model_pass1="same", model_pass2="same", max_retries=0, pass1_keep=0.85)
+    unsure = _payload(rec.path, verdict="REVIEW", confidence=0.5)
+    client = FakeClient([_response([unsure]), _response([_payload(rec.path)])])
+    classify_records(db, config, client)
+    assert len(client.calls) == 2
+    assert db.get_file(rec.path).ai["pass"] == 2
     db.close()
 
 
@@ -957,3 +1017,111 @@ def test_file_prompt_carries_the_folder_roles():
     assert item["ancestor_roles"][0]["role"] == "mixed"
     assert "folder_role" in messages[0]["content"]
     assert PROMPT_VERSION == 2
+
+
+def test_answers_come_back_in_batch_order():
+    results = [(batch, result()) for batch, result in _in_order(lambda batch: batch * 10, [1, 2, 3, 4, 5], workers=2)]
+    assert results == [(1, 10), (2, 20), (3, 30), (4, 40), (5, 50)]
+
+
+def test_several_batches_are_in_flight_at_once(tmp_path: Path):
+    records = [
+        make_record(path=f"D:\\n{i}.txt", rel_path=f"n{i}.txt", name=f"n{i}.txt", ext="txt", size=4) for i in range(6)
+    ]
+    db = _store(tmp_path, *records)
+    together = threading.Barrier(3, timeout=5)  # passes only when three requests wait at once
+    lock = threading.Lock()
+    running = peak = 0
+
+    class Concurrent:
+        def complete(self, *, model, messages, timeout):
+            nonlocal running, peak
+            with lock:
+                running += 1
+                peak = max(peak, running)
+            try:
+                together.wait()
+                path = json.loads(messages[1]["content"])["files"][0]["path"]
+                return _response([_payload(path, confidence=0.97)])
+            finally:
+                with lock:
+                    running -= 1
+
+    writers = set()
+    upsert = db.upsert_file
+
+    def recording(rec):
+        writers.add(threading.current_thread().name)
+        upsert(rec)
+
+    db.upsert_file = recording
+    classify_records(db, ClassifierConfig(batch_size=1, parallel_requests=3), Concurrent())
+    assert peak == 3
+    assert writers == {threading.main_thread().name}
+    assert all(rec.ai and rec.ai.get("complete") for rec in db.iter_files() if not rec.is_dir)
+    db.close()
+
+
+def test_a_busy_server_is_given_the_time_it_asks_for(tmp_path: Path, monkeypatch):
+    note = make_record(path=r"D:\note.txt", rel_path="note.txt", name="note.txt", ext="txt", size=4)
+    db = _store(tmp_path, note)
+    waits = []
+    monkeypatch.setattr("partition_auditor.classifier.time.sleep", waits.append)
+
+    class Busy:
+        calls = 0
+
+        def complete(self, *, model, messages, timeout):
+            Busy.calls += 1
+            if Busy.calls == 1:
+                raise LLMUnreachable("HTTP Error 429: Too Many Requests", retry_after=7)
+            return _response([_payload(note.path, confidence=0.97)])
+
+    classify_records(db, ClassifierConfig(retry_backoff=1.0), Busy())
+    assert waits == [7]
+    db.close()
+
+
+@pytest.mark.parametrize(
+    ("code", "header", "expected"),
+    [(429, "7", 7.0), (503, " 12 ", 12.0), (503, "Wed, 21 Oct 2026 07:28:00 GMT", None), (500, "7", None)],
+)
+def test_the_client_passes_on_how_long_a_busy_server_asks_to_wait(monkeypatch, code, header, expected):
+    import urllib.error
+    import urllib.request
+
+    from partition_auditor.classifier import UrllibChatClient
+
+    def busy(request, timeout=None):
+        raise urllib.error.HTTPError(request.full_url, code, "Busy", {"Retry-After": header}, None)
+
+    monkeypatch.setattr(urllib.request, "urlopen", busy)
+    client = UrllibChatClient(ClassifierConfig(base_url="http://model.example/v1"))
+    with pytest.raises(LLMUnreachable) as caught:
+        client.complete(model="m", messages=[{"role": "user", "content": "x"}], timeout=5)
+    assert caught.value.retry_after == expected
+
+
+def test_every_request_is_counted_with_its_failure_and_phase():
+    class Flaky:
+        calls = 0
+
+        def complete(self, *, model, messages, timeout):
+            Flaky.calls += 1
+            if Flaky.calls == 1:
+                raise LLMTimeout("no answer within 1 s")
+            return "{}"
+
+    stats = RequestStats()
+    client = MeasuredClient(Flaky(), stats)
+    stats.phase = "folders"
+    with pytest.raises(LLMTimeout):
+        client.complete(model="m1", messages=[], timeout=1)
+    stats.phase = "classify"
+    client.complete(model="m1", messages=[], timeout=1)
+    public = stats.public()
+    assert public["requests"] == 2
+    assert public["failed"] == {"LLMTimeout": 1}
+    assert public["by_model"] == {"m1": 2}
+    assert public["by_phase"] == {"folders": 1, "classify": 1}
+    assert public["seconds"] >= 0 and public["slowest_s"] >= 0

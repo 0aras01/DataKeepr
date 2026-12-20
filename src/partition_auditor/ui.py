@@ -174,6 +174,8 @@ summary { cursor: pointer; color: var(--accent); }
         <label>Batch <input id="scan-batch-size" type="number" min="1" max="50" value="10"></label>
         <label>Timeout <input id="scan-timeout" type="number" min="1" step="any" value="60"></label>
         <label>Temperature <input id="scan-temperature" type="number" min="0" max="2" step="any" placeholder="0"></label>
+        <label title="Pass 2 and the folder pass. Empty = Temperature.">Pass 2 temperature <input id="scan-temperature-pass2" type="number" min="0" max="2" step="any" placeholder="same"></label>
+        <label title="Model requests sent at once. 1 = one after another. A remote gateway may take 4.">Parallel requests <input id="scan-parallel-requests" type="number" min="1" max="8" value="1"></label>
       </div>
       <p id="ai-note" class="lede" hidden>AI is off. The model settings are ignored.</p>
     </details>
@@ -329,7 +331,7 @@ const PAGE = 80;
 const STORE = "partition-auditor-ui";
 const phaseNames = {counting:"Counting", inventory:"Inventory", content:"Content", installation:"Installation", manual_review:"Manual review", classification:"Classification", decisions:"Decisions", reports:"Reports"};
 const listNames = {"1":"List 1 KEEP/REVIEW", near:"Near threshold", "2":"List 2", "3":"Register 3", all:"All files"};
-const scanInputs = ["scan-source","scan-output","scan-sha256","scan-resume","scan-no-ai","scan-base-url","scan-model","scan-model-pass2","scan-api-key","scan-batch-size","scan-timeout","scan-temperature"];
+const scanInputs = ["scan-source","scan-output","scan-sha256","scan-resume","scan-no-ai","scan-base-url","scan-model","scan-model-pass2","scan-api-key","scan-batch-size","scan-timeout","scan-temperature","scan-temperature-pass2","scan-parallel-requests"];
 let files = [];
 let total = 0;
 let page = 0;
@@ -403,7 +405,9 @@ function remember() {
     modelPass2: document.getElementById("scan-model-pass2").value,
     batch: document.getElementById("scan-batch-size").value,
     timeout: document.getElementById("scan-timeout").value,
-    temperature: document.getElementById("scan-temperature").value
+    temperature: document.getElementById("scan-temperature").value,
+    temperaturePass2: document.getElementById("scan-temperature-pass2").value,
+    parallelRequests: document.getElementById("scan-parallel-requests").value
   };
   try { localStorage.setItem(STORE, JSON.stringify(data)); } catch (err) {}
 }
@@ -422,6 +426,8 @@ function restoreLocal() {
   if (data.batch) document.getElementById("scan-batch-size").value = data.batch;
   if (data.timeout) document.getElementById("scan-timeout").value = data.timeout;
   if (typeof data.temperature === "string") document.getElementById("scan-temperature").value = data.temperature;
+  if (typeof data.temperaturePass2 === "string") document.getElementById("scan-temperature-pass2").value = data.temperaturePass2;
+  if (data.parallelRequests) document.getElementById("scan-parallel-requests").value = data.parallelRequests;
 }
 function showTab(name) {
   ["scan", "review", "help"].forEach(id => {
@@ -665,7 +671,8 @@ async function load(reset) {
   }
   files = payload.files || [];
   document.getElementById("source").textContent = "Source (read-only): " + (payload.source || "");
-  if (!total && !(payload.lists && payload.lists.all)) emptyMessage = "No files yet. Start a scan, then review them here.";
+  if (payload.no_scan) emptyMessage = "No scan in this folder yet. Start one on the Scan tab, or open the output folder of an earlier scan.";
+  else if (!total && !(payload.lists && payload.lists.all)) emptyMessage = "No files yet. Start a scan, then review them here.";
   else if (!total) emptyMessage = "No files match these filters.";
   labelLists(payload.lists);
   renderCounts(payload.counts);
@@ -784,6 +791,7 @@ document.getElementById("copy").addEventListener("click", async () => {
 
 function scanSettings() {
   const temperature = document.getElementById("scan-temperature").value;
+  const temperaturePass2 = document.getElementById("scan-temperature-pass2").value;
   return {
     source: document.getElementById("scan-source").value,
     output: document.getElementById("scan-output").value,
@@ -796,13 +804,15 @@ function scanSettings() {
     api_key: document.getElementById("scan-api-key").value,
     batch_size: Number(document.getElementById("scan-batch-size").value),
     timeout: Number(document.getElementById("scan-timeout").value),
-    temperature: temperature === "" ? null : Number(temperature)
+    temperature: temperature === "" ? null : Number(temperature),
+    temperature_pass2: temperaturePass2 === "" ? null : Number(temperaturePass2),
+    parallel_requests: Number(document.getElementById("scan-parallel-requests").value || 1)
   };
 }
 function applySettings(settings) {
   // Sets only the keys present, so command-line values leave the other remembered fields alone.
   if (!settings) return;
-  const fields = {source:"scan-source", sha256:"scan-sha256", base_url:"scan-base-url", model:"scan-model", model_pass2:"scan-model-pass2", batch_size:"scan-batch-size", timeout:"scan-timeout", temperature:"scan-temperature"};
+  const fields = {source:"scan-source", sha256:"scan-sha256", base_url:"scan-base-url", model:"scan-model", model_pass2:"scan-model-pass2", batch_size:"scan-batch-size", timeout:"scan-timeout", temperature:"scan-temperature", temperature_pass2:"scan-temperature-pass2", parallel_requests:"scan-parallel-requests"};
   Object.keys(fields).forEach(key => {
     if (key in settings) document.getElementById(fields[key]).value = settings[key] == null ? "" : settings[key];
   });
@@ -861,7 +871,7 @@ function syncLocked(active) {
   document.getElementById("scan-stop").disabled = !active;
   scanInputs.forEach(id => { document.getElementById(id).disabled = active; });
   const aiOff = document.getElementById("scan-no-ai").checked;
-  ["scan-base-url","scan-model","scan-model-pass2","scan-api-key","scan-batch-size","scan-timeout","scan-temperature"].forEach(id => {
+  ["scan-base-url","scan-model","scan-model-pass2","scan-api-key","scan-batch-size","scan-timeout","scan-temperature","scan-temperature-pass2","scan-parallel-requests"].forEach(id => {
     document.getElementById(id).disabled = active || aiOff;
   });
   document.getElementById("ai-note").hidden = !aiOff;
@@ -1038,11 +1048,16 @@ schedulePoll();
 </body>
 </html>
 """
+_MAX_BODY = 64 * 1024 * 1024  # a long list of paths to copy fits; a hostile page cannot fill the memory
+
+
 class AuditHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args) -> None:
         return
 
     def do_GET(self) -> None:
+        if self._refused():
+            return
         parsed = urlparse(self.path)
         if parsed.path == "/":
             body = _PAGE.encode("utf-8")
@@ -1072,6 +1087,19 @@ class AuditHandler(BaseHTTPRequestHandler):
         self._send(404, "text/plain", b"not found")
 
     def do_POST(self) -> None:
+        # Read the whole body before any answer: closing the socket on unread bytes resets it and the
+        # reply is lost (WinError 10053).
+        length = int(self.headers.get("Content-Length") or "0")
+        if length > _MAX_BODY:
+            self._send(413, "text/plain", b"request too large")
+            return
+        self._body = self.rfile.read(length) if length > 0 else b""
+        if self._refused():
+            return
+        # A browser sends JSON to another site only after a CORS preflight, which this server never answers.
+        if self.headers.get_content_type() != "application/json":
+            self._send(415, "text/plain", b"expected Content-Type: application/json")
+            return
         path = urlparse(self.path).path
         if path in {"/api/scan/start", "/api/scan/pause", "/api/scan/continue", "/api/scan/stop"}:
             self._scan(path.rsplit("/", 1)[-1])
@@ -1079,11 +1107,10 @@ class AuditHandler(BaseHTTPRequestHandler):
         if path != "/api/copy":
             self._send(404, "text/plain", b"not found")
             return
-        length = int(self.headers.get("Content-Length", "0"))
         try:
-            body = json.loads(self.rfile.read(length).decode("utf-8"))
-        except json.JSONDecodeError:
-            self._send(400, "text/plain", b"expected JSON")
+            body = self._json_object()
+        except ScanRequestError as exc:
+            self._send(400, "text/plain", str(exc).encode())
             return
         destination = str(body.get("destination") or "")
         paths = [str(path) for path in body.get("paths") or []]
@@ -1109,6 +1136,17 @@ class AuditHandler(BaseHTTPRequestHandler):
         }
         self.wfile.write((json.dumps(summary) + "\n").encode("utf-8"))
 
+    def _refused(self) -> bool:
+        """Answer only the page itself; another site, or its DNS name rebound to 127.0.0.1, gets 403."""
+        port = self.server.server_address[1]
+        own = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        host = (self.headers.get("Host") or "").casefold()
+        origin = (self.headers.get("Origin") or "").casefold()
+        if host in own and (not origin or origin in {f"http://{name}" for name in own}):
+            return False
+        self._send(403, "text/plain", f"forbidden: open http://{BIND_HOST}:{port}/".encode())
+        return True
+
     def _scan(self, action: str) -> None:
         try:
             if action == "start":
@@ -1131,8 +1169,7 @@ class AuditHandler(BaseHTTPRequestHandler):
         self._send(200, "application/json; charset=utf-8", json.dumps(payload, ensure_ascii=False).encode("utf-8"))
 
     def _json_object(self) -> dict:
-        length = int(self.headers.get("Content-Length", "0") or "0")
-        raw = self.rfile.read(length) if length else b""
+        raw = self._body
         if not raw.strip():
             return {}
         try:
@@ -1172,129 +1209,170 @@ class AuditHandler(BaseHTTPRequestHandler):
 
 
 def query_files(out: Path | str, query: dict[str, list[str]]) -> dict:
-    database = Database(Path(out) / "database" / "file_audit.sqlite")
-    database.open()
-    try:
-        source = database.get_meta("source_root") or ""
-        records = [rec for rec in database.iter_files() if not rec.is_dir]
-    finally:
-        database.close()
-    which = _one(query, "list") or "1"
-    verdict = _one(query, "verdict").casefold()
-    category = _one(query, "category").casefold()
-    pool = _one(query, "pool").casefold()
-    path_filter = _one(query, "path").casefold()
-    ext = _one(query, "ext").casefold().lstrip(".")
-    text = _one(query, "q").casefold()
-    minimum = _int(_one(query, "min"))
-    maximum = _int(_one(query, "max"))
-    group_filter = _one(query, "group")
-    list_counts = {"1": 0, "2": 0, "3": 0, "near": 0, "all": 0}
-    counts: dict[str, int] = {}
-    groups: dict[str, int] = {}
-    chosen = []
-    for rec in records:
-        list_counts["all"] += 1
-        if rec.list_ in {"1", "2", "3"}:
-            list_counts[rec.list_] += 1
-        if rec.evidence.get("near_threshold"):
-            list_counts["near"] += 1
-        if which == "near" and not rec.evidence.get("near_threshold"):
-            continue
-        if which not in {"all", "near"} and rec.list_ != which:
-            continue
-        if category and category not in (rec.category or "").casefold():
-            continue
-        if pool and (rec.pool or "").casefold() != pool:
-            continue
-        if path_filter and path_filter not in rec.path.casefold() and path_filter not in rec.rel_path.casefold():
-            continue
-        if ext and rec.ext != ext:
-            continue
-        if minimum is not None and rec.size < minimum:
-            continue
-        if maximum is not None and rec.size > maximum:
-            continue
-        blob = " ".join([rec.path, rec.rel_path, rec.name, rec.summary or "", rec.content_sample or ""]).casefold()
-        if text and text not in blob:
-            continue
-        counts[rec.verdict or ""] = counts.get(rec.verdict or "", 0) + 1
-        if verdict and (rec.verdict or "").casefold() != verdict:
-            continue
-        group = _review_group(rec)
-        if group:
-            groups[group] = groups.get(group, 0) + 1
-        if group_filter and group != group_filter:
-            continue
-        thumb = _thumbnail_url(out, rec.path)
-        last_reason = rec.reasons[-1] if rec.reasons else ""
-        chosen.append(
-            {
-                "path": rec.path,
-                "rel_path": rec.rel_path,
-                "name": rec.name,
-                "ext": rec.ext,
-                "size": rec.size,
-                "verdict": rec.verdict,
-                "category": rec.category,
-                "pool": rec.pool,
-                "list_": rec.list_,
-                "confidence": rec.confidence,
-                "summary": rec.summary,
-                "content_sample": (rec.content_sample or "")[:500],
-                "thumbnail": thumb,
-                "group": group,
-                "why": "; ".join(rec.reasons)[:400],
-                # A REVIEW whose confidence belongs to the blocked delete proposal, not to the REVIEW.
-                "demoted": bool(rec.evidence.get("demoted_from_list_2")) or last_reason.startswith(_BLOCKED),
-            }
-        )
-    sort = _one(query, "sort") or "rel_path"
-    descending = _one(query, "order").casefold() == "desc"
-    chosen.sort(key=_sort_key(sort), reverse=descending)
-    total = len(chosen)
+    """Filter, count and page in SQLite; only the rows on the page are decoded."""
+    path = Path(out) / "database" / "file_audit.sqlite"
     offset = max(_int(_one(query, "offset")) or 0, 0)
     limit = _int(_one(query, "limit"))
     if limit is not None and limit < 0:
         limit = 0
-    page = chosen[offset:] if limit is None else chosen[offset : offset + limit]
-    if _one(query, "paths_only").casefold() in {"1", "true", "yes"}:
-        page = [{"path": item["path"], "rel_path": item["rel_path"], "size": item["size"]} for item in page]
-    return {
-        "source": source,
-        "files": page,
-        "total": total,
+    result = {
+        "source": "",
+        "files": [],
+        "total": 0,
         "offset": offset,
         "limit": limit,
-        "counts": counts,
-        "groups": groups,
-        "lists": list_counts,
+        "counts": {},
+        "groups": {},
+        "lists": {"1": 0, "2": 0, "3": 0, "near": 0, "all": 0},
+        "no_scan": not path.is_file(),
+    }
+    if result["no_scan"]:
+        return result  # opening would leave an empty database in a folder that was never scanned
+    database = Database(path)
+    database.open()
+    try:
+        conn = database.conn
+        conn.create_function("casefold", 1, _casefold, deterministic=True)
+        conn.create_function("review_group", 3, _sql_review_group, deterministic=True)
+        result["source"] = database.get_meta("source_root") or ""
+        _fill_page(conn, out, query, result)
+    finally:
+        database.close()
+    return result
+
+
+_NEAR = "coalesce(json_extract(evidence, '$.near_threshold'), 0) != 0"
+# ponytail: the group is worked out in Python for each REVIEW row on every request (about 1 s per 100k REVIEW
+# files); store it at decide time if REVIEW lists grow past that.
+_GROUP = (
+    "CASE WHEN verdict = 'REVIEW' "
+    "THEN review_group(subcategory, reasons, json_extract(ai, '$.result.verdict')) ELSE '' END"
+)
+_SORTS = {
+    "size": "coalesce(size, 0)",
+    "verdict": "casefold(coalesce(verdict, ''))",
+    "category": "casefold(coalesce(category, ''))",
+    "pool": "casefold(coalesce(pool, ''))",
+    "name": "casefold(coalesce(name, ''))",
+}
+
+
+def _fill_page(conn, out: Path | str, query: dict[str, list[str]], result: dict) -> None:
+    files = "coalesce(is_dir, 0) = 0"
+    row = conn.execute(
+        f"SELECT count(*), sum(list_ = '1'), sum(list_ = '2'), sum(list_ = '3'), sum({_NEAR}) FROM files WHERE {files}"
+    ).fetchone()
+    result["lists"] = dict(zip(("all", "1", "2", "3", "near"), (value or 0 for value in row), strict=True))
+    where, params = [files], []
+
+    def keep(clause: str, *values) -> None:
+        where.append(clause)
+        params.extend(values)
+
+    which = _one(query, "list") or "1"
+    if which == "near":
+        keep(_NEAR)
+    elif which != "all":
+        keep("list_ = ?", which)
+    if category := _one(query, "category").casefold():
+        keep("instr(casefold(coalesce(category, '')), ?) > 0", category)
+    if pool := _one(query, "pool").casefold():
+        keep("casefold(coalesce(pool, '')) = ?", pool)
+    if folder := _one(query, "path").casefold():
+        keep("(instr(casefold(path), ?) > 0 OR instr(casefold(rel_path), ?) > 0)", folder, folder)
+    if ext := _one(query, "ext").casefold().lstrip("."):
+        keep("ext = ?", ext)
+    if (minimum := _int(_one(query, "min"))) is not None:
+        keep("size >= ?", minimum)
+    if (maximum := _int(_one(query, "max"))) is not None:
+        keep("size <= ?", maximum)
+    if text := _one(query, "q").casefold():
+        blob = "path || ' ' || rel_path || ' ' || name || ' ' || coalesce(summary, '') || ' ' || coalesce(content_sample, '')"
+        keep(f"instr(casefold({blob}), ?) > 0", text)
+    verdict = _one(query, "verdict").casefold()
+    group_filter = _one(query, "group")
+    # One pass: verdict chips (before the verdict filter), group chips (before the group filter), total.
+    for found, group, count in conn.execute(
+        f"SELECT coalesce(verdict, ''), {_GROUP}, count(*) FROM files WHERE {' AND '.join(where)} GROUP BY 1, 2", params
+    ):
+        result["counts"][found] = result["counts"].get(found, 0) + count
+        if verdict and found.casefold() != verdict:
+            continue
+        if group:
+            result["groups"][group] = result["groups"].get(group, 0) + count
+        if not group_filter or group == group_filter:
+            result["total"] += count
+    if verdict:
+        keep("casefold(coalesce(verdict, '')) = ?", verdict)
+    if group_filter:
+        keep(f"({_GROUP}) = ?", group_filter)
+    order = _SORTS.get(_one(query, "sort"), "casefold(coalesce(rel_path, ''))")
+    direction = "DESC" if _one(query, "order").casefold() == "desc" else "ASC"
+    page = f"FROM files WHERE {' AND '.join(where)} ORDER BY {order} {direction}, path LIMIT ? OFFSET ?"
+    paging = [-1 if result["limit"] is None else result["limit"], result["offset"]]
+    if _one(query, "paths_only").casefold() in {"1", "true", "yes"}:
+        rows = conn.execute(f"SELECT path, rel_path, size {page}", params + paging)
+        result["files"] = [{"path": p, "rel_path": rel, "size": size} for p, rel, size in rows]
+        return
+    rows = conn.execute(f"SELECT *, {_GROUP} AS grp {page}", params + paging)
+    result["files"] = [_file_row(out, Database._from_row(row), row["grp"]) for row in rows]
+
+
+def _file_row(out: Path | str, rec, group: str) -> dict:
+    blocked = bool(_last_starting(rec.reasons or [], _BLOCKED))
+    return {
+        "path": rec.path,
+        "rel_path": rec.rel_path,
+        "name": rec.name,
+        "ext": rec.ext,
+        "size": rec.size,
+        "verdict": rec.verdict,
+        "category": rec.category,
+        "pool": rec.pool,
+        "list_": rec.list_,
+        "confidence": rec.confidence,
+        "summary": rec.summary,
+        "content_sample": (rec.content_sample or "")[:500],
+        "thumbnail": _thumbnail_url(out, rec.path),
+        "group": group,
+        "why": "; ".join(rec.reasons or [])[:400],
+        # A REVIEW whose confidence belongs to the blocked delete proposal, not to the REVIEW.
+        "demoted": bool((rec.evidence or {}).get("demoted_from_list_2")) or blocked,
     }
 
 
+def _casefold(value):
+    return value.casefold() if isinstance(value, str) else value
+
+
+def _sql_review_group(subcategory, reasons, ai_verdict) -> str:
+    return _group_of(subcategory, json.loads(reasons) if reasons else [], ai_verdict)
+
+
 _BLOCKED = "safety rules blocked List 2: "
+
+
+def _last_starting(reasons: list[str], prefix: str) -> str:
+    """Notes such as "kept copy: ..." may follow the safety block, so look at every reason."""
+    return next((reason for reason in reversed(reasons) if reason.startswith(prefix)), "")
 _DETAIL = re.compile(r"\s*\([^)]*\)")
 
 
-def _review_group(rec) -> str:
+def _group_of(subcategory, reasons: list[str], ai_verdict) -> str:
     """Why a REVIEW file needs a person, worded the same for every file of that kind.
 
     Reasons carry file-specific details (a folder description, a project name); the
     group drops them so the page can count and select a whole kind at once.
     """
-    if rec.verdict != "REVIEW":
-        return ""
-    reasons = rec.reasons or []
-    last = reasons[-1] if reasons else ""
-    if last.startswith(_BLOCKED):
-        return "blocked: " + _DETAIL.sub("", last[len(_BLOCKED) :])
-    if last.startswith("file is older than"):
-        return last.split(" — ")[0]
-    if rec.subcategory == "REVIEW_DUPLICATE":
+    blocked = _last_starting(reasons, _BLOCKED)
+    if blocked:
+        return "blocked: " + _DETAIL.sub("", blocked[len(_BLOCKED) :])
+    old = _last_starting(reasons, "file is older than")
+    if old:
+        return old.split(" — ")[0]
+    if subcategory == "REVIEW_DUPLICATE":
         return "duplicate of a file kept for review"
-    ai = rec.ai or {}
-    result = ai.get("result") if isinstance(ai.get("result"), dict) else {}
-    if result.get("verdict") == "REVIEW":
+    if ai_verdict == "REVIEW":
         return "model unsure"
     first = reasons[0] if reasons else "no reason recorded"
     return _DETAIL.sub("", first).split(" — ")[0].strip()
@@ -1355,18 +1433,46 @@ def make_server(
     return server
 
 
+DEFAULT_PORT = 8765
+_SPARE_PORTS = 10  # 8766-8775 when no --port is given and 8765 is taken
+
+
+def _bind(out: Path | str, port: int | None, **kwargs) -> ThreadingHTTPServer:
+    """A chosen port that is taken is an error with a hint; no port means the first free one."""
+    if port is not None:
+        try:
+            return make_server(out, port, **kwargs)
+        except OSError as exc:
+            raise OSError(
+                f"cannot listen on {BIND_HOST}:{port} ({exc.strerror or exc}); "
+                "another program may be using it, so choose another --port"
+            ) from exc
+    last: OSError | None = None
+    for candidate in range(DEFAULT_PORT, DEFAULT_PORT + _SPARE_PORTS + 1):
+        try:
+            return make_server(out, candidate, **kwargs)
+        except OSError as exc:
+            last = exc
+    raise OSError(
+        f"ports {DEFAULT_PORT}-{DEFAULT_PORT + _SPARE_PORTS} on {BIND_HOST} are all taken "
+        f"({last.strerror or last}); choose one with --port"
+    ) from last
+
+
 def serve_ui(
     out: Path | str,
-    port: int = 8765,
+    port: int | None = None,
     *,
     open_browser: bool = True,
     preset: dict | None = None,
     api_key: str | None = None,
 ) -> None:
     """Serve the local page until Ctrl+C. Listens on 127.0.0.1 only."""
-    server = make_server(out, port, preset=preset, api_key=api_key)
-    url = f"http://{BIND_HOST}:{server.server_address[1]}/"
-    print(f"Partition Auditor at {url}")
+    server = _bind(out, port, preset=preset, api_key=api_key)
+    bound = server.server_address[1]
+    url = f"http://{BIND_HOST}:{bound}/"
+    moved = f" (port {DEFAULT_PORT} is taken)" if port is None and bound != DEFAULT_PORT else ""
+    print(f"Partition Auditor at {url}{moved}")
     if open_browser:
         webbrowser.open(url)
     try:
@@ -1376,20 +1482,6 @@ def serve_ui(
     finally:
         server.scan_session.shutdown()
         server.server_close()
-
-
-def _sort_key(sort: str):
-    if sort == "size":
-        return lambda item: item["size"] or 0
-    if sort == "verdict":
-        return lambda item: (item["verdict"] or "").casefold()
-    if sort == "category":
-        return lambda item: (item["category"] or "").casefold()
-    if sort == "pool":
-        return lambda item: (item["pool"] or "").casefold()
-    if sort == "name":
-        return lambda item: (item["name"] or "").casefold()
-    return lambda item: (item["rel_path"] or "").casefold()
 
 
 def _thumbnail_url(out: Path | str, path: str) -> str | None:

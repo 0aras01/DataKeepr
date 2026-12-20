@@ -546,6 +546,7 @@ def _magic_from_ext(ext: str) -> str | None:
         "ocx": "pe",
         "cpl": "pe",
         "efi": "pe",
+        "msi": "ole",  # so the Authenticode check still reads an installer it never opened
         "so": "elf",
         "dylib": "mach-o",
     }

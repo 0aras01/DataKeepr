@@ -283,3 +283,184 @@ def test_second_pass_does_not_reopen_extracted_files(tmp_path: Path):
     with Database(output / "database" / "file_audit.sqlite") as db:
         enrich_content(db, output, opener=opener)
     assert opened == []
+
+
+def _lnk(target: str, *, arguments: str = "", workdir: str = "") -> bytes:
+    """A minimal MS-SHLLINK file: header, LinkInfo with a local base path, Unicode strings."""
+    import struct
+    import uuid
+
+    flags = 0x02 | 0x80  # HasLinkInfo | IsUnicode
+    strings = b""
+    for bit, text in ((0x10, workdir), (0x20, arguments)):  # StringData order: WORKING_DIR, ARGUMENTS
+        if text:
+            flags |= bit
+            strings += struct.pack("<H", len(text)) + text.encode("utf-16-le")
+    clsid = uuid.UUID("00021401-0000-0000-c000-000000000046").bytes_le
+    header = struct.pack("<I16sIIQQQIIIHHII", 0x4C, clsid, flags, 0x20, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0)
+    volume = struct.pack("<IIII", 0x11, 3, 0, 0x10) + b"\0"
+    base = target.encode("ascii") + b"\0"
+    body = volume + base + b"\0"
+    info = struct.pack("<IIIIIII", 0x1C + len(body), 0x1C, 1, 0x1C, 0x1C + len(volume), 0, 0x1C + len(volume) + len(base))
+    return header + info + body + strings
+
+
+def test_shortcut_target_and_arguments_are_read(tmp_path: Path):
+    path = tmp_path / "start.lnk"
+    path.write_bytes(_lnk("C:\\Windows\\System32\\cmd.exe", arguments="/c run.bat", workdir="D:\\tools"))
+    result = extract_file(str(path), rel_path="start.lnk", ext="lnk", magic=None, size=path.stat().st_size)
+    shortcut = result.evidence["shortcut"]
+    assert shortcut["target"] == "C:\\Windows\\System32\\cmd.exe"
+    assert shortcut["arguments"] == "/c run.bat"
+    assert shortcut["working_dir"] == "D:\\tools"
+    assert "cmd.exe" in (result.sample or "") and "/c run.bat" in (result.sample or "")
+
+
+def test_internet_shortcut_url_is_read(tmp_path: Path):
+    path = tmp_path / "UI.url"
+    path.write_bytes(b"[InternetShortcut]\r\nURL=http://10.0.0.5:8099/\r\nIconIndex=0\r\n")
+    result = extract_file(str(path), rel_path="UI.url", ext="url", magic=None, size=path.stat().st_size)
+    assert result.evidence["shortcut"] == {"url": "http://10.0.0.5:8099/"}
+    assert "http://10.0.0.5:8099/" in (result.sample or "")
+
+
+def test_certificate_says_whether_it_holds_a_private_key(tmp_path: Path):
+    pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+    key = "-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----\n"
+    cases = {
+        "root.cer": (pem.encode(), {"format": "pem", "private_key": False}),
+        "server.crt": ((pem + key).encode(), {"format": "pem", "private_key": True}),
+        "proxy.crt": (b"\x30\x82\x05\x7f\x30\x82\x03\x67" + b"\0" * 32, {"format": "der", "private_key": False}),
+    }
+    for name, (data, expected) in cases.items():
+        path = tmp_path / name
+        path.write_bytes(data)
+        result = extract_file(str(path), rel_path=name, ext=name.rsplit(".", 1)[1], magic=None, size=len(data))
+        assert result.evidence.get("certificate") == expected, name
+    junk = tmp_path / "junk.cer"
+    junk.write_bytes(b"hello")
+    assert "certificate" not in extract_file(str(junk), rel_path="junk.cer", ext="cer", magic=None, size=5).evidence
+
+
+def test_nuget_package_reports_the_nuget_org_repository_signature(tmp_path: Path):
+    signed = tmp_path / "system.memory.4.5.5.nupkg"
+    with zipfile.ZipFile(signed, "w") as archive:
+        archive.writestr("system.memory.nuspec", "<package/>")
+        archive.writestr(".signature.p7s", b"0\x82\x01\x00...CN=NuGet.org Repository by Microsoft...")
+    local = tmp_path / "Intel.RST.MW.1.0.0.25.nupkg"
+    with zipfile.ZipFile(local, "w") as archive:
+        archive.writestr("Intel.RST.MW.nuspec", "<package/>")
+    for path, public in ((signed, True), (local, False)):
+        result = extract_file(str(path), rel_path=path.name, ext="nupkg", magic="zip", size=path.stat().st_size)
+        assert result.evidence["package"] == {"kind": "nuget", "public": public}, path.name
+
+
+def test_jenkins_plugin_manifest_url_marks_it_public(tmp_path: Path):
+    def plugin(name: str, url: str) -> Path:
+        path = tmp_path / f"{name}.hpi"
+        manifest = f"Manifest-Version: 1.0\r\nShort-Name: {name}\r\n{url}Plugin-Version: 1.0\r\n"
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("META-INF/MANIFEST.MF", manifest)
+        return path
+
+    # Manifest lines longer than 72 bytes continue on the next line after one space.
+    public = plugin("prism-api", "Url: https://github.com/jenkinsci/prism-api-plugin-with-a-name-long-enough-to-wr\r\n ap\r\n")
+    internal = plugin("team-tool", "Url: https://git.example.corp/team/tool\r\n")
+    bare = plugin("jfrog", "")
+    expected = {
+        public: (True, "https://github.com/jenkinsci/prism-api-plugin-with-a-name-long-enough-to-wrap"),
+        internal: (False, "https://git.example.corp/team/tool"),
+        bare: (False, ""),
+    }
+    for path, (is_public, url) in expected.items():
+        result = extract_file(str(path), rel_path=path.name, ext="hpi", magic="zip", size=path.stat().st_size)
+        package = result.evidence["package"]
+        assert (package["kind"], package["public"], package["url"]) == ("jenkins", is_public, url), path.name
+        assert package["name"] == path.stem
+
+
+_7Z_LISTING = """Path = run
+Size = 0
+Packed Size = 0
+Attributes = DA
+CRC = 
+
+Path = run\\trace.etl
+Size = 83533824
+Packed Size = 3158574
+Attributes = A
+CRC = E798D323
+
+Path = run\\notes.txt
+Size = 959
+Attributes = A
+CRC = DD00E8A3
+"""
+
+
+def test_7z_is_listed_with_7zip_and_still_needs_a_person(tmp_path: Path):
+    path = tmp_path / "run.7z"
+    path.write_bytes(b"7z\xbc\xaf\x27\x1c" + b"\0" * 26)
+    seen = []
+
+    def runner(archive_path: str) -> str:
+        seen.append(archive_path)
+        return _7Z_LISTING
+
+    result = extract_file(
+        str(path), rel_path="logs/run.7z", ext="7z", magic="sevenzip", size=32, sevenzip_runner=runner
+    )
+    assert seen == [str(path)]
+    assert result.evidence["archive_sizes"] == {"run/trace.etl": 83533824, "run/notes.txt": 959}
+    assert result.evidence["archive_crcs"] == {"run/trace.etl": 0xE798D323, "run/notes.txt": 0xDD00E8A3}
+    assert result.evidence["manual_review"] is True
+    assert "run/notes.txt" in (result.sample or "")
+
+
+def test_7z_without_7zip_stays_unopened(tmp_path: Path):
+    path = tmp_path / "run.7z"
+    path.write_bytes(b"7z\xbc\xaf\x27\x1c" + b"\0" * 26)
+    result = extract_file(
+        str(path), rel_path="run.7z", ext="7z", magic="sevenzip", size=32, sevenzip_runner=lambda _path: None
+    )
+    assert "archive_sizes" not in result.evidence
+    assert result.evidence["manual_review"] is True
+    assert result.status == "metadata_only"
+
+
+def test_zip_records_member_crcs(tmp_path: Path):
+    import zlib
+
+    path = tmp_path / "pack.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("pack/a.txt", "hello")
+    result = extract_file(str(path), rel_path="pack.zip", ext="zip", magic="zip", size=path.stat().st_size)
+    assert result.evidence["archive_crcs"] == {"pack/a.txt": zlib.crc32(b"hello")}
+
+
+def test_msi_and_msix_signatures_are_checked():
+    from partition_auditor.content import _should_check_signature
+    from partition_auditor.models import make_record
+
+    for name, magic in (("node.msi", "ole"), ("VROC.msix", "zip"), ("app.appx", "zip")):
+        rec = make_record(
+            path="D:/Setup/" + name, rel_path="Setup/" + name, name=name, ext=name.rsplit(".", 1)[1], magic_type=magic
+        )
+        assert _should_check_signature(rec), name
+    fake = make_record(path="D:/Setup/fake.msi", rel_path="Setup/fake.msi", name="fake.msi", ext="msi", magic_type="zip")
+    assert not _should_check_signature(fake)
+
+
+def test_pdf_text_skips_the_slow_text_box_grouping(monkeypatch):
+    # pdfminer's hierarchical grouping is quadratic in text boxes: 41.5 s of a 44 s content pass on 9 real PDFs.
+    from pdfminer.layout import LTLayoutContainer
+
+    from partition_auditor import content as content_module
+
+    def grouping(self, *args, **kwargs):
+        raise AssertionError("group_textboxes ran")
+
+    monkeypatch.setattr(LTLayoutContainer, "group_textboxes", grouping)
+    result = content_module._pdf(_pdf("Umowa najmu lokalu"), {})
+    assert result.status == "full"
+    assert "Umowa najmu lokalu" in result.sample
