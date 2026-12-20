@@ -1,6 +1,7 @@
 """Two-pass classifier with a fake endpoint. No network."""
 
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,7 @@ from partition_auditor.classifier import (
     LLMRequestRejected,
     LLMTimeout,
     LLMUnreachable,
+    _in_order,
     check_endpoint,
     classify_records,
     config_from_rules,
@@ -1013,3 +1015,86 @@ def test_file_prompt_carries_the_folder_roles():
     assert item["ancestor_roles"][0]["role"] == "mixed"
     assert "folder_role" in messages[0]["content"]
     assert PROMPT_VERSION == 2
+
+
+def test_answers_come_back_in_batch_order():
+    results = [(batch, result()) for batch, result in _in_order(lambda batch: batch * 10, [1, 2, 3, 4, 5], workers=2)]
+    assert results == [(1, 10), (2, 20), (3, 30), (4, 40), (5, 50)]
+
+
+def test_several_batches_are_in_flight_at_once(tmp_path: Path):
+    records = [
+        make_record(path=f"D:\\n{i}.txt", rel_path=f"n{i}.txt", name=f"n{i}.txt", ext="txt", size=4) for i in range(6)
+    ]
+    db = _store(tmp_path, *records)
+    together = threading.Barrier(3, timeout=5)  # passes only when three requests wait at once
+    lock = threading.Lock()
+    running = peak = 0
+
+    class Concurrent:
+        def complete(self, *, model, messages, timeout):
+            nonlocal running, peak
+            with lock:
+                running += 1
+                peak = max(peak, running)
+            try:
+                together.wait()
+                path = json.loads(messages[1]["content"])["files"][0]["path"]
+                return _response([_payload(path, confidence=0.97)])
+            finally:
+                with lock:
+                    running -= 1
+
+    writers = set()
+    upsert = db.upsert_file
+
+    def recording(rec):
+        writers.add(threading.current_thread().name)
+        upsert(rec)
+
+    db.upsert_file = recording
+    classify_records(db, ClassifierConfig(batch_size=1, parallel_requests=3), Concurrent())
+    assert peak == 3
+    assert writers == {threading.main_thread().name}
+    assert all(rec.ai and rec.ai.get("complete") for rec in db.iter_files() if not rec.is_dir)
+    db.close()
+
+
+def test_a_busy_server_is_given_the_time_it_asks_for(tmp_path: Path, monkeypatch):
+    note = make_record(path=r"D:\note.txt", rel_path="note.txt", name="note.txt", ext="txt", size=4)
+    db = _store(tmp_path, note)
+    waits = []
+    monkeypatch.setattr("partition_auditor.classifier.time.sleep", waits.append)
+
+    class Busy:
+        calls = 0
+
+        def complete(self, *, model, messages, timeout):
+            Busy.calls += 1
+            if Busy.calls == 1:
+                raise LLMUnreachable("HTTP Error 429: Too Many Requests", retry_after=7)
+            return _response([_payload(note.path, confidence=0.97)])
+
+    classify_records(db, ClassifierConfig(retry_backoff=1.0), Busy())
+    assert waits == [7]
+    db.close()
+
+
+@pytest.mark.parametrize(
+    ("code", "header", "expected"),
+    [(429, "7", 7.0), (503, " 12 ", 12.0), (503, "Wed, 21 Oct 2026 07:28:00 GMT", None), (500, "7", None)],
+)
+def test_the_client_passes_on_how_long_a_busy_server_asks_to_wait(monkeypatch, code, header, expected):
+    import urllib.error
+    import urllib.request
+
+    from partition_auditor.classifier import UrllibChatClient
+
+    def busy(request, timeout=None):
+        raise urllib.error.HTTPError(request.full_url, code, "Busy", {"Retry-After": header}, None)
+
+    monkeypatch.setattr(urllib.request, "urlopen", busy)
+    client = UrllibChatClient(ClassifierConfig(base_url="http://model.example/v1"))
+    with pytest.raises(LLMUnreachable) as caught:
+        client.complete(model="m", messages=[{"role": "user", "content": "x"}], timeout=5)
+    assert caught.value.retry_after == expected

@@ -23,6 +23,7 @@ _DEFAULT_SETTINGS = {
     "timeout": 60,
     "temperature": None,
     "temperature_pass2": None,
+    "parallel_requests": 1,
     "io_workers": 4,
 }
 
@@ -51,6 +52,7 @@ class ScanSettings:
     io_workers: int = 4
     temperature: float | None = None  # None = the rules default (0)
     temperature_pass2: float | None = None  # None = temperature
+    parallel_requests: int = 1
 
     def public(self) -> dict:
         timeout = self.timeout
@@ -67,6 +69,7 @@ class ScanSettings:
             "timeout": timeout,
             "temperature": self.temperature,
             "temperature_pass2": self.temperature_pass2,
+            "parallel_requests": self.parallel_requests,
             "io_workers": self.io_workers,
         }
 
@@ -99,6 +102,9 @@ def parse_scan_settings(body: dict, *, default_output: Path) -> ScanSettings:
     for name, value in (("temperature", temperature), ("temperature_pass2", temperature_pass2)):
         if value is not None and not 0 <= value <= 2:
             raise ScanRequestError(f"{name} must be from 0 to 2")
+    parallel_requests = _integer(body, "parallel_requests", _DEFAULT_SETTINGS["parallel_requests"])
+    if not 1 <= parallel_requests <= 8:
+        raise ScanRequestError("parallel_requests must be from 1 to 8")
     io_workers = _integer(body, "io_workers", 4)
     if not 1 <= io_workers <= 32:
         raise ScanRequestError("io_workers must be from 1 to 32")
@@ -121,6 +127,7 @@ def parse_scan_settings(body: dict, *, default_output: Path) -> ScanSettings:
         io_workers=io_workers,
         temperature=temperature,
         temperature_pass2=temperature_pass2,
+        parallel_requests=parallel_requests,
     )
 
 
@@ -304,6 +311,7 @@ class ScanSession:
                     timeout=settings.timeout,
                     temperature=settings.temperature,
                     temperature_pass2=settings.temperature_pass2,
+                    parallel_requests=settings.parallel_requests,
                 ),
                 "control": control,
                 "log": ConsoleLog(sys.stderr),

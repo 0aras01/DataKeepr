@@ -175,6 +175,7 @@ summary { cursor: pointer; color: var(--accent); }
         <label>Timeout <input id="scan-timeout" type="number" min="1" step="any" value="60"></label>
         <label>Temperature <input id="scan-temperature" type="number" min="0" max="2" step="any" placeholder="0"></label>
         <label title="Pass 2 and the folder pass. Empty = Temperature.">Pass 2 temperature <input id="scan-temperature-pass2" type="number" min="0" max="2" step="any" placeholder="same"></label>
+        <label title="Model requests sent at once. 1 = one after another. A remote gateway may take 4.">Parallel requests <input id="scan-parallel-requests" type="number" min="1" max="8" value="1"></label>
       </div>
       <p id="ai-note" class="lede" hidden>AI is off. The model settings are ignored.</p>
     </details>
@@ -330,7 +331,7 @@ const PAGE = 80;
 const STORE = "partition-auditor-ui";
 const phaseNames = {counting:"Counting", inventory:"Inventory", content:"Content", installation:"Installation", manual_review:"Manual review", classification:"Classification", decisions:"Decisions", reports:"Reports"};
 const listNames = {"1":"List 1 KEEP/REVIEW", near:"Near threshold", "2":"List 2", "3":"Register 3", all:"All files"};
-const scanInputs = ["scan-source","scan-output","scan-sha256","scan-resume","scan-no-ai","scan-base-url","scan-model","scan-model-pass2","scan-api-key","scan-batch-size","scan-timeout","scan-temperature","scan-temperature-pass2"];
+const scanInputs = ["scan-source","scan-output","scan-sha256","scan-resume","scan-no-ai","scan-base-url","scan-model","scan-model-pass2","scan-api-key","scan-batch-size","scan-timeout","scan-temperature","scan-temperature-pass2","scan-parallel-requests"];
 let files = [];
 let total = 0;
 let page = 0;
@@ -405,7 +406,8 @@ function remember() {
     batch: document.getElementById("scan-batch-size").value,
     timeout: document.getElementById("scan-timeout").value,
     temperature: document.getElementById("scan-temperature").value,
-    temperaturePass2: document.getElementById("scan-temperature-pass2").value
+    temperaturePass2: document.getElementById("scan-temperature-pass2").value,
+    parallelRequests: document.getElementById("scan-parallel-requests").value
   };
   try { localStorage.setItem(STORE, JSON.stringify(data)); } catch (err) {}
 }
@@ -425,6 +427,7 @@ function restoreLocal() {
   if (data.timeout) document.getElementById("scan-timeout").value = data.timeout;
   if (typeof data.temperature === "string") document.getElementById("scan-temperature").value = data.temperature;
   if (typeof data.temperaturePass2 === "string") document.getElementById("scan-temperature-pass2").value = data.temperaturePass2;
+  if (data.parallelRequests) document.getElementById("scan-parallel-requests").value = data.parallelRequests;
 }
 function showTab(name) {
   ["scan", "review", "help"].forEach(id => {
@@ -802,13 +805,14 @@ function scanSettings() {
     batch_size: Number(document.getElementById("scan-batch-size").value),
     timeout: Number(document.getElementById("scan-timeout").value),
     temperature: temperature === "" ? null : Number(temperature),
-    temperature_pass2: temperaturePass2 === "" ? null : Number(temperaturePass2)
+    temperature_pass2: temperaturePass2 === "" ? null : Number(temperaturePass2),
+    parallel_requests: Number(document.getElementById("scan-parallel-requests").value || 1)
   };
 }
 function applySettings(settings) {
   // Sets only the keys present, so command-line values leave the other remembered fields alone.
   if (!settings) return;
-  const fields = {source:"scan-source", sha256:"scan-sha256", base_url:"scan-base-url", model:"scan-model", model_pass2:"scan-model-pass2", batch_size:"scan-batch-size", timeout:"scan-timeout", temperature:"scan-temperature", temperature_pass2:"scan-temperature-pass2"};
+  const fields = {source:"scan-source", sha256:"scan-sha256", base_url:"scan-base-url", model:"scan-model", model_pass2:"scan-model-pass2", batch_size:"scan-batch-size", timeout:"scan-timeout", temperature:"scan-temperature", temperature_pass2:"scan-temperature-pass2", parallel_requests:"scan-parallel-requests"};
   Object.keys(fields).forEach(key => {
     if (key in settings) document.getElementById(fields[key]).value = settings[key] == null ? "" : settings[key];
   });
@@ -867,7 +871,7 @@ function syncLocked(active) {
   document.getElementById("scan-stop").disabled = !active;
   scanInputs.forEach(id => { document.getElementById(id).disabled = active; });
   const aiOff = document.getElementById("scan-no-ai").checked;
-  ["scan-base-url","scan-model","scan-model-pass2","scan-api-key","scan-batch-size","scan-timeout","scan-temperature","scan-temperature-pass2"].forEach(id => {
+  ["scan-base-url","scan-model","scan-model-pass2","scan-api-key","scan-batch-size","scan-timeout","scan-temperature","scan-temperature-pass2","scan-parallel-requests"].forEach(id => {
     document.getElementById(id).disabled = active || aiOff;
   });
   document.getElementById("ai-note").hidden = !aiOff;

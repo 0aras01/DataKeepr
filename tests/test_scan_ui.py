@@ -694,6 +694,8 @@ def test_page_offers_folder_browse_and_file_paging(tmp_path: Path):
         assert "Output must not be inside the source." in page
         assert 'id="scan-temperature-pass2"' in page
         assert "temperature_pass2:" in page
+        assert 'id="scan-parallel-requests"' in page
+        assert "parallel_requests:" in page
         assert 'querySelectorAll(".file, .folder")' in page
         assert 'querySelectorAll("input[type=checkbox]")' not in page
 
@@ -713,16 +715,21 @@ def test_command_line_settings_fill_the_form_and_the_key_stays_on_the_server(tmp
         assert payload["preset"] == preset
         assert payload["preset_api_key"] is True
         assert SECRET not in json.dumps(payload)
-        body = _settings(source, output, api_key="", temperature=1, temperature_pass2=0)
+        body = _settings(source, output, api_key="", temperature=1, temperature_pass2=0, parallel_requests=4)
         code, started = _request(server, "POST", "/api/scan/start", body)
         assert code == 200
         assert started["settings"]["temperature"] == 1
         assert started["settings"]["temperature_pass2"] == 0
+        assert started["settings"]["parallel_requests"] == 4
         assert _request(server, "POST", "/api/scan/start", {**body, "temperature_pass2": 3})[0] == 400
+        for wrong in (0, 9):
+            status, refused = _request(server, "POST", "/api/scan/start", {**body, "parallel_requests": wrong})
+            assert (status, refused["error"]) == (400, "parallel_requests must be from 1 to 8")
         _wait_terminal(server)
     assert seen["ai_config"].api_key == SECRET
     assert seen["ai_config"].temperature == 1.0
     assert seen["ai_config"].temperature_pass2 == 0.0
+    assert seen["ai_config"].parallel_requests == 4
 
 
 def test_ui_command_passes_only_the_scan_options_that_were_given(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -732,12 +739,12 @@ def test_ui_command_passes_only_the_scan_options_that_were_given(tmp_path: Path,
     monkeypatch.setattr(cli, "serve_ui", lambda out, port, **kwargs: calls.append({"port": port, **kwargs}))
     argv = ["ui", "--out", str(tmp_path), "--port", "8799", "--source", "D:\\", "--model", "m1"]
     assert cli.main(argv + ["--no-ai", "--timeout", "90", "--temperature", "1", "--temperature-pass2", "0",
-                            "--api-key", "k"]) == 0
+                            "--parallel-requests", "4", "--api-key", "k"]) == 0
     assert cli.main(["ui", "--out", str(tmp_path)]) == 0
     assert calls[0] == {
         "port": 8799,
         "preset": {"source": "D:\\", "model": "m1", "no_ai": True, "timeout": 90.0, "temperature": 1.0,
-                   "temperature_pass2": 0.0},
+                   "temperature_pass2": 0.0, "parallel_requests": 4},
         "api_key": "k",
     }
     assert calls[1] == {"port": None, "preset": {}, "api_key": None}  # None: the first free port from 8765
@@ -747,8 +754,10 @@ def test_ui_command_passes_only_the_scan_options_that_were_given(tmp_path: Path,
         raise KeyboardInterrupt
 
     monkeypatch.setattr(cli, "run_scan", scan)
-    assert cli.main(["scan", "D:\\", "--out", str(tmp_path), "--temperature", "1", "--temperature-pass2", "0"]) == 130
-    assert (calls[2]["ai_config"].temperature, calls[2]["ai_config"].temperature_pass2) == (1.0, 0.0)
+    scan_args = ["--temperature", "1", "--temperature-pass2", "0", "--parallel-requests", "4"]
+    assert cli.main(["scan", "D:\\", "--out", str(tmp_path), *scan_args]) == 130
+    ai_config = calls[2]["ai_config"]
+    assert (ai_config.temperature, ai_config.temperature_pass2, ai_config.parallel_requests) == (1.0, 0.0, 4)
 
 
 def test_a_busy_default_port_moves_on_and_a_chosen_busy_port_says_so(
