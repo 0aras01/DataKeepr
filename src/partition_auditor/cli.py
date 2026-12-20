@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 from pathlib import Path
 
 from .benchmark import format_benchmark, run_benchmark
 from .classifier import LLMUnreachable, config_from_rules, list_models, resolve_api_key
 from .controller import ConsoleLog, ScanDatabaseError, run_scan
+from .export import ExportJob, ExportRequestError, ExportSettings
 from .report import rebuild_reports
 from .safety import OutputInsideSource, ScanSourceError
 from .ui import serve_ui
@@ -92,6 +94,7 @@ def main(argv: list[str] | None = None) -> int:
             "partition-auditor list-models",
             "partition-auditor ui --out E:\\audit",
             "partition-auditor benchmark --out E:\\bench",
+            "partition-auditor export --out E:\\audit --to F:\\rescue --select list1",
             "partition-auditor help scan",
         ),
         formatter_class=_FORMAT,
@@ -187,6 +190,33 @@ def main(argv: list[str] | None = None) -> int:
         formatter_class=_FORMAT,
     )
     report.add_argument("--out", required=True, help="Audit directory that holds database/file_audit.sqlite")
+    export = sub.add_parser(
+        "export",
+        help="Copy the files worth keeping to a folder or a verified 7-Zip archive.",
+        description=(
+            "Copy the chosen files out of the scanned source into a folder, or pack them into a new 7z archive "
+            "that is tested and compared with the audit. The source is only read. --to must not be inside it. "
+            "--select has no default: say which files you want. Exit code 0 when nothing failed, "
+            "1 when some files failed, 2 when the export was refused, 130 after Ctrl+C."
+        ),
+        epilog=_examples(
+            "partition-auditor export --out E:\\audit --to F:\\rescue --select list1",
+            "partition-auditor export --out E:\\audit --to F:\\rescue --select keep --format 7z",
+            "partition-auditor export --out E:\\audit --to F:\\rescue --select list1 --format 7z --volume-size 4g",
+        ),
+        formatter_class=_FORMAT,
+    )
+    export.add_argument("--out", required=True, help="Audit directory that holds database/file_audit.sqlite")
+    export.add_argument("--to", required=True, help="Destination folder, on another disk than the source")
+    export.add_argument(
+        "--select",
+        required=True,
+        choices=("list1", "keep"),
+        help='list1: List 1 without the files marked "not needed", plus the files marked keep. keep: the KEEP verdict plus keep marks.',
+    )
+    export.add_argument("--format", choices=("folder", "7z"), default="folder", help="folder (default) or one 7z archive")
+    export.add_argument("--compression", choices=("fast", "normal", "store"), default="fast", help="7z only (default fast)")
+    export.add_argument("--volume-size", default=None, help="7z only: split into volumes, for example 4g")
     help_cmd = sub.add_parser(
         "help",
         help="Show this help, or help for one command.",
@@ -200,10 +230,10 @@ def main(argv: list[str] | None = None) -> int:
     help_cmd.add_argument(
         "topic",
         nargs="?",
-        choices=("scan", "list-models", "ui", "benchmark", "report", "help"),
+        choices=("scan", "list-models", "ui", "benchmark", "report", "export", "help"),
         help="Command to describe. Omit it to list every command.",
     )
-    commands = {"scan": scan, "list-models": models, "ui": ui, "benchmark": bench, "report": report, "help": help_cmd}
+    commands = {"scan": scan, "list-models": models, "ui": ui, "benchmark": bench, "report": report, "export": export, "help": help_cmd}
     args = parser.parse_args(argv)
     if args.command == "help":
         (commands[args.topic] if args.topic else parser).print_help()
@@ -214,6 +244,8 @@ def main(argv: list[str] | None = None) -> int:
         return _list_models(args)
     if args.command == "report":
         return _report(args)
+    if args.command == "export":
+        return _export(args)
     if args.command == "ui":
         try:
             serve_ui(args.out, args.port, preset=_form_preset(args), api_key=args.api_key)
@@ -286,6 +318,49 @@ def _report(args) -> int:
     rebuild_reports(args.out)
     print(f"reports rewritten under {args.out}")
     return 0
+
+
+def _export(args) -> int:
+    job = ExportJob()
+    settings = ExportSettings(
+        select=args.select,
+        format=args.format,
+        destination=args.to,
+        level=args.compression,
+        volume_size=args.volume_size,
+    )
+    try:
+        job.start(args.out, settings)
+    except (ExportRequestError, ValueError, OSError) as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    last = 0.0
+    try:
+        while job.wait(timeout=0.2)["state"] in ("running", "stopping"):
+            if time.monotonic() - last >= 2:
+                last = time.monotonic()
+                status = job.status()
+                print(
+                    f"export: {status['files_done']:,}/{status['files_total']:,} files, "
+                    f"{status['bytes_done'] / 1e9:.1f}/{status['bytes_total'] / 1e9:.1f} GB",
+                    flush=True,
+                )
+    except KeyboardInterrupt:
+        job.stop()
+        job.wait()
+        print("export stopped", file=sys.stderr)
+        return 130
+    status = job.status()
+    if status["state"] == "failed":
+        print(f"export failed: {status['error']}", file=sys.stderr)
+        return 1
+    for failure in status["failures"]:
+        print(f"{failure['rel_path']}: {failure['error']}", file=sys.stderr)
+    if args.format == "7z":
+        print(f"archived {status['copied']}, changed {status['changed']}, failed {status['failed']}: {status['archive']}")
+    else:
+        print(f"copied {status['copied']}, skipped {status['skipped']}, failed {status['failed']}")
+    return 1 if status["failed"] or status["changed"] else 0
 
 
 def _list_models(args) -> int:

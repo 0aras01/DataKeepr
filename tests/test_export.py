@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from partition_auditor import copy_keep
+from partition_auditor.cli import main
 from partition_auditor.content import _sevenzip_exe, parse_7z_listing
 from partition_auditor.controller import run_scan
 from partition_auditor.db import Database
@@ -230,3 +231,31 @@ def test_a_7z_export_with_a_bad_option_or_an_existing_archive_is_refused(tmp_pat
     with pytest.raises(ExportRequestError, match="already exists"):
         ExportJob().start(output, ExportSettings(select="list1", format="7z", destination=str(rescue)))
     assert [p.name for p in rescue.iterdir()] == ["partition-audit-20261220-113000.7z.001"]
+
+
+def test_export_from_the_command_line(tmp_path: Path, capsys):
+    source, output = _audit(tmp_path)
+    assert main(["export", "--out", str(output), "--to", str(tmp_path / "rescue"), "--select", "list1"]) == 0
+    assert "copied 3, skipped 0, failed 0" in capsys.readouterr().out
+    assert main(["export", "--out", str(output), "--to", str(source / "inside"), "--select", "list1"]) == 2
+    assert "inside" in capsys.readouterr().err
+    assert main(["export", "--out", str(tmp_path / "nothing"), "--to", str(tmp_path / "r2"), "--select", "keep"]) == 2
+    assert "no scan database" in capsys.readouterr().err
+
+
+def test_the_export_command_needs_a_selection(tmp_path: Path, capsys):
+    _source, output = _audit(tmp_path)
+    with pytest.raises(SystemExit) as stop:
+        main(["export", "--out", str(output), "--to", str(tmp_path / "rescue")])
+    assert stop.value.code == 2
+    assert "--select" in capsys.readouterr().err
+    assert not (tmp_path / "rescue").exists()
+
+
+@needs_7z
+def test_export_to_a_7z_archive_from_the_command_line(tmp_path: Path, capsys):
+    _source, output = _audit(tmp_path)
+    assert main(["export", "--out", str(output), "--to", str(tmp_path / "rescue"), "--select", "keep", "--format", "7z"]) == 0
+    assert "archived 2, changed 0, failed 0:" in capsys.readouterr().out
+    assert main(["export", "--out", str(output), "--to", str(tmp_path / "r2"), "--select", "keep", "--format", "7z", "--volume-size", "x"]) == 2
+    assert "volume size" in capsys.readouterr().err
