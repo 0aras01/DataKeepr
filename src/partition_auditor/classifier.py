@@ -14,13 +14,14 @@ import hashlib
 import http.client
 import json
 import os
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import islice
 from pathlib import Path
 from typing import Any, Protocol
@@ -142,6 +143,60 @@ _LOOPBACK_HOSTS = frozenset({"localhost", "::1"})
 
 class ChatClient(Protocol):
     def complete(self, *, model: str, messages: list[dict[str, str]], timeout: float) -> str: ...
+
+
+@dataclass
+class RequestStats:
+    """Every request the scan sends, retries and split batches included. Safe across threads."""
+
+    phase: str = ""
+    requests: int = 0
+    seconds: float = 0.0
+    slowest_s: float = 0.0
+    failed: dict[str, int] = field(default_factory=dict)
+    by_model: dict[str, int] = field(default_factory=dict)
+    by_phase: dict[str, int] = field(default_factory=dict)
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
+
+    def add(self, model: str, elapsed: float, failure: str | None) -> None:
+        with self._lock:
+            self.requests += 1
+            self.seconds += elapsed
+            self.slowest_s = max(self.slowest_s, elapsed)
+            self.by_model[model] = self.by_model.get(model, 0) + 1
+            self.by_phase[self.phase] = self.by_phase.get(self.phase, 0) + 1
+            if failure:
+                self.failed[failure] = self.failed.get(failure, 0) + 1
+
+    def public(self) -> dict:
+        with self._lock:
+            return {
+                "requests": self.requests,
+                "seconds": round(self.seconds, 2),
+                "slowest_s": round(self.slowest_s, 2),
+                "failed": dict(self.failed),
+                "by_model": dict(self.by_model),
+                "by_phase": dict(self.by_phase),
+            }
+
+
+class MeasuredClient:
+    """A chat client that reports each request to `stats`."""
+
+    def __init__(self, client: ChatClient, stats: RequestStats) -> None:
+        self._client = client
+        self._stats = stats
+
+    def complete(self, *, model: str, messages: list[dict[str, str]], timeout: float) -> str:
+        started = time.perf_counter()
+        failure = None
+        try:
+            return self._client.complete(model=model, messages=messages, timeout=timeout)
+        except LLMUnreachable as exc:
+            failure = type(exc).__name__
+            raise
+        finally:
+            self._stats.add(model, time.perf_counter() - started, failure)
 
 
 @dataclass

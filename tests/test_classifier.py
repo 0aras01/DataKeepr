@@ -11,6 +11,8 @@ from partition_auditor.classifier import (
     LLMRequestRejected,
     LLMTimeout,
     LLMUnreachable,
+    MeasuredClient,
+    RequestStats,
     _in_order,
     check_endpoint,
     classify_records,
@@ -1098,3 +1100,28 @@ def test_the_client_passes_on_how_long_a_busy_server_asks_to_wait(monkeypatch, c
     with pytest.raises(LLMUnreachable) as caught:
         client.complete(model="m", messages=[{"role": "user", "content": "x"}], timeout=5)
     assert caught.value.retry_after == expected
+
+
+def test_every_request_is_counted_with_its_failure_and_phase():
+    class Flaky:
+        calls = 0
+
+        def complete(self, *, model, messages, timeout):
+            Flaky.calls += 1
+            if Flaky.calls == 1:
+                raise LLMTimeout("no answer within 1 s")
+            return "{}"
+
+    stats = RequestStats()
+    client = MeasuredClient(Flaky(), stats)
+    stats.phase = "folders"
+    with pytest.raises(LLMTimeout):
+        client.complete(model="m1", messages=[], timeout=1)
+    stats.phase = "classify"
+    client.complete(model="m1", messages=[], timeout=1)
+    public = stats.public()
+    assert public["requests"] == 2
+    assert public["failed"] == {"LLMTimeout": 1}
+    assert public["by_model"] == {"m1": 2}
+    assert public["by_phase"] == {"folders": 1, "classify": 1}
+    assert public["seconds"] >= 0 and public["slowest_s"] >= 0
