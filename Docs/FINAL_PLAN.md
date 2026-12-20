@@ -509,7 +509,8 @@ Hard overrides; List 1 with sub-categories; List 2 with the conjunctive 90 % che
 Test on a partition copy; interruption and resume; access-denied files; damaged and encrypted files; highly compressed archives; junctions and reparse points; hash comparison before/after; RAM, VRAM, CPU and duration measurements at target scale (100 000+ files).
 **Measured (2026-12-20).**
 - A real 326-file tree without the model: the content pass took 44.9 s, 98% of it pdfminer's text-box grouping on 9 PDFs. Reading PDF text with `LAParams(boxes_flow=None)` brought it to 6.8 s.
-- The same tree with the model through a remote gateway, one request at a time: folder pass 32.9 s, classify 425 s for 291 file answers, 91% of the scan. `--parallel-requests` has not been measured on a real endpoint yet.
+- The same tree with the model through a remote gateway, one request at a time: folder pass 32.9 s, classify 425 s for 291 file answers, 91% of the scan.
+- `--parallel-requests` on a synthetic 102-file tree through the same gateway (pass 1 `gpt-6-luna`, pass 2 `gpt-6.1-terra`): 198 s with one request at a time (folder pass 17.1 s, classify 175.2 s, 19 requests) and 60 s with 4 (6.4 s and 47.9 s, 18 requests). No request was refused as busy, and every file got the same decision in both runs.
 - `benchmark --files 100000 --full`, no model: 172.8 s (578.6 files/s), peak memory 772.7 MB; walk 65.3 s, content 82.9 s, decide 14.7 s, reports 4.9 s. Memory stays under 1 GB, so records are still loaded as whole lists; streaming them waits for a scale where it does not.
 **Exit criterion:** confirmed absence of source modification, correct error reporting, stable operation at target scale.
 
