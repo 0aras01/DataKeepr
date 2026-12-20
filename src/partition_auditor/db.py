@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Iterable, Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Self
 
@@ -30,6 +31,26 @@ def _sql_type(name: str) -> str:
         return "INTEGER"
     return "TEXT"
 
+
+# The owner's own keep / not-needed ("discard") decision per file. seen_size and seen_mtime
+# are what the owner saw, so a later scan that finds the file changed can flag the decision.
+OWNER_TABLE_SQL = (
+    "CREATE TABLE IF NOT EXISTS owner_decisions (\n"
+    "    path TEXT PRIMARY KEY,\n"
+    "    decision TEXT NOT NULL CHECK (decision IN ('keep', 'discard')),\n"
+    "    seen_size INTEGER,\n"
+    "    seen_mtime REAL,\n"
+    "    note TEXT NOT NULL DEFAULT '',\n"
+    "    decided_at TEXT NOT NULL\n"
+    ");\n"
+)
+_OWNER_UPSERT = (
+    "INSERT INTO owner_decisions (path, decision, seen_size, seen_mtime, note, decided_at) "
+    "SELECT path, ?, size, mtime, ?, ? FROM files WHERE path = ? AND coalesce(is_dir, 0) = 0 "
+    "ON CONFLICT(path) DO UPDATE SET decision = excluded.decision, seen_size = excluded.seen_size, "
+    "seen_mtime = excluded.seen_mtime, note = excluded.note, decided_at = excluded.decided_at"
+)
+_OWNER_FIELDS = ("decision", "note", "seen_size", "seen_mtime", "decided_at")
 
 _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS files (\n"
@@ -72,6 +93,7 @@ _SCHEMA = (
     "    payload TEXT NOT NULL,\n"
     "    PRIMARY KEY (quick_hash, model, prompt_version)\n"
     ");\n"
+    + OWNER_TABLE_SQL
 )
 
 
@@ -155,6 +177,40 @@ class Database:
             except sqlite3.Error:
                 pass
             raise
+
+    # -- owner decisions -------------------------------------------------------------
+    def set_owner_decisions(self, paths: Iterable[str], decision: str | None, note: str = "") -> int:
+        """Record the owner's "keep" or "discard" (not needed) for files of this audit; None clears it.
+
+        Directories and paths that are not files of this audit are ignored. Returns the rows changed.
+        """
+        if decision not in ("keep", "discard", None):
+            raise ValueError("decision must be 'keep', 'discard' or None")
+        if decision is None:
+            rows = [(path,) for path in paths]
+            sql = "DELETE FROM owner_decisions WHERE path = ?"
+        else:
+            decided_at = datetime.now(UTC).isoformat(timespec="seconds")
+            rows = [(decision, note, decided_at, path) for path in paths]
+            sql = _OWNER_UPSERT
+        conn = self.conn
+        before = conn.total_changes
+        conn.execute("BEGIN")
+        try:
+            conn.executemany(sql, rows)
+            conn.execute("COMMIT")
+        except BaseException:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        return conn.total_changes - before
+
+    def owner_decisions(self) -> dict[str, dict]:
+        """Path -> {"decision", "note", "seen_size", "seen_mtime", "decided_at"}."""
+        rows = self.conn.execute(f"SELECT path, {', '.join(_OWNER_FIELDS)} FROM owner_decisions ORDER BY path")
+        return {row["path"]: {key: row[key] for key in _OWNER_FIELDS} for row in rows}
 
     def get_file(self, path: str) -> FileRecord | None:
         row = self.conn.execute("SELECT * FROM files WHERE path=?", (path,)).fetchone()
