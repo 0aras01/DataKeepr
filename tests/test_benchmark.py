@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from partition_auditor.benchmark import run_benchmark
 from partition_auditor.cli import main
 from tests.fs_snapshot import content_snapshot, metadata_snapshot
 
@@ -81,3 +82,9 @@ def test_benchmark_help_has_an_example(capsys: pytest.CaptureFixture[str]):
     text = capsys.readouterr().out
     assert "only read" in text
     assert "partition-auditor benchmark --out E:\\bench" in text
+
+
+def test_the_benchmark_reports_peak_memory(tmp_path: Path):
+    result = run_benchmark(tmp_path / "bench", files=20)
+    assert result["peak_memory_mb"] is None or result["peak_memory_mb"] > 0
+    assert "peak_memory_mb" in json.loads((tmp_path / "bench" / "benchmark.json").read_text(encoding="utf-8"))
