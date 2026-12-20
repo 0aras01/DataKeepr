@@ -1104,6 +1104,9 @@ class AuditHandler(BaseHTTPRequestHandler):
         if path in {"/api/scan/start", "/api/scan/pause", "/api/scan/continue", "/api/scan/stop"}:
             self._scan(path.rsplit("/", 1)[-1])
             return
+        if path == "/api/decide":
+            self._decide()
+            return
         if path != "/api/copy":
             self._send(404, "text/plain", b"not found")
             return
@@ -1168,6 +1171,30 @@ class AuditHandler(BaseHTTPRequestHandler):
             return
         self._send(200, "application/json; charset=utf-8", json.dumps(payload, ensure_ascii=False).encode("utf-8"))
 
+    def _decide(self) -> None:
+        """Set or clear the owner's decision: {"paths": [...], "decision": "keep" | "discard" | null, "note": "..."}."""
+        try:
+            body = self._json_object()
+            paths, decision, note = body.get("paths"), body.get("decision"), body.get("note", "")
+            if not isinstance(paths, list) or not all(isinstance(item, str) for item in paths):
+                raise ScanRequestError("paths must be a list of file paths")
+            if "decision" not in body or decision not in ("keep", "discard", None):
+                raise ScanRequestError("decision must be 'keep', 'discard' or null")
+            if not isinstance(note, str):
+                raise ScanRequestError("note must be text")
+        except ScanRequestError as exc:
+            self._send(400, "text/plain", str(exc).encode("utf-8"))
+            return
+        database_path = Path(self.server.audit_out) / "database" / "file_audit.sqlite"
+        if not database_path.is_file():
+            self._send(404, "text/plain", b"no scan in the output folder")  # never create an empty database
+            return
+        paths = list(dict.fromkeys(paths))
+        with Database(database_path) as database:
+            changed = database.set_owner_decisions(paths, decision, note)
+        body = json.dumps({"changed": changed, "ignored": len(paths) - changed}).encode("utf-8")
+        self._send(200, "application/json; charset=utf-8", body)
+
     def _json_object(self) -> dict:
         raw = self._body
         if not raw.strip():
@@ -1224,6 +1251,7 @@ def query_files(out: Path | str, query: dict[str, list[str]]) -> dict:
         "counts": {},
         "groups": {},
         "lists": {"1": 0, "2": 0, "3": 0, "near": 0, "all": 0},
+        "owner_counts": {"keep": 0, "discard": 0},
         "no_scan": not path.is_file(),
     }
     if result["no_scan"]:
@@ -1248,6 +1276,8 @@ _GROUP = (
     "CASE WHEN verdict = 'REVIEW' "
     "THEN review_group(subcategory, reasons, json_extract(ai, '$.result.verdict')) ELSE '' END"
 )
+_OWNED = "FROM files LEFT JOIN owner_decisions USING (path)"
+_OWNER_STALE = "(decision IS NOT NULL AND (seen_size IS NOT size OR seen_mtime IS NOT mtime))"
 _SORTS = {
     "size": "coalesce(size, 0)",
     "verdict": "casefold(coalesce(verdict, ''))",
@@ -1289,11 +1319,19 @@ def _fill_page(conn, out: Path | str, query: dict[str, list[str]], result: dict)
     if text := _one(query, "q").casefold():
         blob = "path || ' ' || rel_path || ' ' || name || ' ' || coalesce(summary, '') || ' ' || coalesce(content_sample, '')"
         keep(f"instr(casefold({blob}), ?) > 0", text)
+    joined = f"{_OWNED} WHERE {' AND '.join(where)}"
+    marks = conn.execute(f"SELECT sum(decision = 'keep'), sum(decision = 'discard') {joined}", params).fetchone()
+    result["owner_counts"] = {"keep": marks[0] or 0, "discard": marks[1] or 0}
+    owner = _one(query, "owner").casefold()
+    if owner in {"keep", "discard"}:
+        keep("decision = ?", owner)
+    elif owner == "none":
+        keep("decision IS NULL")
     verdict = _one(query, "verdict").casefold()
     group_filter = _one(query, "group")
     # One pass: verdict chips (before the verdict filter), group chips (before the group filter), total.
     for found, group, count in conn.execute(
-        f"SELECT coalesce(verdict, ''), {_GROUP}, count(*) FROM files WHERE {' AND '.join(where)} GROUP BY 1, 2", params
+        f"SELECT coalesce(verdict, ''), {_GROUP}, count(*) {_OWNED} WHERE {' AND '.join(where)} GROUP BY 1, 2", params
     ):
         result["counts"][found] = result["counts"].get(found, 0) + count
         if verdict and found.casefold() != verdict:
@@ -1308,17 +1346,19 @@ def _fill_page(conn, out: Path | str, query: dict[str, list[str]], result: dict)
         keep(f"({_GROUP}) = ?", group_filter)
     order = _SORTS.get(_one(query, "sort"), "casefold(coalesce(rel_path, ''))")
     direction = "DESC" if _one(query, "order").casefold() == "desc" else "ASC"
-    page = f"FROM files WHERE {' AND '.join(where)} ORDER BY {order} {direction}, path LIMIT ? OFFSET ?"
+    page = f"{_OWNED} WHERE {' AND '.join(where)} ORDER BY {order} {direction}, path LIMIT ? OFFSET ?"
     paging = [-1 if result["limit"] is None else result["limit"], result["offset"]]
     if _one(query, "paths_only").casefold() in {"1", "true", "yes"}:
         rows = conn.execute(f"SELECT path, rel_path, size {page}", params + paging)
         result["files"] = [{"path": p, "rel_path": rel, "size": size} for p, rel, size in rows]
         return
-    rows = conn.execute(f"SELECT *, {_GROUP} AS grp {page}", params + paging)
-    result["files"] = [_file_row(out, Database._from_row(row), row["grp"]) for row in rows]
+    rows = conn.execute(f"SELECT *, {_GROUP} AS grp, decision AS owner, {_OWNER_STALE} AS owner_stale {page}", params + paging)
+    result["files"] = [
+        _file_row(out, Database._from_row(row), row["grp"], row["owner"] or "", bool(row["owner_stale"])) for row in rows
+    ]
 
 
-def _file_row(out: Path | str, rec, group: str) -> dict:
+def _file_row(out: Path | str, rec, group: str, owner: str = "", owner_stale: bool = False) -> dict:
     blocked = bool(_last_starting(rec.reasons or [], _BLOCKED))
     return {
         "path": rec.path,
@@ -1338,6 +1378,8 @@ def _file_row(out: Path | str, rec, group: str) -> dict:
         "why": "; ".join(rec.reasons or [])[:400],
         # A REVIEW whose confidence belongs to the blocked delete proposal, not to the REVIEW.
         "demoted": bool((rec.evidence or {}).get("demoted_from_list_2")) or blocked,
+        "owner": owner,  # "keep", "discard" (shown as "not needed") or ""
+        "owner_stale": owner_stale,  # the file changed after the owner decided
     }
 
 

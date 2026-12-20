@@ -614,7 +614,7 @@ def test_query_files_filters_counts_and_pages_in_sql(tmp_path: Path, monkeypatch
     assert whole["groups"] == {"file is older than 2015": 1, "no reason recorded": 1}
     assert set(whole["files"][0]) == {"path", "rel_path", "name", "ext", "size", "verdict", "category", "pool",
                                       "list_", "confidence", "summary", "content_sample", "thumbnail", "group",
-                                      "why", "demoted"}
+                                      "why", "demoted", "owner", "owner_stale"}
     assert names(list="all") == ["setup.exe", "notes.txt", "cache.tmp", "Umowa.PDF", "odd.dat"]
     assert names(list="all", path="łukasz") == ["Umowa.PDF"]  # SQLite's lower() leaves Ł alone
     assert names(list="all", q="UMOWA") == ["Umowa.PDF"]
