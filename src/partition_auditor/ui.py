@@ -9,6 +9,7 @@ Copying uses copy_keep, which only reads the scanned tree.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import re
@@ -126,6 +127,15 @@ dialog::backdrop { background: rgba(20, 28, 40, 0.35); }
 .empty { color: var(--muted); padding: 1rem; }
 details { margin-top: 0.7rem; }
 summary { cursor: pointer; color: var(--accent); }
+#details { max-width: 60rem; max-height: 90vh; }
+#details h3 { margin: 0.9rem 0 0.3rem; font-size: 1rem; }
+#details dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.15rem 0.8rem; margin: 0; }
+#details dt { color: var(--muted); }
+#details dd { margin: 0; overflow-wrap: anywhere; }
+#details pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #f7f9fb; border-radius: 6px; padding: 0.6rem; max-height: 14rem; overflow: auto; }
+#details .name-link { cursor: pointer; }
+.name.open-details { cursor: pointer; }
+.name.open-details:hover { text-decoration: underline; }
 </style>
 </head>
 <body>
@@ -338,6 +348,17 @@ summary { cursor: pointer; color: var(--accent); }
   <form method="dialog">
     <img id="lightbox-img" alt="">
     <div class="row"><button value="close">Close</button></div>
+  </form>
+</dialog>
+<dialog id="details">
+  <div id="details-title" class="name"></div>
+  <div id="details-body"></div>
+  <h3>Owner</h3>
+  <div id="details-owner"></div>
+  <div id="details-owner-actions"></div>
+  <form method="dialog" class="row">
+    <button type="button" id="details-copy">Copy path</button>
+    <button value="close">Close</button>
   </form>
 </dialog>
 <script>
@@ -589,6 +610,8 @@ function render() {
     const name = document.createElement("div");
     name.className = "name";
     name.textContent = file.name || file.rel_path || "";
+    name.classList.add("open-details");
+    name.addEventListener("click", () => openDetails(file.path));
     const where = document.createElement("div");
     where.className = "folder-name";
     where.textContent = folder;
@@ -1105,6 +1128,98 @@ document.getElementById("browse-use").addEventListener("click", () => {
 document.getElementById("browse-jump").addEventListener("keydown", ev => {
   if (ev.key === "Enter") { ev.preventDefault(); loadBrowse(ev.target.value.trim()); }
 });
+let detailsPath = "";
+function detailsRows(pairs) {
+  const dl = document.createElement("dl");
+  pairs.forEach(([label, value]) => {
+    if (value === null || value === undefined || value === "") return;
+    const dt = document.createElement("dt");
+    dt.textContent = label;
+    const dd = document.createElement("dd");
+    dd.textContent = Array.isArray(value) ? value.join("; ") : String(value);
+    dl.appendChild(dt);
+    dl.appendChild(dd);
+  });
+  return dl;
+}
+function detailsTime(seconds) {
+  return seconds == null ? "" : new Date(seconds * 1000).toLocaleString();
+}
+function detailsSection(parent, title, content) {
+  const head = document.createElement("h3");
+  head.textContent = title;
+  parent.appendChild(head);
+  parent.appendChild(content);
+}
+function fillDetails(data) {
+  const f = data.file;
+  const ev = f.evidence || {};
+  const body = document.getElementById("details-body");
+  body.innerHTML = "";
+  document.getElementById("details-title").textContent = f.name || f.path;
+  detailsSection(body, "Where", detailsRows([
+    ["Path", f.path], ["Size", f.size], ["Modified", detailsTime(f.mtime)], ["Created", detailsTime(f.ctime)],
+    ["Accessed", detailsTime(f.atime)], ["Owner", f.owner_name || f.owner_sid], ["Attributes", f.attributes],
+    ["Downloaded from", f.zone_host],
+  ]));
+  const what = document.createElement("div");
+  what.appendChild(detailsRows([
+    ["Content type", f.magic_type], ["Extension", f.ext], ["Extension mismatch", f.ext_mismatch ? "yes" : ""],
+    ["Extraction", f.extraction_status], ["Language", f.language], ["Summary", f.summary],
+  ]));
+  if (f.content_sample) {
+    const pre = document.createElement("pre");
+    pre.textContent = f.content_sample;
+    what.appendChild(pre);
+  }
+  detailsSection(body, "What", what);
+  detailsSection(body, "Why", detailsRows([
+    ["List", f.list_], ["Verdict", f.verdict], ["Category", f.category], ["Subcategory", f.subcategory],
+    ["Pool", f.pool], ["Confidence", f.confidence], ["Reasons", f.reasons],
+  ]));
+  const model = document.createElement("div");
+  const ai = f.ai || null;
+  const result = ai && ai.result ? ai.result : {};
+  model.appendChild(detailsRows([
+    ["Pass", ai && ai.pass], ["Model", ai && ai.model], ["Verdict", result.verdict],
+    ["Confidence", result.confidence], ["Category", result.category], ["Uncertainties", result.uncertainties],
+    ["Error", ai && ai.error], ["Overridden", ai && ai.overridden], ["Folder role", ev.folder_role],
+  ]));
+  detailsSection(body, "Model", model);
+  const copies = detailsRows([["Duplicate of", f.dup_of]].concat(
+    Object.keys(ev).filter(k => /^archive_(?!sizes|crcs)|kept|copy/i.test(k)).map(k => [k, typeof ev[k] === "object" ? JSON.stringify(ev[k]) : ev[k]])
+  ));
+  detailsSection(body, "Copies", copies);
+  const rest = Object.keys(ev).filter(k => !/^archive_|kept|copy|^folder_role$/i.test(k));
+  if (rest.length) {
+    const box = document.createElement("details");
+    const sum = document.createElement("summary");
+    sum.textContent = "Other evidence";
+    const pre = document.createElement("pre");
+    pre.textContent = JSON.stringify(Object.fromEntries(rest.map(k => [k, ev[k]])), null, 2);
+    box.appendChild(sum);
+    box.appendChild(pre);
+    body.appendChild(box);
+  }
+  const owner = document.getElementById("details-owner");
+  owner.innerHTML = "";
+  if (data.owner) {
+    owner.appendChild(detailsRows([["Decision", data.owner.decision], ["Note", data.owner.note]]));
+  } else {
+    owner.textContent = "No decision yet.";
+  }
+}
+async function openDetails(path) {
+  detailsPath = path;
+  const response = await fetch("/api/file?path=" + encodeURIComponent(path));
+  if (!response.ok) return;
+  fillDetails(await response.json());
+  const dialog = document.getElementById("details");
+  if (!dialog.open) dialog.showModal();
+}
+document.getElementById("details-copy").addEventListener("click", () => {
+  if (navigator.clipboard) navigator.clipboard.writeText(detailsPath);
+});
 function schedulePoll() {
   const state = document.getElementById("scan-state").textContent;
   const wait = (state === "running" || state === "paused") ? 500 : 2000;
@@ -1161,6 +1276,9 @@ class AuditHandler(BaseHTTPRequestHandler):
                 "utf-8"
             )
             self._send(200, "application/json; charset=utf-8", payload)
+            return
+        if parsed.path == "/api/file":
+            self._file_details(parse_qs(parsed.query))
             return
         if parsed.path == "/api/browse":
             self._browse(parse_qs(parsed.query))
@@ -1345,6 +1463,22 @@ class AuditHandler(BaseHTTPRequestHandler):
         data = candidate.read_bytes()
         kind = "image/png" if candidate.suffix.casefold() == ".png" else "image/jpeg"
         self._send(200, kind, data)
+
+    def _file_details(self, query: dict[str, list[str]]) -> None:
+        """Everything the database holds about one file; the scanned file itself is never opened."""
+        path = (query.get("path") or [""])[0]
+        db_path = Path(self.server.audit_out) / "database" / "file_audit.sqlite"
+        if not path or not db_path.is_file():
+            self._send(404, "text/plain", b"not found")
+            return
+        with Database(db_path) as db:
+            rec = db.get_file(path)
+            owner = db.owner_decisions().get(path) if rec else None
+        if rec is None:
+            self._send(404, "text/plain", b"not found")
+            return
+        payload = json.dumps({"file": dataclasses.asdict(rec), "owner": owner}, ensure_ascii=False)
+        self._send(200, "application/json; charset=utf-8", payload.encode("utf-8"))
 
     def _send(self, status: int, content_type: str, body: bytes) -> None:
         self.send_response(status)
