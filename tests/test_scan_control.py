@@ -1,5 +1,6 @@
 """Pause and stop a scan between committed files. The source is never written."""
 
+import json
 import os
 import threading
 import time
@@ -180,6 +181,30 @@ def test_pipeline_phases_follow_the_scan(tmp_path: Path):
 def _unique_paths(db: Database) -> bool:
     paths = [rec.path for rec in db.iter_files()]
     return len(paths) == len(set(paths))
+
+
+def test_classification_shows_the_batch_the_model_is_reading(tmp_path: Path):
+    source, output = _files(tmp_path)
+    for name in ("a.txt", "b.txt", "c.txt"):
+        (source / name).write_text("hello " + name, encoding="utf-8")
+    control = ScanControl()
+    shown: list = []
+
+    class Watching:
+        def complete(self, *, model: str, messages, timeout: float) -> str:
+            body = json.loads(messages[-1]["content"])
+            if "folders" in body:
+                roles = [{"path": item["path"], "role": "unknown", "what": "", "unique": []} for item in body["folders"]]
+                return json.dumps({"results": roles})
+            shown.append((control.snapshot()["current_path"], [item["path"] for item in body["files"]]))
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        run_scan(source, output, enable_ai=True, control=control, ai_client=Watching(),
+                 ai_config=ClassifierConfig(max_retries=0))
+    current, batch = shown[0]
+    assert len(batch) == 3
+    assert current == f"{batch[0]} (+2 more in this batch)"
 
 
 def test_a_new_phase_drops_the_last_file_path():

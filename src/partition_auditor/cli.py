@@ -43,6 +43,12 @@ def _add_scan_settings(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--batch-size", type=int, default=10, help="Files per model request (1-50, default 10)")
     parser.add_argument("--timeout", type=float, default=60, help="Seconds to wait for each model request (default 60)")
     parser.add_argument("--temperature", type=float, default=None, help="Sampling temperature for model requests (default 0)")
+    parser.add_argument(
+        "--temperature-pass2",
+        type=float,
+        default=None,
+        help="Temperature for the pass-2 model, which also runs the folder pass (default: --temperature)",
+    )
     parser.add_argument("--no-ai", action="store_true", help="Skip the model. Rules still run; manual-review formats stay flagged.")
 
 
@@ -57,6 +63,7 @@ def _form_preset(args: argparse.Namespace) -> dict:
         "batch_size": args.batch_size,
         "timeout": args.timeout,
         "temperature": args.temperature,
+        "temperature_pass2": args.temperature_pass2,
     }
     preset = {key: value for key, value in given.items() if value is not None}
     if args.no_resume:
@@ -133,7 +140,7 @@ def main(argv: list[str] | None = None) -> int:
         formatter_class=_FORMAT,
     )
     ui.add_argument("--out", required=True, help="Audit directory for the database, reports, and copy log")
-    ui.add_argument("--port", type=int, default=8765, help="Port on 127.0.0.1 (default 8765)")
+    ui.add_argument("--port", type=int, default=None, help="Port on 127.0.0.1 (default: the first free one from 8765)")
     ui.add_argument("--source", default=None, help="Drive or directory for the scan form. Never written to.")
     _add_scan_settings(ui)
     # Options left out stay None, so they do not overwrite what the page remembers.
@@ -185,7 +192,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "list-models":
         return _list_models(args)
     if args.command == "ui":
-        serve_ui(args.out, args.port, preset=_form_preset(args), api_key=args.api_key)
+        try:
+            serve_ui(args.out, args.port, preset=_form_preset(args), api_key=args.api_key)
+        except OSError as exc:
+            print(exc, file=sys.stderr)
+            return 2
         return 0
     try:
         config = config_from_rules(
@@ -196,6 +207,7 @@ def main(argv: list[str] | None = None) -> int:
             batch_size=args.batch_size,
             timeout=args.timeout,
             temperature=args.temperature,
+            temperature_pass2=args.temperature_pass2,
         )
         summary = run_scan(
             args.source,

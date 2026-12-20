@@ -89,6 +89,4 @@ def needs_content_open(rel_path: str, name: str, ext: str, policy: WalkPolicy) -
         return True
     if ext.casefold() in policy.meta_only_extensions:
         return False
-    if under_meta_only_dir(rel_path, policy):
-        return False
-    return True
+    return not under_meta_only_dir(rel_path, policy)

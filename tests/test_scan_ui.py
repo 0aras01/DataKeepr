@@ -71,13 +71,20 @@ def _served(server):
         server.server_close()
 
 
-def _request(server, method: str, path: str, body: dict | None = None, timeout: float = 30):
+# A corporate HTTP(S)_PROXY would otherwise receive the requests meant for 127.0.0.1.
+_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _request(
+    server, method: str, path: str, body: dict | None = None, timeout: float = 30, headers: dict | None = None
+):
     url = f"http://{BIND_HOST}:{server.server_address[1]}{path}"
     data = None if body is None else json.dumps(body).encode("utf-8")
-    headers = {"Content-Type": "application/json"} if data is not None else {}
-    request = urllib.request.Request(url, data=data, method=method, headers=headers)
+    sent = {"Content-Type": "application/json"} if data is not None else {}
+    sent.update(headers or {})
+    request = urllib.request.Request(url, data=data, method=method, headers=sent)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _DIRECT.open(request, timeout=timeout) as response:
             raw = response.read()
             return response.status, _decode(raw)
     except urllib.error.HTTPError as exc:
@@ -212,6 +219,44 @@ def test_scan_page_stays_on_localhost_and_keeps_the_copy_controls(tmp_path: Path
             status, body = _request(server, "POST", f"/api/scan/{action}", {})
             assert status == 409
             assert "error" in body
+
+
+def test_every_answer_arrives_even_when_the_body_was_not_needed(tmp_path: Path):
+    # Closing a socket with unread request bytes sends a reset that can destroy the reply (WinError 10053).
+    server = make_server(tmp_path / "audit", 0)
+    padded = {"pad": "x" * 4_000_000}
+    with _served(server):
+        assert _request(server, "POST", "/api/scan/stop", padded)[0] == 409
+        assert _request(server, "POST", "/api/scan/stop", padded, headers={"Content-Type": "text/plain"})[0] == 415
+        assert _request(server, "POST", "/api/scan/stop", padded, headers={"Origin": "https://evil.example"})[0] == 403
+
+
+def test_other_sites_cannot_drive_the_local_server(tmp_path: Path):
+    """A page on another site must not start a scan (it would get the key) or a copy, even via DNS rebinding."""
+    source, output = _tree(tmp_path)
+    calls: list = []
+    server = make_server(output, 0, scan_runner=lambda *args, **kwargs: calls.append(args), api_key=SECRET)
+    port = server.server_address[1]
+    start = _settings(source, output)
+    copy = {"destination": str(tmp_path / "rescue"), "paths": []}
+    plain = {"Content-Type": "text/plain"}
+    rebound = {"Host": f"evil.example:{port}"}
+    with _served(server):
+        # text/plain is a "simple" request: any site can send it cross-origin without a preflight.
+        assert _request(server, "POST", "/api/scan/start", start, headers=plain)[0] == 415
+        assert _request(server, "POST", "/api/copy", copy, headers=plain)[0] == 415
+        assert _request(server, "POST", "/api/scan/start", start, headers={"Origin": "https://evil.example"})[0] == 403
+        assert _request(server, "POST", "/api/copy", copy, headers={"Origin": "null"})[0] == 403
+        assert _request(server, "POST", "/api/scan/start", start, headers=rebound)[0] == 403
+        assert _request(server, "GET", "/api/scan", headers=rebound)[0] == 403
+        assert _request(server, "GET", "/api/files", headers=rebound)[0] == 403
+        assert calls == []
+        # The page itself, opened as 127.0.0.1 or localhost, keeps working.
+        assert _request(server, "GET", "/", headers={"Host": f"localhost:{port}"})[0] == 200
+        own = {"Origin": f"http://localhost:{port}", "Host": f"localhost:{port}"}
+        assert _request(server, "POST", "/api/scan/start", start, headers=own)[0] == 200
+        _wait_terminal(server)
+    assert len(calls) == 1
 
 
 def test_bad_settings_do_not_touch_the_source(tmp_path: Path):
@@ -532,6 +577,78 @@ def test_verdict_filter_keeps_the_other_counts(tmp_path: Path):
     assert listed["lists"]["all"] == 2
 
 
+def test_query_files_filters_counts_and_pages_in_sql(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A real disk has millions of files: a request must not load every record into Python."""
+    from partition_auditor.models import make_record
+
+    def rec(rel: str, **fields):
+        name = rel.rsplit("/", 1)[-1]
+        return make_record(path="D:\\" + rel.replace("/", "\\"), rel_path=rel, name=name,
+                           ext=name.rsplit(".", 1)[-1].lower(), **fields)
+
+    output = tmp_path / "audit"
+    with Database(output / "database" / "file_audit.sqlite") as db:
+        db.upsert_files([
+            rec("Użytkownicy/ŁUKASZ/Umowa.PDF", size=500, list_="1", verdict="KEEP", category="personal document",
+                pool="B", summary="Umowa najmu"),
+            rec("Users/Jan/Temp/cache.tmp", size=10, list_="2", verdict="DELETE", category="cache", pool="A",
+                content_sample="temporary data"),
+            rec("Users/Jan/Downloads/setup.exe", size=9000, list_="2", verdict="DELETE", category="download", pool="C"),
+            rec("Users/Jan/notes.txt", size=40, list_="1", verdict="REVIEW", category="personal note", pool="C",
+                evidence={"near_threshold": True}, reasons=["file is older than 2015 — check it"]),
+            rec("Windows/odd.dat", size=0, list_="3", verdict="REVIEW", category="system", pool="C"),
+            make_record(path="D:\\Users", rel_path="Users", name="Users", ext="", is_dir=True),
+        ])
+
+    def loaded_everything(*_args, **_kwargs):
+        raise AssertionError("query_files loaded every record")
+
+    monkeypatch.setattr(Database, "iter_files", loaded_everything)
+
+    def names(**query) -> list[str]:
+        return [row["name"] for row in query_files(output, {key: [value] for key, value in query.items()})["files"]]
+
+    whole = query_files(output, {"list": ["all"]})
+    assert whole["lists"] == {"1": 2, "2": 2, "3": 1, "near": 1, "all": 5}
+    assert whole["counts"] == {"KEEP": 1, "DELETE": 2, "REVIEW": 2}
+    assert whole["groups"] == {"file is older than 2015": 1, "no reason recorded": 1}
+    assert set(whole["files"][0]) == {"path", "rel_path", "name", "ext", "size", "verdict", "category", "pool",
+                                      "list_", "confidence", "summary", "content_sample", "thumbnail", "group",
+                                      "why", "demoted"}
+    assert names(list="all") == ["setup.exe", "notes.txt", "cache.tmp", "Umowa.PDF", "odd.dat"]
+    assert names(list="all", path="łukasz") == ["Umowa.PDF"]  # SQLite's lower() leaves Ł alone
+    assert names(list="all", q="UMOWA") == ["Umowa.PDF"]
+    assert names(list="all", q="temporary") == ["cache.tmp"]
+    assert names(list="all", category="PERSONAL") == ["notes.txt", "Umowa.PDF"]
+    assert names(list="all", pool="c") == ["setup.exe", "notes.txt", "odd.dat"]
+    assert names(list="all", ext=".PDF") == ["Umowa.PDF"]
+    assert names(list="all", min="40", max="500") == ["notes.txt", "Umowa.PDF"]
+    assert names(list="near") == ["notes.txt"]
+    assert names(list="2", sort="size", order="desc") == ["setup.exe", "cache.tmp"]
+    assert names(list="all", sort="name") == ["cache.tmp", "notes.txt", "odd.dat", "setup.exe", "Umowa.PDF"]
+    assert names(list="all", verdict="review", group="no reason recorded") == ["odd.dat"]
+    page = query_files(output, {"list": ["all"], "limit": ["2"], "offset": ["1"]})
+    assert [row["name"] for row in page["files"]] == ["notes.txt", "cache.tmp"]
+    assert page["total"] == 5
+
+
+def test_an_output_folder_without_a_scan_is_left_without_a_database(tmp_path: Path):
+    empty = tmp_path / "no-scan-here"
+    empty.mkdir()
+    listed = query_files(empty, {"list": ["1"]})
+    assert listed["no_scan"] is True
+    assert listed["files"] == []
+    assert listed["lists"]["all"] == 0
+    server = make_server(empty, 0)
+    with _served(server):
+        code, payload = _request(server, "GET", "/api/files?list=1")
+        assert code == 200
+        assert payload["no_scan"] is True
+        _code, page = _request(server, "GET", "/")
+        assert "No scan in this folder yet" in page
+    assert list(empty.iterdir()) == []
+
+
 def test_browse_lists_directories_and_refuses_a_file(tmp_path: Path):
     root = tmp_path / "part"
     nested = root / "Keep"
@@ -575,6 +692,8 @@ def test_page_offers_folder_browse_and_file_paging(tmp_path: Path):
         assert 'id="tab-help"' in page
         assert 'id="panel-help"' in page
         assert "Output must not be inside the source." in page
+        assert 'id="scan-temperature-pass2"' in page
+        assert "temperature_pass2:" in page
         assert 'querySelectorAll(".file, .folder")' in page
         assert 'querySelectorAll("input[type=checkbox]")' not in page
 
@@ -594,13 +713,16 @@ def test_command_line_settings_fill_the_form_and_the_key_stays_on_the_server(tmp
         assert payload["preset"] == preset
         assert payload["preset_api_key"] is True
         assert SECRET not in json.dumps(payload)
-        body = _settings(source, output, api_key="", temperature=1)
+        body = _settings(source, output, api_key="", temperature=1, temperature_pass2=0)
         code, started = _request(server, "POST", "/api/scan/start", body)
         assert code == 200
         assert started["settings"]["temperature"] == 1
+        assert started["settings"]["temperature_pass2"] == 0
+        assert _request(server, "POST", "/api/scan/start", {**body, "temperature_pass2": 3})[0] == 400
         _wait_terminal(server)
     assert seen["ai_config"].api_key == SECRET
     assert seen["ai_config"].temperature == 1.0
+    assert seen["ai_config"].temperature_pass2 == 0.0
 
 
 def test_ui_command_passes_only_the_scan_options_that_were_given(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -609,14 +731,49 @@ def test_ui_command_passes_only_the_scan_options_that_were_given(tmp_path: Path,
     calls: list[dict] = []
     monkeypatch.setattr(cli, "serve_ui", lambda out, port, **kwargs: calls.append({"port": port, **kwargs}))
     argv = ["ui", "--out", str(tmp_path), "--port", "8799", "--source", "D:\\", "--model", "m1"]
-    assert cli.main(argv + ["--no-ai", "--timeout", "90", "--temperature", "1", "--api-key", "k"]) == 0
+    assert cli.main(argv + ["--no-ai", "--timeout", "90", "--temperature", "1", "--temperature-pass2", "0",
+                            "--api-key", "k"]) == 0
     assert cli.main(["ui", "--out", str(tmp_path)]) == 0
     assert calls[0] == {
         "port": 8799,
-        "preset": {"source": "D:\\", "model": "m1", "no_ai": True, "timeout": 90.0, "temperature": 1.0},
+        "preset": {"source": "D:\\", "model": "m1", "no_ai": True, "timeout": 90.0, "temperature": 1.0,
+                   "temperature_pass2": 0.0},
         "api_key": "k",
     }
-    assert calls[1] == {"port": 8765, "preset": {}, "api_key": None}
+    assert calls[1] == {"port": None, "preset": {}, "api_key": None}  # None: the first free port from 8765
+
+    def scan(_source, _out, **kwargs):
+        calls.append(kwargs)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "run_scan", scan)
+    assert cli.main(["scan", "D:\\", "--out", str(tmp_path), "--temperature", "1", "--temperature-pass2", "0"]) == 130
+    assert (calls[2]["ai_config"].temperature, calls[2]["ai_config"].temperature_pass2) == (1.0, 0.0)
+
+
+def test_a_busy_default_port_moves_on_and_a_chosen_busy_port_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    import socket
+
+    from partition_auditor import cli, ui
+
+    served: list[int] = []
+    monkeypatch.setattr(ui.ThreadingHTTPServer, "serve_forever", lambda self, *a, **k: served.append(self.server_address[1]))
+    monkeypatch.setattr(ui.webbrowser, "open", lambda *a, **k: True)
+    with socket.socket() as blocker:  # another program on the default port, as mem0 on 8765
+        blocker.bind((BIND_HOST, 0))
+        blocker.listen()
+        busy = blocker.getsockname()[1]
+        monkeypatch.setattr(ui, "DEFAULT_PORT", busy)
+        assert cli.main(["ui", "--out", str(tmp_path)]) == 0
+        assert served and served[0] != busy
+        assert cli.main(["ui", "--out", str(tmp_path), "--port", str(busy)]) == 2
+    err = capsys.readouterr().err
+    assert f"{BIND_HOST}:{busy}" in err
+    assert "--port" in err
+    assert "Traceback" not in err
+    assert len(served) == 1
 
 
 def test_review_rows_carry_their_reason_group_and_filter_by_it(tmp_path: Path):
@@ -653,19 +810,11 @@ def _assert_secret_absent(output: Path) -> None:
 
 
 def test_review_group_finds_the_safety_block_before_a_later_note():
-    from partition_auditor.models import make_record
-    from partition_auditor.ui import _review_group
+    from partition_auditor.ui import _group_of
 
-    rec = make_record(
-        path="D:/a.md",
-        rel_path="a.md",
-        name="a.md",
-        ext="md",
-        verdict="REVIEW",
-        reasons=[
-            "model says delete",
-            "safety rules blocked List 2: protected area",
-            "kept copy: 1 identical copy is on List 2 — rescue this one",
-        ],
-    )
-    assert _review_group(rec) == "blocked: protected area"
+    reasons = [
+        "model says delete",
+        "safety rules blocked List 2: protected area",
+        "kept copy: 1 identical copy is on List 2 — rescue this one",
+    ]
+    assert _group_of(None, reasons, None) == "blocked: protected area"

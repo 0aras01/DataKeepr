@@ -150,11 +150,16 @@ class ScanControl:
         with self._cond:
             self.files_total = files_total
 
-    def set_phase_progress(self, done: int, total: int | None) -> None:
-        """Units finished and expected within the current phase (content, classification)."""
+    def set_phase_progress(self, done: int, total: int | None, *, current: str | None = None) -> None:
+        """Units finished and expected within the current phase (content, classification).
+
+        `current` replaces the shown path; None leaves it as it is.
+        """
         with self._cond:
             self.phase_done = done
             self.phase_total = total
+            if current is not None:
+                self.current_path = current
 
     def pause_requested(self) -> bool:
         with self._cond:
@@ -575,12 +580,12 @@ def _enrich_progress(control: ScanControl | None, log: ConsoleLog | None, total:
 
 
 def _classify_progress(control: ScanControl | None, log: ConsoleLog | None, phase: str = "classification"):
-    """Model batches report `(done, total)` for the pass that is running."""
+    """Model batches report `(done, total)` for the pass that is running, and the batch being sent."""
 
-    def progress(done: int, total: int) -> None:
+    def progress(done: int, total: int, current: str | None = None) -> None:
         if control is not None:
             control.checkpoint(phase)
-            control.set_phase_progress(done, total)
+            control.set_phase_progress(done, total, current=current)
         if log is not None:
             log.tick(files=done, errors=0, total=total)
 

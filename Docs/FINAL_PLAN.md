@@ -70,7 +70,7 @@ Nothing on the scanned partition is ever deleted, moved, renamed or modified by 
 6. **Metadata Extractor** — EXIF (`Pillow`/ExifTool), ID3 (`mutagen`), Office/PDF properties, video metadata (FFprobe). Read-only; metadata is treated as a hint, not as fact.
 7. **Content Extractor** — text from PDF, DOC/DOCX/ODT/RTF, XLS/XLSX/ODS/CSV, PPT/PPTX/ODP, TXT/MD/HTML/XML/JSON; OCR (Tesseract `pol` + `eng`) for scans and images of documents; archive content *listing*; manifests of code projects; optional local vision model for photos; optional local transcription for audio/video. Every extraction has a time and size limit and reports its status (`full` / `partial` / `metadata_only` / `failed`).
 8. **Duplicate & Similarity Analyzer** — xxHash64 quick hash for identical files, NTFS file ID for hard links, SHA-256 for the final lists (configurable: all files), perceptual hash (pHash/dHash) for similar images, optional BGE-M3 embeddings for near-duplicate documents. Never assumes that a similar file is redundant.
-9. **AI Classifier** — two-pass classification with a local LLM, validated JSON output, result cache keyed by (quick hash, model, prompt version).
+9. **AI Classifier** — two-pass classification with a local LLM, validated JSON output, result cache keyed by (what the model is shown about the file, pass, model, prompt version).
 10. **Rules & Decision Engine** — assigns every file to a triage pool, applies the hard overrides of §9.1, enforces the conjunctive conditions for List 2, and produces List 1, List 2 and Register 3.
 11. **Report Generator** — Markdown, CSV, JSON and a static HTML report with thumbnails (Jinja2), plus the SQLite database.
 
@@ -235,8 +235,8 @@ For each Pool C file the prompt contains:
 
 - **Pass 1 (cheap).** A heuristic scorer or a small local model (e.g. a 4B-class model) evaluates every Pool C file. Files that land clearly in the KEEP or DELETE band with no safety-rule conflict are finished; everything in the uncertain band goes to pass 2.
 - **Pass 2 (strong).** A larger local model (Qwen3-8B Q4_K_M, or bigger if the benchmark on the Arc B50 allows it) re-evaluates only the uncertain files, with few-shot examples drawn from the calibration set (§13).
-- Requests are batched (20–50 files per request for the local model; larger batches are acceptable for an API backend), temperature 0.
-- Results are cached by (quick hash, model, prompt version) and never recomputed for unchanged files.
+- Requests are batched (20–50 files per request for the local model; larger batches are acceptable for an API backend), temperature 0. The pass-2 model, which also runs the folder pass, may get its own temperature (`--temperature-pass2`) when the pass-1 model accepts only its default; repeatable decisions need a pass-2 model at 0.
+- Results are cached by what the model was shown (the file's prompt context and the pass), model and prompt version, so an answer is reused only for unchanged input: a copy in another folder or a sample read better by a newer extractor is asked again. A resumed scan does not ask again about files it already finished.
 
 ### 8.3 Response schema
 

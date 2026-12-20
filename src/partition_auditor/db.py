@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterable, Iterator
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import Any, Self
 
 from .models import BOOL_FIELDS, FLOAT_FIELDS, INT_FIELDS, JSON_FIELDS, SCALAR_FIELDS, FileRecord
 
@@ -97,11 +98,11 @@ class Database:
             self._conn.close()
             self._conn = None
 
-    def __enter__(self) -> "Database":
+    def __enter__(self) -> Self:
         self.open()
         return self
 
-    def __exit__(self, *exc: Any) -> None:
+    def __exit__(self, *exc: object) -> None:
         self.close()
 
     @property

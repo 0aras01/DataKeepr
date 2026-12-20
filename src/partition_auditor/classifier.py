@@ -9,6 +9,7 @@ version) in the scan database, which lives under the output directory.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import http.client
 import json
 import os
@@ -142,6 +143,7 @@ class ClassifierConfig:
     batch_size: int = 10
     timeout: float = 60.0
     temperature: float = 0.0
+    temperature_pass2: float | None = None  # None = temperature
     max_retries: int = 2
     retry_backoff: float = 1.0
     retry_batch_size: int = 5
@@ -154,10 +156,20 @@ class ClassifierConfig:
         self.batch_size = min(50, max(1, int(self.batch_size)))
         self.timeout = float(self.timeout)
         self.temperature = float(self.temperature)
+        if self.temperature_pass2 is not None:
+            self.temperature_pass2 = float(self.temperature_pass2)
         self.max_retries = max(0, int(self.max_retries))
         self.retry_backoff = max(0.0, float(self.retry_backoff))
         self.retry_batch_size = min(50, max(1, int(self.retry_batch_size)))
         self.endpoint_attempts = max(1, int(self.endpoint_attempts))
+
+    def pass2_temperature_applies(self, model: str) -> bool:
+        # ponytail: chosen by model id, so one model shared by both passes gets --temperature.
+        return self.temperature_pass2 is not None and model == self.model_pass2 != self.model_pass1
+
+    def temperature_for(self, model: str) -> float:
+        """The pass-2 model (pass 2 and the folder pass) may need its own temperature."""
+        return self.temperature_pass2 if self.pass2_temperature_applies(model) else self.temperature
 
 
 def default_rules_file() -> Path:
@@ -212,7 +224,7 @@ class UrllibChatClient:
 
     def complete(self, *, model: str, messages: list[dict[str, str]], timeout: float) -> str:
         url = self._config.base_url.rstrip("/") + "/chat/completions"
-        body: dict[str, Any] = {"model": model, "temperature": self._config.temperature, "messages": messages}
+        body: dict[str, Any] = {"model": model, "temperature": self._config.temperature_for(model), "messages": messages}
         if self._json_mode:
             body["response_format"] = {"type": "json_object"}
         data = json.dumps(body).encode("utf-8")
@@ -340,10 +352,11 @@ def _check_models_answer(config: ClassifierConfig, client) -> None:
         except LLMTimeout:
             continue  # A model that is still loading; the batch retries handle a slow answer.
         except LLMUnreachable as exc:
+            setting = "--temperature-pass2" if config.pass2_temperature_applies(model) else "--temperature"
             raise LLMUnreachable(
                 f"model '{model}' at {config.base_url} refused a test request: {exc}. "
-                f"The scan sends temperature {config.temperature:g} and asks for JSON; "
-                "choose a model that accepts that, or change --temperature."
+                f"The scan sends this model temperature {config.temperature_for(model):g} and asks for JSON; "
+                f"choose a model that accepts that, or change {setting}."
             ) from exc
 
 
@@ -582,8 +595,9 @@ def classify_records(
     """Classify pending files. Manual-review formats never call the model and never get list 2.
     `skip_paths` are files the engine decides by rule; they are never sent to the model.
 
-    `on_progress(done, total)` is called at the start and after each model batch
-    with the number of files finished in the pass that is running.
+    `on_progress(done, total[, current])` is called at the start and after each model batch
+    with the number of files finished in the pass that is running; `current` names the
+    batch about to be sent.
     """
     if on_progress is not None:
         on_progress(0, 0)
@@ -638,18 +652,29 @@ def _already_complete(rec, config: ClassifierConfig) -> bool:
     return not rec.quick_hash or ai.get("quick_hash") == rec.quick_hash
 
 
+def _input_key(rec, siblings: dict[str, str], pass_no: int) -> str:
+    """Cache key: everything the model is shown about this file, so a new scan never gets a stale answer.
+
+    Built before the model answers: the answer overwrites summary and language, which the pass-2 key then includes.
+    """
+    shown = json.dumps({"pass": pass_no, "file": _file_context(rec, siblings)}, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha1(shown.encode("utf-8")).hexdigest()
+
+
 def _run_pass(db, records, config, client, siblings, *, pass_no: int, model: str, on_progress=None) -> list:
     """Return files that still need the other pass. Unreachable stops this pass."""
     uncertain: list = []
     queue = []
     total = len(records)
     done = 0
+    keys = {rec.path: _input_key(rec, siblings, pass_no) for rec in records}
     for rec in records:
-        cached = _cached_payload(db, rec, model, config)
-        if cached is None:
+        cached = db.get_ai_cache(keys[rec.path], model, config.prompt_version)
+        if not isinstance(cached, dict):
             queue.append(rec)
             continue
-        if _apply_payload(rec, cached, model, pass_no, config, complete=_finished(rec, cached, pass_no, config)):
+        complete = _finished(rec, cached, pass_no, config)
+        if _apply_payload(rec, cached, model, pass_no, config, complete=complete):
             db.upsert_file(rec)
             done += 1
             if not rec.ai.get("complete"):
@@ -661,7 +686,8 @@ def _run_pass(db, records, config, client, siblings, *, pass_no: int, model: str
     batches = list(_chunks(queue, config.batch_size))
     for batch in batches:
         if on_progress is not None:
-            on_progress(done, total)
+            more = len(batch) - 1
+            on_progress(done, total, batch[0].path + (f" (+{more} more in this batch)" if more else ""))
         parsed = _ask(batch, model, pass_no, config, client, siblings)
         if parsed is None:
             tried = config.max_retries + 1
@@ -680,8 +706,8 @@ def _run_pass(db, records, config, client, siblings, *, pass_no: int, model: str
                 errors = validate_response(payload, rec.path)
             complete = bool(errors) or pass_no == 2 or _finished(rec, payload, pass_no, config)
             _apply_payload(rec, payload, model, pass_no, config, complete=complete, errors=errors)
-            if rec.quick_hash and payload is not None and not errors:
-                db.put_ai_cache(rec.quick_hash, model, config.prompt_version, rec.ai["result"])
+            if payload is not None and not errors:
+                db.put_ai_cache(keys[rec.path], model, config.prompt_version, rec.ai["result"])
             db.upsert_file(rec)
             if not rec.ai.get("complete"):
                 uncertain.append(rec)
@@ -779,16 +805,6 @@ def _ask_attempts(batch, model, pass_no, config, client, siblings) -> dict[str, 
         if all(not validate_response(parsed.get(rec.path), rec.path) for rec in batch):
             return parsed
     return last
-
-
-def _cached_payload(db, rec, model: str, config: ClassifierConfig):
-    if not rec.quick_hash:
-        return None
-    cached = db.get_ai_cache(rec.quick_hash, model, config.prompt_version)
-    if isinstance(cached, dict):
-        # Content duplicates share one cache entry; it records the first file's path.
-        cached = {**cached, "path": rec.path}
-    return cached
 
 
 def _apply_payload(rec, payload, model, pass_no, config, *, complete: bool, errors: list[str] | None = None) -> bool:
