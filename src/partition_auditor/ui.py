@@ -1406,7 +1406,7 @@ class AuditHandler(BaseHTTPRequestHandler):
             body = self._json_object()
             config = config_from_rules(
                 base_url=str(body.get("base_url") or "").strip() or None,
-                api_key=resolve_api_key(str(body.get("api_key") or "").strip() or self.server.scan_session._api_key),
+                api_key=resolve_api_key(str(body.get("api_key") or "").strip() or self.server.scan_session.api_key),
                 model_pass1=str(body.get("model") or "").strip() or None,
                 model_pass2=str(body.get("model_pass2") or "").strip() or None,
                 timeout=_model_number(body, "timeout", 15, 0.1, 600),
