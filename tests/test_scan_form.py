@@ -99,3 +99,8 @@ def test_the_check_reports_an_unreachable_endpoint(tmp_path: Path):
 def test_the_form_has_the_model_list_and_the_check():
     for needle in ('id="model-ids"', 'list="model-ids"', 'id="scan-load-models"', 'id="scan-check"', 'id="model-check"'):
         assert needle in _PAGE, needle
+
+
+def test_the_page_shows_an_eta_and_the_progress_in_the_tab_title():
+    for needle in ("document.title", '"ETA "', "Done — Partition Auditor", "Stopped — Partition Auditor", "Partition Auditor"):
+        assert needle in _PAGE, needle

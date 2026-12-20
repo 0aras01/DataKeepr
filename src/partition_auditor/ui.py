@@ -909,6 +909,11 @@ async function postScan(path, body) {
   }
   await refreshScan();
 }
+let phaseSample = null;
+function etaClock(sec) {
+  const minutes = Math.floor(sec / 60);
+  return String(minutes).padStart(2, "0") + ":" + String(sec % 60).padStart(2, "0");
+}
 async function refreshScan() {
   const response = await fetch("/api/scan");
   const payload = await response.json();
@@ -937,7 +942,7 @@ async function refreshScan() {
   renderPhases(payload.phase);
   const now = Date.now();
   if (state === "running" || state === "paused") { if (!runSince) runSince = now; }
-  else { runSince = 0; rateSample = null; }
+  else { runSince = 0; rateSample = null; phaseSample = null; }
   let rate = 0;
   if (state === "running") {
     if (!rateSample) rateSample = {t: now, n: payload.files_processed || 0, rate: 0};
@@ -949,11 +954,31 @@ async function refreshScan() {
     }
     rate = rateSample.rate;
   }
+  // ETA: the phase's own count, sampled at least 10 s apart, so a phase change starts a new sample.
+  let eta = "";
+  const left = Number(payload.phase_total || 0) - Number(payload.phase_done || 0);
+  if (state === "running") {
+    if (!phaseSample || phaseSample.phase !== payload.phase) phaseSample = {phase: payload.phase, t: now, n: payload.phase_done || 0, rate: 0};
+    const pdt = (now - phaseSample.t) / 1000;
+    if (pdt >= 10) {
+      phaseSample.rate = Math.max(0, ((payload.phase_done || 0) - phaseSample.n) / pdt);
+      phaseSample.t = now;
+      phaseSample.n = payload.phase_done || 0;
+    }
+    if (phaseSample.rate > 0 && left > 0) eta = "ETA " + etaClock(Math.round(left / phaseSample.rate));
+  }
   const elapsed = runSince ? Math.round((now - runSince) / 1000) : 0;
   const pace = [];
   if (state === "running" && rate > 0) pace.push(rate.toFixed(1) + " files/s");
+  if (eta) pace.push(eta);
   if (elapsed) pace.push(formatElapsed(elapsed));
   setText("scan-pace", pace.join(" · "));
+  const pctTotal = Number(payload.phase_total || 0);
+  const pctText = pctTotal > 0 ? Math.round(Math.min(1, Number(payload.phase_done || 0) / pctTotal) * 100) + "% " : "";
+  if (state === "running" || state === "paused") document.title = pctText + (phaseNames[payload.phase] || payload.phase || "Scan") + " — Partition Auditor";
+  else if (state === "finished") document.title = "Done — Partition Auditor";
+  else if (state === "stopped" || state === "failed") document.title = "Stopped — Partition Auditor";
+  else document.title = "Partition Auditor";
   const active = state === "running" || state === "paused";
   if (!scanFormReady) {
     if (payload.output) document.getElementById("scan-output").value = payload.output;
