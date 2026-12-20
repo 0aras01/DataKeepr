@@ -23,6 +23,14 @@ _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _STDERR_TAIL = 2000
 
 
+def check_options(level: str, volume_size: str | None) -> None:
+    """ValueError for a compression level or volume size 7-Zip would get wrong."""
+    if level not in LEVELS:
+        raise ValueError(f"compression must be one of {', '.join(LEVELS)}")
+    if volume_size and not _VOLUME.fullmatch(volume_size):
+        raise ValueError("volume size is a number with k, m or g, for example 4g")
+
+
 def archive_command(
     exe: str,
     archive: Path,
@@ -34,14 +42,11 @@ def archive_command(
     keep_access_time: bool = False,
 ) -> list[str]:
     """`7z a` for a new archive. Never -sdel, u, d or rn: the source is only read."""
-    if level not in LEVELS:
-        raise ValueError(f"compression must be one of {', '.join(LEVELS)}")
+    check_options(level, volume_size)
     command = [exe, "a", "-t7z", LEVELS[level], "-ms=off", "-mmt=on", "-scsUTF-8", "-bso0", "-bsp1", f"-w{work_dir}"]
     if keep_access_time:
         command.append("-ssp")
     if volume_size:
-        if not _VOLUME.fullmatch(volume_size):
-            raise ValueError("volume size is a number with k, m or g, for example 4g")
         command.append(f"-v{volume_size}")
     return command + [str(archive), f"@{list_file}"]
 

@@ -1,14 +1,19 @@
 import csv
+import os
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from partition_auditor import copy_keep
+from partition_auditor.content import _sevenzip_exe, parse_7z_listing
 from partition_auditor.controller import run_scan
 from partition_auditor.db import Database
 from partition_auditor.export import ExportJob, ExportRequestError, ExportSettings, plan_export, space_problem
+from partition_auditor.export_7z import MANIFEST_NAME
 from tests.fs_snapshot import content_snapshot, metadata_snapshot
+from tests.test_export_7z import needs_7z
 
 LISTS = {
     "umowa.txt": ("1", "KEEP"),
@@ -138,3 +143,90 @@ def test_an_export_into_the_source_is_refused(tmp_path: Path):
     with pytest.raises(ValueError):
         ExportJob().start(output, ExportSettings(select="list1", destination=str(source / "rescue")))
     assert not (source / "rescue").exists()
+
+
+@needs_7z
+def test_a_7z_export_is_verified_and_leaves_the_source_alone(tmp_path: Path):
+    source, output = _audit(tmp_path)
+    before = (metadata_snapshot(source), content_snapshot(source))
+    job = ExportJob()
+    job.start(output, ExportSettings(select="list1", format="7z", destination=str(tmp_path / "rescue")))
+    status = job.wait(timeout=120)
+    assert (status["state"], status["failed"], status["copied"]) == ("finished", 0, 3)
+    assert (status["files_done"], status["bytes_done"]) == (status["files_total"], status["bytes_total"])
+    archive = Path(status["archive"])
+    assert archive.parent == tmp_path / "rescue" and archive.suffix == ".7z"
+    listed = subprocess.run(
+        [_sevenzip_exe(), "l", "-slt", "-ba", "-sccUTF-8", str(archive)], capture_output=True, check=True
+    ).stdout.decode("utf-8")
+    paths = {path for path, _size, _crc in parse_7z_listing(listed)}
+    assert paths == {"Users/Jan/faktura.pdf", "Users/Jan/umowa.txt", "Users/Jan/zdjecie.jpg", MANIFEST_NAME}
+    with (tmp_path / "rescue" / (archive.stem + ".csv")).open(encoding="utf-8") as handle:
+        assert {row["status"] for row in csv.DictReader(handle)} == {"archived"}
+    assert sorted(p.name for p in (tmp_path / "rescue").iterdir()) == [archive.name, archive.stem + ".csv"]
+    assert (metadata_snapshot(source), content_snapshot(source)) == before
+
+
+@needs_7z
+def test_a_7z_export_takes_paths_longer_than_260_characters(tmp_path: Path):
+    from partition_auditor.scanner import extended_path
+
+    source = tmp_path / "part"
+    deep = source / "Zdjęcia" / ("ą" * 60) / ("ł" * 60) / ("ę" * 60) / ("ś" * 60)
+    os.makedirs(extended_path(str(deep)))
+    with open(extended_path(str(deep / "umowa ąę.txt")), "wb") as handle:
+        handle.write(b"umowa")
+    output = tmp_path / "audit"
+    run_scan(source, output, enable_ai=False)
+    with Database(output / "database" / "file_audit.sqlite") as db:
+        for rec in db.iter_files():
+            if not rec.is_dir:
+                rec.list_ = "1"
+                db.upsert_file(rec)
+    job = ExportJob()
+    job.start(output, ExportSettings(select="list1", format="7z", destination=str(tmp_path / "rescue")))
+    status = job.wait(timeout=120)
+    assert (status["state"], status["failed"], status["copied"]) == ("finished", 0, 1)
+
+
+def test_a_stopped_7z_export_removes_its_partial_archive(tmp_path: Path, monkeypatch):
+    _source, output = _audit(tmp_path)
+    job = ExportJob()
+
+    def stalled(command, cwd, on_progress, stop):
+        Path(command[-2]).write_bytes(b"7z partial")
+        stop.wait(10)
+        return 255, "stopped"
+
+    monkeypatch.setattr("partition_auditor.export.run_archive", stalled)
+    monkeypatch.setattr("partition_auditor.export._sevenzip_exe", lambda: "7z.exe")
+    monkeypatch.setattr("partition_auditor.export.knows_keep_access_time", lambda exe, work: False)
+    job.start(output, ExportSettings(select="list1", format="7z", destination=str(tmp_path / "rescue")))
+    job.stop()
+    status = job.wait(timeout=30)
+    assert status["state"] == "stopped"
+    assert list((tmp_path / "rescue").glob("partition-audit-*.7z*")) == []
+    assert [p.name for p in (tmp_path / "rescue").iterdir()] == []
+
+
+def test_a_7z_export_with_a_bad_option_or_an_existing_archive_is_refused(tmp_path: Path, monkeypatch):
+    _source, output = _audit(tmp_path)
+    monkeypatch.setattr("partition_auditor.export._sevenzip_exe", lambda: "7z.exe")
+    rescue = tmp_path / "rescue"
+    for bad in ({"volume_size": "4g -sdel"}, {"level": "ultra"}):
+        with pytest.raises(ExportRequestError):
+            ExportJob().start(output, ExportSettings(select="list1", format="7z", destination=str(rescue), **bad))
+
+    class Clock:
+        @staticmethod
+        def now():
+            from datetime import datetime
+
+            return datetime(2026, 12, 20, 11, 30, 0)
+
+    monkeypatch.setattr("partition_auditor.export.datetime", Clock)
+    rescue.mkdir()
+    (rescue / "partition-audit-20261220-113000.7z.001").write_bytes(b"old")
+    with pytest.raises(ExportRequestError, match="already exists"):
+        ExportJob().start(output, ExportSettings(select="list1", format="7z", destination=str(rescue)))
+    assert [p.name for p in rescue.iterdir()] == ["partition-audit-20261220-113000.7z.001"]

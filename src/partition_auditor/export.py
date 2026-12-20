@@ -10,12 +10,21 @@ import csv
 import shutil
 import threading
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 from .content import _sevenzip_exe
 from .copy_keep import _copy_one, append_log, destination_path
 from .db import Database
-from .export_7z import MANIFEST_NAME
+from .export_7z import (
+    MANIFEST_NAME,
+    STOPPED_EXIT_CODE,
+    archive_command,
+    check_options,
+    knows_keep_access_time,
+    run_archive,
+    verify_archive,
+)
 from .safety import assert_output_outside_source
 
 SELECTIONS = ("list1", "keep", "paths")
@@ -133,6 +142,7 @@ class ExportJob:
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._status = self._blank()
+        self._archive = Path()
 
     @staticmethod
     def _blank(**extra) -> dict:
@@ -170,12 +180,26 @@ class ExportJob:
             raise ExportRequestError(problem)
         if archive and _sevenzip_exe() is None:
             raise ExportRequestError("7-Zip is not installed")
+        archive_path = Path()
+        if archive:
+            try:
+                check_options(settings.level, settings.volume_size)
+            except ValueError as error:
+                raise ExportRequestError(str(error)) from error
+            if any(item.rel_path == MANIFEST_NAME for item in plan.files):
+                raise ExportRequestError(f"a planned file is named {MANIFEST_NAME}, the name the archive's manifest uses")
+            archive_path = destination / f"partition-audit-{datetime.now():%Y%m%d-%H%M%S}.7z"
+            for existing in (archive_path, archive_path.with_name(archive_path.name + ".001")):
+                if existing.exists():
+                    raise ExportRequestError(f"{existing} already exists; try again in a moment")
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 raise ExportRequestError("an export is already running", status=409)
             self._stop.clear()
+            self._archive = archive_path
             self._status = self._blank(
                 state="running", format=settings.format, destination=str(destination),
+                archive=str(archive_path) if archive else "",
                 files_total=len(plan.files), bytes_total=plan.total_bytes,
             )  # fmt: skip
             self._thread = threading.Thread(
@@ -213,7 +237,62 @@ class ExportJob:
             self._update(state="failed", error=str(exc), current="")
 
     def _run_archive(self, out: Path, settings: ExportSettings, plan: ExportPlan, destination: Path) -> bool:
-        raise NotImplementedError("the 7z format is not wired in yet")
+        """Archive the planned files into a new 7z in the destination. Returns True when stopped."""
+        archive = self._archive
+        stem = archive.stem
+        first = archive.with_name(archive.name + ".001") if settings.volume_size else archive
+        work = destination / f".{stem}.tmp"
+        work.mkdir(parents=True, exist_ok=True)
+        try:
+            database = Database(out / "database" / "file_audit.sqlite")
+            database.open()
+            try:
+                _write_manifest(database, work / MANIFEST_NAME, plan, {}, default_status="", sha_from_audit=True)
+            finally:
+                database.close()
+            list_file = work / "list.txt"
+            lines = [item.rel_path for item in plan.files] + [str(work / MANIFEST_NAME)]
+            with list_file.open("w", encoding="utf-8", newline="") as handle:
+                handle.write("\n".join(lines) + "\n")
+            exe = _sevenzip_exe()
+            command = archive_command(
+                exe, archive, list_file, work,
+                level=settings.level, volume_size=settings.volume_size,
+                keep_access_time=knows_keep_access_time(exe, work),
+            )  # fmt: skip
+            total_files, total_bytes = len(plan.files), plan.total_bytes
+
+            def progress(percent: int) -> None:
+                self._update(files_done=total_files * percent // 100, bytes_done=total_bytes * percent // 100)
+
+            code, tail = run_archive(command, plan.source, progress, self._stop)
+            if code == STOPPED_EXIT_CODE and self._stop.is_set():
+                _remove_archive(archive)
+                return True
+            if code not in (0, 1):
+                raise RuntimeError(f"7-Zip failed with exit code {code}: {tail.strip()}")
+            expected = {item.rel_path: item.size for item in plan.files}
+            problems, fatal = verify_archive(exe, first, expected)
+            if fatal:
+                raise RuntimeError(fatal)
+            by_path = {item.rel_path: item.path for item in plan.files}
+            results = {by_path[problem["rel_path"]]: problem for problem in problems}
+            database = Database(out / "database" / "file_audit.sqlite")
+            database.open()
+            try:
+                _write_manifest(database, destination / f"{stem}.csv", plan, results, default_status="archived", sha_from_audit=True)
+            finally:
+                database.close()
+            changed = sum(problem["status"] == "changed" for problem in problems)
+            with self._lock:
+                self._status.update(
+                    files_done=total_files, bytes_done=total_bytes, changed=changed,
+                    failed=len(problems) - changed, copied=total_files - len(problems),
+                    failures=[{"rel_path": p["rel_path"], "error": p["error"]} for p in problems[:50]],
+                )  # fmt: skip
+            return False
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
 
     def _run_folder(self, out: Path, plan: ExportPlan, destination: Path) -> bool:
         """Copy the planned files. Returns True when stopped before all were done."""
@@ -231,7 +310,7 @@ class ExportJob:
                 results[item.path] = result
                 append_log(out, result)
                 self._count(result, item)
-            _write_manifest(database, destination, plan, results)
+            _write_manifest(database, destination / MANIFEST_NAME, plan, results)
         finally:
             database.close()
         return stopped
@@ -246,11 +325,28 @@ class ExportJob:
                 self._status["failures"].append({"rel_path": item.rel_path, "error": result.get("error", "")})
 
 
-def _write_manifest(database: Database, destination: Path, plan: ExportPlan, results: dict[str, dict]) -> None:
-    """List every planned file with what happened to it; files never reached say "pending"."""
+def _remove_archive(archive: Path) -> None:
+    """Delete a partial archive and its volumes (`<name>.7z`, `<name>.7z.001`, ...)."""
+    for leftover in archive.parent.glob(archive.name + "*"):
+        leftover.unlink(missing_ok=True)
+
+
+def _write_manifest(
+    database: Database,
+    target: Path,
+    plan: ExportPlan,
+    results: dict[str, dict],
+    *,
+    default_status: str = "pending",
+    sha_from_audit: bool = False,
+) -> None:
+    """List every planned file with what happened to it; files never reached get `default_status`.
+
+    `sha_from_audit` takes the hash from the audit record (an archive has no copy to hash).
+    """
     marks = database.owner_decisions()
-    destination.mkdir(parents=True, exist_ok=True)
-    with (destination / MANIFEST_NAME).open("w", encoding="utf-8", newline="") as handle:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=_MANIFEST_FIELDS)
         writer.writeheader()
         for item in plan.files:
@@ -264,7 +360,7 @@ def _write_manifest(database: Database, destination: Path, plan: ExportPlan, res
                     "verdict": getattr(record, "verdict", "") or "" if record else "",
                     "category": getattr(record, "category", "") or "" if record else "",
                     "owner_decision": marks.get(item.path, {}).get("decision", ""),
-                    "sha256": result.get("sha256", ""),
-                    "status": result.get("status", "pending"),
+                    "sha256": result.get("sha256") or (getattr(record, "sha256", "") or "" if sha_from_audit and record else ""),
+                    "status": result.get("status", default_status),
                 }
             )
