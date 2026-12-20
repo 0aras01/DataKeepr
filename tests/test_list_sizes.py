@@ -68,7 +68,7 @@ def test_the_sizes_follow_the_filters_the_way_the_counts_do(tmp_path: Path):
     marked = query_files(output, {"list": ["all"], "owner": ["keep"]})
     assert (marked["total"], marked["total_size"], marked["count_sizes"]) == (1, 500, {"KEEP": 500})
     others = query_files(output, {"list": ["all"], "owner": ["discard"]})
-    assert (others["total"], others["owner_counts"]) == (0, {"keep": 1, "discard": 0})  # marks count before it
+    assert (others["total"], others["owner_counts"]) == (0, {"keep": 1, "discard": 0, "review_unmarked": 3})  # marks count before it
 
 
 def test_paths_only_and_an_output_without_a_scan_carry_the_sizes(tmp_path: Path):

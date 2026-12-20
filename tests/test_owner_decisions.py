@@ -28,7 +28,7 @@ def test_owner_marks_are_set_cleared_and_listed(tmp_path: Path):
         code, page = _request(server, "GET", "/api/files?list=all&owner=keep")
         assert [row["path"] for row in page["files"]] == [path]
         assert (page["files"][0]["owner"], page["files"][0]["owner_stale"]) == ("keep", False)
-        assert page["owner_counts"] == {"keep": 1, "discard": 0}
+        assert page["owner_counts"] == {"keep": 1, "discard": 0, "review_unmarked": 0}
         code, _ = _request(server, "POST", "/api/decide", {"paths": [path], "decision": "maybe"})
         assert code == 400
         code, _ = _request(
@@ -52,3 +52,15 @@ def test_owner_marks_survive_a_rescan_and_flag_a_changed_file(tmp_path: Path):
     run_scan(source, output, enable_ai=False, resume=False)
     row = query_files(output, {"list": ["all"], "owner": ["keep"]})["files"][0]
     assert (row["owner"], row["owner_stale"]) == ("keep", True)
+
+
+def test_review_files_left_without_a_mark_are_counted(tmp_path: Path):
+    _source, output, path = _scanned(tmp_path)
+    with Database(output / "database" / "file_audit.sqlite") as db:
+        rec = db.get_file(path)
+        rec.verdict = "REVIEW"
+        db.upsert_file(rec)
+    assert query_files(output, {"list": ["all"], "verdict": ["KEEP"]})["owner_counts"]["review_unmarked"] == 1
+    with Database(output / "database" / "file_audit.sqlite") as db:
+        db.set_owner_decisions([path], "discard")
+    assert query_files(output, {"list": ["all"]})["owner_counts"] == {"keep": 0, "discard": 1, "review_unmarked": 0}

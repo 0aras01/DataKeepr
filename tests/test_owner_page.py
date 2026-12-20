@@ -53,6 +53,6 @@ def test_owner_round_trip_through_decide_and_files(tmp_path: Path):
         code, page = _request(server, "GET", "/api/files?list=all&owner=discard")
         assert [row["path"] for row in page["files"]] == [path]
         assert page["files"][0]["owner"] == "discard"
-        assert page["owner_counts"] == {"keep": 0, "discard": 1}
+        assert page["owner_counts"] == {"keep": 0, "discard": 1, "review_unmarked": 0}
         _request(server, "POST", "/api/decide", {"paths": [path], "decision": None})
     assert query_files(output, {"list": ["all"], "owner": ["none"]})["files"][0]["owner"] == ""

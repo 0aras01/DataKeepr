@@ -715,17 +715,21 @@ function renderOwnerCounts(counts) {
   const host = document.getElementById("owner-counts");
   host.innerHTML = "";
   if (!counts) return;
-  const active = document.getElementById("owner").value;
+  const owner = document.getElementById("owner");
+  const verdict = document.getElementById("verdict");
   [["keep", "Marked keep " + Number(counts.keep || 0).toLocaleString()],
    ["discard", "not needed " + Number(counts.discard || 0).toLocaleString()],
-   ["none", "not marked"]].forEach(([key, text]) => {
+   ["none", "REVIEW not marked " + Number(counts.review_unmarked || 0).toLocaleString()]].forEach(([key, text]) => {
+    // "none" also filters the verdict: the REVIEW files nobody has marked yet are the work left.
+    const on = owner.value === key && (key !== "none" || verdict.value === "REVIEW");
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "chip group" + (key === active ? " on" : "");
+    btn.className = "chip group" + (on ? " on" : "");
     btn.textContent = text;
-    btn.title = key === active ? "Show every file again" : "Show only these files";
+    btn.title = on ? "Show every file again" : "Show only these files";
     btn.addEventListener("click", () => {
-      document.getElementById("owner").value = key === active ? "" : key;
+      owner.value = on ? "" : key;
+      if (key === "none") verdict.value = on ? "" : "REVIEW";
       remember();
       load(true);
     });
@@ -1828,7 +1832,7 @@ def query_files(out: Path | str, query: dict[str, list[str]]) -> dict:
         "group_sizes": {},
         "lists": {"1": 0, "2": 0, "3": 0, "near": 0, "all": 0},
         "list_sizes": {"1": 0, "2": 0, "3": 0, "near": 0, "all": 0},
-        "owner_counts": {"keep": 0, "discard": 0},
+        "owner_counts": {"keep": 0, "discard": 0, "review_unmarked": 0},
         "no_scan": not path.is_file(),
     }
     if result["no_scan"]:
@@ -1881,8 +1885,11 @@ def _fill_page(conn, out: Path | str, query: dict[str, list[str]], result: dict)
     # The owner marks count before the owner filter; the verdict and group chips count before theirs.
     where, params = _filters(query, skip=("owner", "verdict", "group"))
     joined = f"{_OWNED} WHERE {' AND '.join(where)}"
-    marks = conn.execute(f"SELECT sum(decision = 'keep'), sum(decision = 'discard') {joined}", params).fetchone()
-    result["owner_counts"] = {"keep": marks[0] or 0, "discard": marks[1] or 0}
+    marks = conn.execute(
+        f"SELECT sum(decision = 'keep'), sum(decision = 'discard'), sum(verdict = 'REVIEW' AND decision IS NULL) {joined}",
+        params,
+    ).fetchone()
+    result["owner_counts"] = {"keep": marks[0] or 0, "discard": marks[1] or 0, "review_unmarked": marks[2] or 0}
     where, params = _filters(query, skip=("verdict", "group"))
     verdict = _one(query, "verdict").casefold()
     group_filter = _one(query, "group")
