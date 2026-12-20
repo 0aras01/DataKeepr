@@ -9,15 +9,12 @@ from __future__ import annotations
 
 import csv
 import hashlib
-import json
 import os
 from pathlib import Path
 
 from .db import Database
-from .safety import assert_output_outside_source
 from .scanner import open_read_only
 
-MANIFEST_NAME = "copy_manifest.json"
 LOG_NAME = "copy_log.csv"
 LOG_FIELDS = ["path", "rel_path", "status", "sha256", "error"]
 
@@ -42,29 +39,6 @@ def destination_path(destination: Path, rel_path: str, *, platform: str | None =
         body = text.removeprefix("\\\\")
         return Path(prefix + body)
     return target
-
-
-def copy_selected(out: Path | str, destination: Path | str, paths: list[str], progress=None) -> list[dict]:
-    """Copy `paths` from the audited source to `destination`. Writes the log under `out`."""
-    out_path = Path(out)
-    database = Database(out_path / "database" / "file_audit.sqlite")
-    database.open()
-    try:
-        source = database.get_meta("source_root")
-        if not source:
-            raise ValueError("audit database has no source_root")
-        assert_output_outside_source(source, destination)
-        results = []
-        for index, path in enumerate(paths, start=1):
-            result = _copy_one(database, Path(destination), path)
-            results.append(result)
-            append_log(out_path, result)
-            if progress is not None:
-                progress(result, index, len(paths))
-    finally:
-        database.close()
-    _write_manifest(out_path, results)
-    return results
 
 
 def append_log(out: Path | str, result: dict) -> None:
@@ -148,8 +122,3 @@ def _is_inside(path: Path, root: Path) -> bool:
         return True
     except ValueError:
         return False
-
-
-def _write_manifest(out: Path, results: list[dict]) -> None:
-    out.mkdir(parents=True, exist_ok=True)
-    (out / MANIFEST_NAME).write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")

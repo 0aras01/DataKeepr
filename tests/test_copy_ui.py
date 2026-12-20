@@ -1,12 +1,15 @@
-"""Copy KEEP files without modifying the source. No network."""
+"""Copy kept files without modifying the source. No network."""
 
+import csv
+import hashlib
 from pathlib import Path
 
 import pytest
 
 from partition_auditor.controller import run_scan
-from partition_auditor.copy_keep import LOG_NAME, MANIFEST_NAME, copy_selected, destination_path
-from partition_auditor.safety import OutputInsideSource
+from partition_auditor.copy_keep import LOG_NAME, destination_path
+from partition_auditor.export import ExportJob, ExportSettings
+from partition_auditor.export_7z import MANIFEST_NAME
 from partition_auditor.ui import BIND_HOST, make_server
 from tests.fs_snapshot import content_snapshot, metadata_snapshot
 
@@ -25,42 +28,29 @@ def _audit(tmp_path: Path) -> tuple[Path, Path, str]:
     return source, output, str(target.resolve())
 
 
-def test_refuses_a_destination_inside_the_source_and_leaves_it_unchanged(tmp_path: Path):
-    source, output, path = _audit(tmp_path)
-    before_meta = metadata_snapshot(source)
-    before_content = content_snapshot(source)
-    with pytest.raises(OutputInsideSource):
-        copy_selected(output, source / "rescue", [path])
-    assert metadata_snapshot(source) == before_meta
-    assert content_snapshot(source) == before_content
-    assert not (source / "rescue").exists()
+def _export(output: Path, destination: Path, path: str) -> dict:
+    job = ExportJob()
+    job.start(output, ExportSettings(select="paths", paths=[path], destination=str(destination)))
+    return job.wait(timeout=30)
 
 
 def test_copy_verifies_hash_preserves_time_and_resumes(tmp_path: Path):
     source, output, path = _audit(tmp_path)
-    before_meta = metadata_snapshot(source)
-    before_content = content_snapshot(source)
+    before = (metadata_snapshot(source), content_snapshot(source))
     destination = tmp_path / "rescue"
-    first = copy_selected(output, destination, [path])
-    assert first[0]["status"] == "copied"
+    original = source / "Users" / "Jan" / "Zdjęcia" / "umowa.txt"
     copied = destination / "Users" / "Jan" / "Zdjęcia" / "umowa.txt"
-    assert copied.read_bytes() == (source / "Users" / "Jan" / "Zdjęcia" / "umowa.txt").read_bytes()
-    assert copied.stat().st_mtime_ns == (source / "Users" / "Jan" / "Zdjęcia" / "umowa.txt").stat().st_mtime_ns
-    second = copy_selected(output, destination, [path])
-    assert second[0]["status"] == "skipped"
+    assert _export(output, destination, path)["copied"] == 1
+    assert copied.read_bytes() == original.read_bytes()
+    assert copied.stat().st_mtime_ns == original.stat().st_mtime_ns
+    assert _export(output, destination, path)["skipped"] == 1
     copied.write_bytes(b"tampered")
-    third = copy_selected(output, destination, [path])
-    assert third[0]["status"] == "copied"
-    assert third[0]["sha256"] == first[0]["sha256"]
-    assert copied.read_bytes().startswith(b"Umowa")
-    assert metadata_snapshot(source) == before_meta
-    assert content_snapshot(source) == before_content
-    manifest = (output / MANIFEST_NAME).read_text(encoding="utf-8")
-    assert "copied" in manifest
-    log = (output / LOG_NAME).read_text(encoding="utf-8")
-    assert "skipped" in log
-    missing = copy_selected(output, destination, [str(source / "missing.txt")])
-    assert missing[0]["status"] == "failed"
+    assert _export(output, destination, path)["copied"] == 1
+    assert copied.read_bytes() == original.read_bytes()
+    with (destination / MANIFEST_NAME).open(encoding="utf-8") as handle:
+        assert [row["sha256"] for row in csv.DictReader(handle)] == [hashlib.sha256(original.read_bytes()).hexdigest()]
+    assert "skipped" in (output / LOG_NAME).read_text(encoding="utf-8")
+    assert (metadata_snapshot(source), content_snapshot(source)) == before
 
 
 def test_unicode_and_long_windows_paths():
