@@ -139,6 +139,14 @@ def test_a_stopped_folder_export_keeps_its_log_and_a_rerun_skips_what_is_done(tm
     assert (status["state"], status["skipped"], status["copied"]) == ("finished", 1, 2)
 
 
+def test_an_export_with_nothing_to_copy_is_refused(tmp_path: Path):
+    _source, output = _audit(tmp_path)
+    settings = ExportSettings(select="paths", paths=["D:\\not-in-the-audit.txt"], destination=str(tmp_path / "rescue"))
+    with pytest.raises(ExportRequestError, match="nothing to export"):
+        ExportJob().start(output, settings)
+    assert not (tmp_path / "rescue").exists()
+
+
 def test_an_export_into_the_source_is_refused(tmp_path: Path):
     source, output = _audit(tmp_path)
     with pytest.raises(ValueError):

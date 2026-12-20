@@ -172,6 +172,8 @@ class ExportJob:
             if self._thread is not None and self._thread.is_alive():
                 raise ExportRequestError("an export is already running", status=409)
         plan = plan_export(out, settings.select, settings.paths)
+        if not plan.files:
+            raise ExportRequestError("nothing to export: no file of the audit matches this choice")
         destination = Path(settings.destination)
         assert_output_outside_source(plan.source, destination)
         archive = settings.format == "7z"
