@@ -18,7 +18,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from . import __version__
-from .classifier import ClassifierConfig, UrllibChatClient, check_endpoint, classify_records
+from .classifier import (
+    ClassifierConfig,
+    MeasuredClient,
+    RequestStats,
+    UrllibChatClient,
+    check_endpoint,
+    classify_records,
+)
 from .content import enrich_content
 from .db import Database
 from .engine import DecisionContext, decide_all, decided_without_model, load_rules
@@ -319,8 +326,10 @@ def run_scan(
     source_abs = os.path.abspath(source)
     source_real = str(Path(source).resolve())
     config = ai_config or ClassifierConfig()
-    client = ai_client or UrllibChatClient(config)
+    stats = RequestStats()
+    client = MeasuredClient(ai_client or UrllibChatClient(config), stats)
     if enable_ai and mode == "full" and ai_client is None:
+        stats.phase = "check"
         # Fail fast: an unreachable model stops the scan before anything is written.
         check_endpoint(config, client=client)
     output_path = Path(output)
@@ -436,6 +445,7 @@ def run_scan(
                     list(db.iter_files()), DecisionContext(rules=load_rules(), install_locations=locations)
                 )
                 _log_phase(log, "folders")
+                stats.phase = "folders"
                 t0 = time.perf_counter()
                 _checkpoint(control, "folders")
                 with_role, judged = run_folder_pass(
@@ -452,6 +462,7 @@ def run_scan(
                 timings["folders"] = time.perf_counter() - t0
 
             _log_phase(log, "classify")
+            stats.phase = "classify"
             t0 = time.perf_counter()
             _checkpoint(control, "manual_review")
             _apply_manual_review(db)
@@ -492,8 +503,9 @@ def run_scan(
 
             rounded = {k: round(v, 4) for k, v in timings.items()}
             db.set_meta("phase_timings_json", json.dumps(rounded))
-            _append_timing_log(log_path, timings, mode=mode)
-            _merge_summary_timings(output_path / "summary.json", mode=mode, timings=rounded)
+            model_requests = stats.public() if enable_ai and mode == "full" else None
+            _append_timing_log(log_path, timings, mode=mode, model_requests=model_requests)
+            _merge_summary_timings(output_path / "summary.json", mode=mode, timings=rounded, model_requests=model_requests)
 
             db.set_meta("scan_status", "complete")
             db.set_meta("scan_finished", _now())
@@ -765,14 +777,23 @@ def _apply_manual_review(db: Database) -> None:
         db.upsert_files(batch)
 
 
-def _append_timing_log(log_path: Path, timings: dict[str, float], *, mode: str) -> None:
+def _append_timing_log(
+    log_path: Path, timings: dict[str, float], *, mode: str, model_requests: dict | None = None
+) -> None:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     parts = [f"mode={mode}"] + [f"phase={name} {seconds:.3f}s" for name, seconds in timings.items()]
     with log_path.open("a", encoding="utf-8") as handle:
         handle.write(" ".join(parts) + "\n")
+        if model_requests is not None:
+            handle.write(
+                f"model requests={model_requests['requests']} failed={model_requests['failed']} "
+                f"seconds={model_requests['seconds']} slowest={model_requests['slowest_s']}\n"
+            )
 
 
-def _merge_summary_timings(path: Path, *, mode: str, timings: dict[str, float]) -> None:
+def _merge_summary_timings(
+    path: Path, *, mode: str, timings: dict[str, float], model_requests: dict | None = None
+) -> None:
     if not path.is_file():
         return
     try:
@@ -783,6 +804,8 @@ def _merge_summary_timings(path: Path, *, mode: str, timings: dict[str, float]) 
         return
     data["scan_mode"] = mode
     data["phase_timings"] = timings
+    if model_requests is not None:
+        data["model_requests"] = model_requests
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 

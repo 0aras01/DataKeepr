@@ -49,6 +49,12 @@ def _add_scan_settings(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="Temperature for the pass-2 model, which also runs the folder pass (default: --temperature)",
     )
+    parser.add_argument(
+        "--parallel-requests",
+        type=int,
+        default=None,
+        help="Model requests sent at once (1-8, default 1). A remote gateway may take 4; a local GPU server gains nothing.",
+    )
     parser.add_argument("--no-ai", action="store_true", help="Skip the model. Rules still run; manual-review formats stay flagged.")
 
 
@@ -64,6 +70,7 @@ def _form_preset(args: argparse.Namespace) -> dict:
         "timeout": args.timeout,
         "temperature": args.temperature,
         "temperature_pass2": args.temperature_pass2,
+        "parallel_requests": args.parallel_requests,
     }
     preset = {key: value for key, value in given.items() if value is not None}
     if args.no_resume:
@@ -208,6 +215,7 @@ def main(argv: list[str] | None = None) -> int:
             timeout=args.timeout,
             temperature=args.temperature,
             temperature_pass2=args.temperature_pass2,
+            parallel_requests=args.parallel_requests,
         )
         summary = run_scan(
             args.source,

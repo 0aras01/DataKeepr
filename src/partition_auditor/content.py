@@ -384,6 +384,7 @@ def _pdf(data: bytes, evidence: dict) -> Extraction:
         evidence["reason"] = "pdf exceeds extraction size cap"
         return _finish(None, evidence=evidence, status="partial", summary="pdf exceeds extraction size cap")
     from pdfminer.high_level import extract_text
+    from pdfminer.layout import LAParams
     from pdfminer.pdfdocument import PDFDocument
     from pdfminer.pdfparser import PDFParser
 
@@ -398,7 +399,9 @@ def _pdf(data: bytes, evidence: dict) -> Extraction:
         if value:
             evidence[label] = value
     stream.seek(0)
-    text = (extract_text(stream, maxpages=MAX_PDF_PAGES) or "").replace("\x0c", "\n").strip()
+    # boxes_flow=None skips the quadratic text-box grouping: 41.5 s -> 4.5 s on 9 real PDFs, same text.
+    layout = LAParams(boxes_flow=None)
+    text = (extract_text(stream, maxpages=MAX_PDF_PAGES, laparams=layout) or "").replace("\x0c", "\n").strip()
     if text:
         return _finish(text, evidence=evidence, status="full")
     if evidence.get("title") or evidence.get("author"):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -52,6 +53,7 @@ def run_benchmark(
             "files_per_s": round(summary.files / elapsed, 1) if elapsed else 0.0,
             "mode": mode,
             "phase_timings": _phase_timings(summary.database),
+            "peak_memory_mb": _peak_memory_mb(),
             "database": summary.database,
             "source": "generated" if created is not None else str(source),
         }
@@ -73,8 +75,39 @@ def format_benchmark(result: dict) -> str:
     ]
     for name, seconds in result["phase_timings"].items():
         lines.append(f"phase {name}: {float(seconds):.3f}s")
+    peak = result.get("peak_memory_mb")
+    lines.append(f"peak_memory_mb: {peak:.1f}" if peak is not None else "peak_memory_mb: unknown")
     lines.append(f"database: {result['database']}")
     return "\n".join(lines)
+
+
+def _peak_memory_mb() -> float | None:
+    """Peak working set of this process on Windows, max RSS elsewhere; None when unknown."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        class Counters(ctypes.Structure):
+            _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD)] + [
+                (name, ctypes.c_size_t)
+                for name in (
+                    "PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage", "QuotaPagedPoolUsage",
+                    "QuotaPeakNonPagedPoolUsage", "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage",
+                )
+            ]
+
+        current = ctypes.windll.kernel32.GetCurrentProcess
+        current.restype = wintypes.HANDLE
+        info = ctypes.windll.psapi.GetProcessMemoryInfo
+        info.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+        counters = Counters(cb=ctypes.sizeof(Counters))
+        if not info(current(), ctypes.byref(counters), counters.cb):
+            return None
+        return round(counters.PeakWorkingSetSize / 2**20, 1)
+    import resource
+
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return round(peak / (2**20 if sys.platform == "darwin" else 2**10), 1)
 
 
 def _synthetic_tree(count: int) -> Path:
