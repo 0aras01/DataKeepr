@@ -1,10 +1,11 @@
-"""Local page to run a scan and copy KEEP/REVIEW files. Binds to 127.0.0.1 only.
+"""Local page to run a scan and export the files worth keeping. Binds to 127.0.0.1 only.
 
 The scan uses the same options as ``partition-auditor scan``. Pause holds the
 worker between committed files. Stop records an interrupted scan that can be
 resumed. The page pages long file lists, remembers the last paths, and can browse for a folder.
 Nothing on the scanned disk is written, moved, renamed, or deleted.
-Copying uses copy_keep, which only reads the scanned tree.
+An export runs in the background through export.ExportJob, which only reads the scanned tree.
+An export and a scan never run at the same time.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ import dataclasses
 import json
 import os
 import re
+import threading
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -26,8 +28,8 @@ from .classifier import (
     list_models,
     resolve_api_key,
 )
-from .copy_keep import copy_selected
 from .db import Database
+from .export import ExportJob, ExportRequestError, ExportSettings, plan_export
 from .report import rebuild_reports
 from .scan_session import ScanRequestError, ScanSession, parse_scan_settings
 
@@ -118,8 +120,12 @@ img.thumb { max-width: 96px; max-height: 64px; cursor: zoom-in; display: block; 
 .why { color: var(--muted); font-size: 0.82rem; margin-top: 0.15rem; }
 .meter { height: 8px; background: #e6ebf1; border-radius: 999px; overflow: hidden; margin: 0.45rem 0; }
 .meter span { display: block; height: 100%; width: 0; background: var(--accent); }
-#log { white-space: pre-wrap; overflow-wrap: anywhere; background: #f7f9fb; border-radius: 6px; padding: 0.6rem; min-height: 2.4rem; }
-#copy-failures { margin: 0.4rem 0 0; padding-left: 1.2rem; }
+.choices { grid-column: 1 / -1; border: 0; margin: 0; padding: 0; min-width: 0; }
+.choices legend { padding: 0; margin-bottom: 0.25rem; font-size: 0.82rem; color: var(--muted); }
+.choices label { display: inline-flex; flex-direction: row; align-items: center; gap: 0.35rem; margin-right: 1.2rem; font-size: 0.95rem; color: var(--text); }
+.choices input { width: auto; }
+.size-note { color: var(--muted); font-size: 0.85rem; }
+#export-result ul { margin: 0.4rem 0 0; padding-left: 1.2rem; overflow-wrap: anywhere; }
 #browse-list { list-style: none; padding: 0; margin: 0.6rem 0 0; max-height: 50vh; overflow: auto; }
 #browse-list button { width: 100%; text-align: left; margin-bottom: 0.25rem; }
 dialog { border: 1px solid var(--line); border-radius: 8px; max-width: 36rem; width: calc(100% - 2rem); }
@@ -286,16 +292,13 @@ summary { cursor: pointer; color: var(--accent); }
       <button id="mark-keep" type="button" title="Mark the selected files keep (key k on a row)">Mark keep</button>
       <button id="mark-discard" type="button" title="Mark the selected files not needed (key n on a row)">Mark not needed</button>
       <button id="mark-clear" type="button" title="Remove the mark from the selected files (key u on a row)">Clear mark</button>
-      <label>Destination folder
-        <span class="with-btn"><input id="dest" spellcheck="false" placeholder="E:/rescue"><button type="button" class="browse" data-target="dest">Browse</button></span>
-      </label>
-      <button id="copy" class="primary" type="button" title="Copy the selected files. The scanned disk is only read.">Copy selected</button>
       <span id="count"></span>
       <button type="button" id="prev">Previous</button>
       <span id="page-label"></span>
       <button type="button" id="next">Next</button>
     </div>
-    <p class="lede">Selection stays when you change page or filters. A folder checkbox selects that folder on every page. Identical files already at the destination are skipped.</p>
+    <p id="log" class="message" role="status"></p>
+    <p class="lede">Selection stays when you change page or filters. A folder checkbox selects that folder on every page. To save the selected files, choose “Selected files” under Export below the list.</p>
   </div>
   <div class="card" id="folders-card">
     <div class="folder-bar">
@@ -332,10 +335,37 @@ summary { cursor: pointer; color: var(--accent); }
     </table>
   </div>
   <div class="card">
-    <h2>Copy progress</h2>
-    <div class="meter" id="copy-meter" hidden><span id="copy-bar"></span></div>
-    <div id="log" aria-live="polite">No copy yet.</div>
-    <ul id="copy-failures"></ul>
+    <h2>Export</h2>
+    <div class="fields">
+      <fieldset id="export-select" class="choices">
+        <legend>Files to export</legend>
+        <label><input type="radio" name="export-select" value="list1">List 1 without “not needed” <span class="size-note" data-export-size="list1"></span></label>
+        <label><input type="radio" name="export-select" value="keep">KEEP only <span class="size-note" data-export-size="keep"></span></label>
+        <label><input type="radio" name="export-select" value="paths">Selected files <span class="size-note" data-export-size="paths"></span></label>
+      </fieldset>
+      <label>Format
+        <select id="export-format"><option value="folder" selected>Folder</option><option value="7z">7z archive</option></select>
+      </label>
+      <label>Destination folder
+        <span class="with-btn"><input id="dest" spellcheck="false" placeholder="E:/rescue"><button type="button" class="browse" data-target="dest">Browse</button></span>
+      </label>
+      <label title="7z only. Photos and videos barely compress; fast is several times quicker than normal.">Compression
+        <select id="export-level" disabled><option value="fast" selected>fast</option><option value="normal">normal</option><option value="store">store</option></select>
+      </label>
+      <label title="7z only. Empty: one archive file. 4g fits a FAT32 stick.">Split into
+        <input id="export-volume" spellcheck="false" placeholder="e.g. 4g" disabled>
+      </label>
+    </div>
+    <div class="row">
+      <button id="export-start" class="primary" type="button" disabled title="Export in the background. The scanned disk is only read.">Start export</button>
+      <button id="export-stop" class="danger" type="button" disabled title="A folder export ends after the file in progress and resumes when started again. A stopped archive is deleted.">Stop</button>
+    </div>
+    <div class="meter" id="export-bar" role="progressbar" aria-label="Export progress" aria-valuemin="0" aria-valuemax="100" hidden><span></span></div>
+    <p id="export-progress" class="message"></p>
+    <p id="export-current" class="pathline"></p>
+    <p id="export-message" class="message" role="status"></p>
+    <div id="export-result" aria-live="polite"></div>
+    <p class="lede">The export keeps running when this page is closed. A folder export skips files already identical at the destination; a 7z export writes a new archive and tests it.</p>
   </div>
 </section>
 <section id="panel-help" class="help" hidden>
@@ -485,6 +515,9 @@ function remember() {
     temperaturePass2: document.getElementById("scan-temperature-pass2").value,
     parallelRequests: document.getElementById("scan-parallel-requests").value
   };
+  data.exportFormat = document.getElementById("export-format").value;
+  data.exportLevel = document.getElementById("export-level").value;
+  data.exportVolume = document.getElementById("export-volume").value;
   try { localStorage.setItem(STORE, JSON.stringify(data)); } catch (err) {}
 }
 function restoreLocal() {
@@ -506,6 +539,9 @@ function restoreLocal() {
   if (typeof data.temperature === "string") document.getElementById("scan-temperature").value = data.temperature;
   if (typeof data.temperaturePass2 === "string") document.getElementById("scan-temperature-pass2").value = data.temperaturePass2;
   if (data.parallelRequests) document.getElementById("scan-parallel-requests").value = data.parallelRequests;
+  if (data.exportFormat) document.getElementById("export-format").value = data.exportFormat;
+  if (data.exportLevel) document.getElementById("export-level").value = data.exportLevel;
+  if (typeof data.exportVolume === "string") document.getElementById("export-volume").value = data.exportVolume;
 }
 function showTab(name) {
   ["scan", "review", "help"].forEach(id => {
@@ -579,6 +615,7 @@ function updateCount() {
   document.getElementById("page-label").textContent = total ? ("Page " + (page + 1) + " of " + pages) : "";
   document.getElementById("prev").disabled = page <= 0;
   document.getElementById("next").disabled = !total || (page + 1) * PAGE >= total;
+  exportReady();
 }
 function render() {
   const body = document.getElementById("rows");
@@ -753,7 +790,9 @@ async function markPaths(paths, decision) {
     document.getElementById("log").textContent = "Could not save the mark.";
     return false;
   }
+  document.getElementById("log").textContent = "";
   await load(false);
+  loadExportSummary();
   return true;
 }
 function focusRow(path) {
@@ -916,66 +955,211 @@ document.getElementById("none").addEventListener("click", () => {
   fullFolders.clear();
   updateCount();
 });
-document.getElementById("copy").addEventListener("click", async () => {
-  const paths = Array.from(selected.keys());
+// The export card. Nothing is chosen for the owner: no option is checked when the page opens,
+// and the choice is never remembered.
+let exportSeen = "idle";
+let exportFormatSeen = "";
+let exportSizes = null;
+let exportSample = null;
+let exportTimer = 0;
+function exportBusy() {
+  return exportSeen === "running" || exportSeen === "stopping";
+}
+function exportChoice() {
+  const picked = document.querySelector('input[name="export-select"]:checked');
+  return picked ? picked.value : "";
+}
+function filesAndSize(count, bytes) {
+  const n = Number(count) || 0;
+  return n.toLocaleString() + (n === 1 ? " file · " : " files · ") + formatSize(bytes);
+}
+function exportReady() {
+  const busy = exportBusy();
+  let bytes = 0;
+  selected.forEach(size => { bytes += Number(size) || 0; });
+  const sizes = Object.assign({}, exportSizes, {paths: {files: selected.size, bytes: bytes}});
+  document.querySelectorAll("[data-export-size]").forEach(el => {
+    const item = sizes[el.dataset.exportSize];
+    el.textContent = item ? "· " + filesAndSize(item.files, item.bytes) : "";
+  });
+  document.querySelectorAll('input[name="export-select"]').forEach(box => { box.disabled = busy; });
+  const archive = document.getElementById("export-format").value === "7z";
+  document.getElementById("export-format").disabled = busy;
+  document.getElementById("dest").disabled = busy;
+  document.getElementById("export-level").disabled = busy || !archive;
+  document.getElementById("export-volume").disabled = busy || !archive;
+  const browse = document.querySelector('.browse[data-target="dest"]');
+  if (browse) browse.disabled = busy;
+  const choice = exportChoice();
+  const ready = choice && document.getElementById("dest").value.trim() && (choice !== "paths" || selected.size > 0);
+  document.getElementById("export-start").disabled = busy || !ready;
+  document.getElementById("export-stop").disabled = exportSeen !== "running";
+}
+async function loadExportSummary() {
+  try {
+    const response = await fetch("/api/export/summary");
+    exportSizes = response.ok ? await response.json() : null;
+  } catch (err) {
+    exportSizes = null;
+  }
+  exportReady();
+}
+function sizePair(done, total) {
+  // "1.2/48.0 GB": both numbers in the unit of the total.
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let scale = 1;
+  let index = 0;
+  while (total / scale >= 1024 && index < units.length - 1) { scale *= 1024; index += 1; }
+  const digits = index ? 1 : 0;
+  return (done / scale).toFixed(digits) + "/" + (total / scale).toFixed(digits) + " " + units[index];
+}
+function exportEta(sec) {
+  if (sec < 60) return "ETA " + Math.max(1, Math.round(sec)) + " s";
+  const minutes = Math.round(sec / 60);
+  return "ETA " + (minutes < 60 ? minutes + " min" : Math.floor(minutes / 60) + " h " + (minutes % 60) + " min");
+}
+function renderExport(status) {
+  const state = status.state || "idle";
+  exportSeen = state;
+  exportFormatSeen = status.format || "";
+  const filesDone = Number(status.files_done) || 0;
+  const filesTotal = Number(status.files_total) || 0;
+  const bytesDone = Number(status.bytes_done) || 0;
+  const bytesTotal = Number(status.bytes_total) || 0;
+  let eta = "";
+  if (state === "running") {
+    // The byte rate this page has seen since the export started or the page opened.
+    const now = Date.now();
+    if (!exportSample) exportSample = {t: now, bytes: bytesDone};
+    const seconds = (now - exportSample.t) / 1000;
+    const rate = seconds >= 3 ? (bytesDone - exportSample.bytes) / seconds : 0;
+    if (rate > 0 && bytesTotal > bytesDone) eta = exportEta((bytesTotal - bytesDone) / rate);
+  } else {
+    exportSample = null;
+  }
+  const share = bytesTotal > 0 ? bytesDone / bytesTotal : (filesTotal > 0 ? filesDone / filesTotal : (state === "finished" ? 1 : 0));
+  const pct = Math.round(100 * Math.max(0, Math.min(1, share)));
+  const bar = document.getElementById("export-bar");
+  bar.hidden = state === "idle";
+  bar.firstElementChild.style.width = pct + "%";
+  bar.setAttribute("aria-valuenow", String(pct));
+  const parts = [];
+  if (state !== "idle") parts.push(filesDone.toLocaleString() + "/" + filesTotal.toLocaleString() + " files", sizePair(bytesDone, bytesTotal));
+  if (eta) parts.push(eta);
+  if (state === "stopping") parts.push("stopping");
+  setText("export-progress", parts.join(" · "));
+  setText("export-current", exportBusy() && status.current ? "Now: " + status.current : "");
+  renderExportResult(status);
+  exportReady();
+}
+function renderExportResult(status) {
+  // textContent only: file names and errors come from the scanned disk.
+  const host = document.getElementById("export-result");
+  const state = status.state || "idle";
+  const failures = status.failures || [];
+  const key = JSON.stringify([state, status.format, status.copied, status.skipped, status.failed, status.changed, status.archive, status.error, failures.length]);
+  if (host.dataset.key === key) return;
+  host.dataset.key = key;
+  host.textContent = "";
+  const line = text => {
+    const p = document.createElement("p");
+    p.className = "message";
+    p.textContent = text;
+    host.appendChild(p);
+  };
+  const ended = state === "finished" || state === "stopped" || state === "failed";
+  const archive = status.format === "7z";
+  if (ended || (state !== "idle" && !archive)) {
+    const count = (word, n) => word + " " + (Number(n) || 0).toLocaleString();
+    const counts = archive
+      ? [count("archived", status.copied), count("changed", status.changed), count("failed", status.failed)]
+      : [count("copied", status.copied), count("skipped", status.skipped), count("failed", status.failed)];
+    line(({finished: "Finished: ", stopped: "Stopped: ", failed: "Failed: "}[state] || "") + counts.join(" · "));
+  }
+  const where = archive ? status.archive : status.destination;
+  if (ended && where) line((archive ? "Archive: " : "Folder: ") + where);
+  if (status.error) line(status.error);
+  if (failures.length) {
+    const list = document.createElement("ul");
+    failures.forEach(item => {
+      const li = document.createElement("li");
+      li.textContent = (item.rel_path || "") + (item.error ? " — " + item.error : "");
+      list.appendChild(li);
+    });
+    host.appendChild(list);
+    if ((Number(status.failed) || 0) + (Number(status.changed) || 0) > failures.length) {
+      line("Only the first " + failures.length + " are listed; the CSV at the destination lists every file.");
+    }
+  }
+}
+async function refreshExport() {
+  // Every second while an export runs, and once when the page opens: an export outlives the page.
+  clearTimeout(exportTimer);
+  try {
+    const response = await fetch("/api/export/status");
+    if (response.ok) renderExport(await response.json());
+  } catch (err) {
+    setText("export-progress", "Lost contact with the local page.");
+  }
+  if (exportBusy()) exportTimer = setTimeout(refreshExport, 1000);
+}
+document.getElementById("export-start").addEventListener("click", async () => {
+  const choice = exportChoice();
   const destination = document.getElementById("dest").value.trim();
-  const log = document.getElementById("log");
-  const meter = document.getElementById("copy-meter");
-  const bar = document.getElementById("copy-bar");
-  const fails = document.getElementById("copy-failures");
-  if (!paths.length) { log.textContent = "Select at least one file."; return; }
-  if (!destination) {
-    log.textContent = "Choose a destination folder that is not on the scanned disk.";
-    document.getElementById("dest").focus();
+  if (!choice || !destination) return;
+  const format = document.getElementById("export-format").value;
+  const body = {select: choice, format: format, destination: destination};
+  if (choice === "paths") body.paths = Array.from(selected.keys());
+  if (format === "7z") {
+    body.level = document.getElementById("export-level").value;
+    body.volume_size = document.getElementById("export-volume").value.trim() || null;
+  }
+  remember();
+  document.getElementById("export-start").disabled = true;
+  setText("export-message", "Checking the files and the free space...");
+  let response;
+  try {
+    response = await fetch("/api/export/start", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+  } catch (err) {
+    setText("export-message", "The page could not reach the local server.");
+    exportReady();
     return;
   }
-  if (paths.length >= 50 && !window.confirm("Copy " + paths.length + " files to " + destination + "?")) return;
-  remember();
-  const button = document.getElementById("copy");
-  button.disabled = true;
-  fails.innerHTML = "";
-  meter.hidden = false;
-  bar.style.width = "0%";
-  log.textContent = "Starting " + paths.length + " file(s)...";
-  let failures = 0;
-  try {
-    const response = await fetch("/api/copy", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({destination, paths})});
-    if (!response.ok || !response.body) { log.textContent = "Copy failed to start."; return; }
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let pending = "";
-    while (true) {
-      const chunk = await reader.read();
-      if (chunk.done) break;
-      pending += decoder.decode(chunk.value, {stream: true});
-      const lines = pending.split(String.fromCharCode(10));
-      pending = lines.pop();
-      lines.forEach(line => {
-        if (!line.trim()) return;
-        let row;
-        try { row = JSON.parse(line); } catch (err) { return; }
-        if (row.finished) {
-          log.textContent = row.error ? row.error : "Copied " + (row.copied || 0) + ", skipped " + (row.skipped || 0) + ", failed " + (row.failed || 0) + ".";
-          bar.style.width = "100%";
-          return;
-        }
-        const name = row.rel_path || row.path || "";
-        log.textContent = (row.done || 0) + "/" + (row.total || 0) + " " + (row.status || "") + " — " + name;
-        if (row.total) bar.style.width = Math.round(100 * row.done / row.total) + "%";
-        if (row.status === "failed" && failures < 20) {
-          failures += 1;
-          const li = document.createElement("li");
-          li.textContent = name + (row.error ? " — " + row.error : "");
-          fails.appendChild(li);
-        }
-      });
-    }
-  } catch (err) {
-    log.textContent = "The copy stopped before it finished.";
-  } finally {
-    button.disabled = false;
+  if (!response.ok) {
+    let text = "";
+    try { text = await response.text(); } catch (err) { text = ""; }
+    setText("export-message", text || "The export did not start (" + response.status + ").");
+    exportReady();
+    if (response.status === 409) refreshExport();  // an export started from another tab shows up here
+    return;
   }
+  setText("export-message", "");
+  exportSample = null;
+  renderExport(await response.json());
+  refreshExport();
 });
+document.getElementById("export-stop").addEventListener("click", async () => {
+  const question = exportFormatSeen === "7z"
+    ? "Stop the export? The unfinished archive is deleted."
+    : "Stop the export after the file in progress? Starting it again skips the files already copied.";
+  if (!window.confirm(question)) return;
+  document.getElementById("export-stop").disabled = true;
+  try {
+    const response = await fetch("/api/export/stop", {method: "POST", headers: {"Content-Type": "application/json"}, body: "{}"});
+    if (response.ok) renderExport(await response.json());
+  } catch (err) {
+    setText("export-message", "The page could not reach the local server.");
+  }
+  refreshExport();
+});
+document.querySelectorAll('input[name="export-select"]').forEach(box => box.addEventListener("change", exportReady));
+document.getElementById("export-format").addEventListener("change", () => { exportReady(); remember(); });
+document.getElementById("export-level").addEventListener("change", remember);
+document.getElementById("export-volume").addEventListener("change", remember);
+document.getElementById("dest").addEventListener("input", exportReady);
+document.getElementById("browse").addEventListener("close", exportReady);
+refreshExport();
+loadExportSummary();
 
 document.getElementById("rebuild-reports").addEventListener("click", async (ev) => {
   const status = document.getElementById("reports-status");
@@ -1323,7 +1507,7 @@ async function refreshScan() {
   }
   syncLocked(active);
   document.getElementById("scan-done").hidden = !(state === "finished" || state === "stopped");
-  if ((scanSeen === "running" || scanSeen === "paused") && !active) load(true);
+  if ((scanSeen === "running" || scanSeen === "paused") && !active) { load(true); loadExportSummary(); }
   scanSeen = state;
 }
 const modelCheckBody = () => {
@@ -1548,7 +1732,7 @@ schedulePoll();
 </body>
 </html>
 """
-_MAX_BODY = 64 * 1024 * 1024  # a long list of paths to copy fits; a hostile page cannot fill the memory
+_MAX_BODY = 64 * 1024 * 1024  # a long list of paths to export fits; a hostile page cannot fill the memory
 
 
 def _model_number(body: dict, key: str, default: float | None, low: float, high: float) -> float | None:
@@ -1558,6 +1742,29 @@ def _model_number(body: dict, key: str, default: float | None, low: float, high:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= high:
         raise ScanRequestError(f"{key} must be a number from {low:g} to {high:g}")
     return float(value)
+
+
+def _export_settings(body: dict) -> ExportSettings:
+    """The export card's fields. Only the types are checked here; ExportJob.start checks the values."""
+    text = {}
+    for key in ("select", "format", "destination", "level", "volume_size"):
+        value = body.get(key)
+        if value is not None and not isinstance(value, str):
+            raise ExportRequestError(f"{key} must be text")
+        text[key] = (value or "").strip()
+    paths = body.get("paths")
+    if paths is not None and not (isinstance(paths, list) and all(isinstance(item, str) for item in paths)):
+        raise ExportRequestError("paths must be a list of file paths")
+    if text["select"] == "paths" and not paths:
+        raise ExportRequestError("select at least one file")
+    return ExportSettings(
+        select=text["select"] or None,
+        paths=paths,
+        format=text["format"] or "folder",
+        destination=text["destination"],
+        level=text["level"] or "fast",
+        volume_size=text["volume_size"] or None,
+    )
 
 
 class AuditHandler(BaseHTTPRequestHandler):
@@ -1580,6 +1787,12 @@ class AuditHandler(BaseHTTPRequestHandler):
             }
             payload = json.dumps(status, ensure_ascii=False).encode("utf-8")
             self._send(200, "application/json; charset=utf-8", payload)
+            return
+        if parsed.path == "/api/export/status":
+            self._send_json(200, self.server.export_job.status())
+            return
+        if parsed.path == "/api/export/summary":
+            self._export_summary()
             return
         if parsed.path == "/api/files":
             payload = json.dumps(query_files(self.server.audit_out, parse_qs(parsed.query)), ensure_ascii=False).encode(
@@ -1636,37 +1849,49 @@ class AuditHandler(BaseHTTPRequestHandler):
             rebuild_reports(self.server.audit_out)
             self._send_json(200, {"rebuilt": True})
             return
-        if path != "/api/copy":
-            self._send(404, "text/plain", b"not found")
+        if path in {"/api/export/start", "/api/export/stop"}:
+            self._export(path.rsplit("/", 1)[-1])
+            return
+        self._send(404, "text/plain", b"not found")
+
+    def _export(self, action: str) -> None:
+        """Start or stop the one export. A refusal is text/plain, shown on the page as it is."""
+        if action == "stop":
+            self._send_json(200, self.server.export_job.stop())
             return
         try:
-            body = self._json_object()
-        except ScanRequestError as exc:
-            self._send(400, "text/plain", str(exc).encode())
+            settings = _export_settings(self._json_object())
+            with self.server.job_lock:  # an export and a scan never run together
+                status = self._start_export(settings)
+        except ExportRequestError as exc:
+            self._send(exc.status, "text/plain; charset=utf-8", str(exc).encode("utf-8"))
             return
-        destination = str(body.get("destination") or "")
-        paths = [str(path) for path in body.get("paths") or []]
-        self.send_response(200)
-        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
-        self.end_headers()
+        except (ValueError, OSError) as exc:  # bad JSON, a destination inside the source, a missing drive
+            self._send(400, "text/plain; charset=utf-8", str(exc).encode("utf-8"))
+            return
+        self._send_json(200, status)
 
-        def progress(result: dict, done: int, total: int) -> None:
-            line = json.dumps({"done": done, "total": total, **result}, ensure_ascii=False) + "\n"
-            self.wfile.write(line.encode("utf-8"))
-            self.wfile.flush()
+    def _start_export(self, settings: ExportSettings) -> dict:
+        out = Path(self.server.audit_out)
+        if self.server.scan_session.status(out)["state"] in ("running", "paused"):
+            raise ExportRequestError("a scan is running; export after it ends", status=409)
+        if not (out / "database" / "file_audit.sqlite").is_file():
+            raise ExportRequestError("no scan in the output folder", status=404)  # never create an empty database
+        return self.server.export_job.start(out, settings)
 
+    def _export_summary(self) -> None:
+        """Files and bytes behind each export choice, for the labels on the page."""
+        out = Path(self.server.audit_out)
+        if not (out / "database" / "file_audit.sqlite").is_file():
+            self._send(404, "text/plain; charset=utf-8", b"no scan in the output folder")  # never create one
+            return
         try:
-            results = copy_selected(self.server.audit_out, destination, paths, progress=progress)
-        except (OSError, ValueError) as exc:
-            self.wfile.write((json.dumps({"finished": True, "error": str(exc)}) + "\n").encode("utf-8"))
+            plans = {select: plan_export(out, select) for select in ("list1", "keep")}
+        except ValueError as exc:  # a database without a source root
+            self._send(404, "text/plain; charset=utf-8", str(exc).encode("utf-8"))
             return
-        summary = {
-            "finished": True,
-            "copied": sum(1 for item in results if item["status"] == "copied"),
-            "skipped": sum(1 for item in results if item["status"] == "skipped"),
-            "failed": sum(1 for item in results if item["status"] == "failed"),
-        }
-        self.wfile.write((json.dumps(summary) + "\n").encode("utf-8"))
+        summary = {name: {"files": len(plan.files), "bytes": plan.total_bytes} for name, plan in plans.items()}
+        self._send_json(200, summary)
 
     def _refused(self) -> bool:
         """Answer only the page itself; another site, or its DNS name rebound to 127.0.0.1, gets 403."""
@@ -1683,7 +1908,10 @@ class AuditHandler(BaseHTTPRequestHandler):
         try:
             if action == "start":
                 settings = parse_scan_settings(self._json_object(), default_output=self.server.audit_out)
-                payload = self.server.scan_session.start(settings)
+                with self.server.job_lock:  # an export and a scan never run together
+                    if self.server.export_job.status()["state"] in ("running", "stopping"):
+                        raise ScanRequestError("an export is running; scan after it ends", status=409)
+                    payload = self.server.scan_session.start(settings)
                 self.server.audit_out = Path(settings.output)
             elif action == "pause":
                 payload = self.server.scan_session.pause()
@@ -2124,6 +2352,8 @@ def make_server(
     server.preset = dict(preset or {})
     server.preset_api_key = bool(api_key)
     server.scan_session = ScanSession(runner=scan_runner, api_key=api_key)
+    server.export_job = ExportJob()
+    server.job_lock = threading.Lock()  # held while a scan or an export starts
     return server
 
 
@@ -2175,6 +2405,10 @@ def serve_ui(
         pass
     finally:
         server.scan_session.shutdown()
+        if server.export_job.status()["state"] in ("running", "stopping"):
+            print("Stopping the export...", flush=True)
+            server.export_job.stop()
+            server.export_job.wait()  # a folder export ends after its file, a stopped archive is removed
         server.server_close()
 
 
