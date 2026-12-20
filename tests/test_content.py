@@ -449,3 +449,18 @@ def test_msi_and_msix_signatures_are_checked():
         assert _should_check_signature(rec), name
     fake = make_record(path="D:/Setup/fake.msi", rel_path="Setup/fake.msi", name="fake.msi", ext="msi", magic_type="zip")
     assert not _should_check_signature(fake)
+
+
+def test_pdf_text_skips_the_slow_text_box_grouping(monkeypatch):
+    # pdfminer's hierarchical grouping is quadratic in text boxes: 41.5 s of a 44 s content pass on 9 real PDFs.
+    from pdfminer.layout import LTLayoutContainer
+
+    from partition_auditor import content as content_module
+
+    def grouping(self, *args, **kwargs):
+        raise AssertionError("group_textboxes ran")
+
+    monkeypatch.setattr(LTLayoutContainer, "group_textboxes", grouping)
+    result = content_module._pdf(_pdf("Umowa najmu lokalu"), {})
+    assert result.status == "full"
+    assert "Umowa najmu lokalu" in result.sample
