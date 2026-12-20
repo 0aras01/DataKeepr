@@ -1311,6 +1311,7 @@ async function markFolder(folder, decision, button) {
     const changed = fileCount((await posted.json()).changed);
     setText("folder-note", (label ? "Marked " + changed + " as " + label : "Cleared the marks on " + changed) + " in " + folder + ".");
     load(false);
+    loadExportSummary();
   } catch (err) {
     setText("folder-note", "The page could not reach the local server.");
   } finally {
