@@ -20,7 +20,7 @@ from .safety import assert_output_outside_source
 
 SELECTIONS = ("list1", "keep", "paths")
 SELECT_MESSAGE = "select must be list1, keep or paths"
-_RULE = {"list1": "list_ = '1'", "keep": "verdict = 'KEEP'"}
+_RULE = {"list1": "f.list_ = '1'", "keep": "f.verdict = 'KEEP'"}
 _HEADROOM = 64 * 2**20  # the log, the manifest and 7-Zip's own temporary data
 _CHUNK = 500
 
@@ -54,7 +54,10 @@ def plan_export(out: Path | str, select: str, paths: list[str] | None = None) ->
         "SELECT f.path, f.rel_path, coalesce(f.size, 0) FROM files f "
         "LEFT JOIN owner_decisions o ON o.path = f.path WHERE coalesce(f.is_dir, 0) = 0 AND "
     )
-    with Database(Path(out) / "database" / "file_audit.sqlite") as db:
+    db_path = Path(out) / "database" / "file_audit.sqlite"
+    if not db_path.is_file():  # opening it would create an empty one
+        raise ValueError(f"no scan database under {out}")
+    with Database(db_path) as db:
         source = db.get_meta("source_root")
         if not source:
             raise ValueError("audit database has no source_root")
@@ -67,7 +70,7 @@ def plan_export(out: Path | str, select: str, paths: list[str] | None = None) ->
                 marks = ",".join("?" * len(chunk))
                 rows += conn.execute(f"{base}f.path IN ({marks})", chunk).fetchall()
         else:
-            rule = _RULE[select].replace("list_", "f.list_").replace("verdict", "f.verdict")
+            rule = _RULE[select]
             rows = conn.execute(f"{base}(({rule} AND o.decision IS NOT 'discard') OR o.decision = 'keep')").fetchall()
     files = [ExportFile(path=row[0], rel_path=row[1], size=int(row[2])) for row in rows]
     files.sort(key=lambda item: item.rel_path)

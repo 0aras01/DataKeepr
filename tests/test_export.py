@@ -57,6 +57,9 @@ def test_there_is_no_default_selection_and_an_unknown_one_is_refused(tmp_path: P
         plan_export(output)  # type: ignore[call-arg]
     with pytest.raises(ValueError):
         plan_export(output, "everything")
+    with pytest.raises(ValueError, match="no scan database"):
+        plan_export(tmp_path / "nothing", "list1")
+    assert not (tmp_path / "nothing").exists()
 
 
 def test_list_1_skips_not_needed_and_adds_keep_marks(tmp_path: Path):

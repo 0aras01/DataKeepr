@@ -225,7 +225,10 @@ def write_decision_reports(
 
 
 def rebuild_reports(out: Path | str) -> None:
-    """Write the reports again from the database, with the owner's decisions. The source is not read."""
+    """Write the reports again from the database, with the owner's decisions.
+
+    The source is only read, for the thumbnails; one that is gone just has none.
+    """
     out = Path(out)
     with Database(out / "database" / "file_audit.sqlite") as db:
         records = list(db.iter_files())
