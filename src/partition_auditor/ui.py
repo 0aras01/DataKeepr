@@ -17,6 +17,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from .classifier import (
+    LLMUnreachable,
+    UrllibChatClient,
+    check_endpoint,
+    config_from_rules,
+    list_models,
+    resolve_api_key,
+)
 from .copy_keep import copy_selected
 from .db import Database
 from .scan_session import ScanRequestError, ScanSession, parse_scan_settings
@@ -168,8 +176,8 @@ summary { cursor: pointer; color: var(--accent); }
       <div class="fields">
         <label><span>Disable AI</span><input id="scan-no-ai" type="checkbox"></label>
         <label>Base URL <input id="scan-base-url" value="http://127.0.0.1:8888/v1" spellcheck="false"></label>
-        <label>Model <input id="scan-model" placeholder="qwen3-4b" spellcheck="false"></label>
-        <label>Pass 2 <input id="scan-model-pass2" placeholder="qwen3-8b" spellcheck="false"></label>
+        <label>Model <input id="scan-model" list="model-ids" placeholder="qwen3-4b" spellcheck="false"></label>
+        <label>Pass 2 <input id="scan-model-pass2" list="model-ids" placeholder="qwen3-8b" spellcheck="false"></label>
         <label>API key <input id="scan-api-key" type="password" autocomplete="off"></label>
         <label>Batch <input id="scan-batch-size" type="number" min="1" max="50" value="10"></label>
         <label>Timeout <input id="scan-timeout" type="number" min="1" step="any" value="60"></label>
@@ -177,6 +185,12 @@ summary { cursor: pointer; color: var(--accent); }
         <label title="Pass 2 and the folder pass. Empty = Temperature.">Pass 2 temperature <input id="scan-temperature-pass2" type="number" min="0" max="2" step="any" placeholder="same"></label>
         <label title="Model requests sent at once. 1 = one after another. A remote gateway may take 4.">Parallel requests <input id="scan-parallel-requests" type="number" min="1" max="8" value="1"></label>
       </div>
+      <datalist id="model-ids"></datalist>
+      <div class="row">
+        <button id="scan-load-models" type="button" title="Ask the endpoint which models it serves.">Load models</button>
+        <button id="scan-check" type="button" title="Send the short test request the scan sends at its start. No file data is sent.">Check</button>
+      </div>
+      <p id="model-check" class="message" role="status"></p>
       <p id="ai-note" class="lede" hidden>AI is off. The model settings are ignored.</p>
     </details>
   </div>
@@ -871,7 +885,7 @@ function syncLocked(active) {
   document.getElementById("scan-stop").disabled = !active;
   scanInputs.forEach(id => { document.getElementById(id).disabled = active; });
   const aiOff = document.getElementById("scan-no-ai").checked;
-  ["scan-base-url","scan-model","scan-model-pass2","scan-api-key","scan-batch-size","scan-timeout","scan-temperature","scan-temperature-pass2","scan-parallel-requests"].forEach(id => {
+  ["scan-base-url","scan-model","scan-model-pass2","scan-api-key","scan-batch-size","scan-timeout","scan-temperature","scan-temperature-pass2","scan-parallel-requests","scan-load-models","scan-check"].forEach(id => {
     document.getElementById(id).disabled = active || aiOff;
   });
   document.getElementById("ai-note").hidden = !aiOff;
@@ -955,6 +969,42 @@ async function refreshScan() {
   if ((scanSeen === "running" || scanSeen === "paused") && !active) load(true);
   scanSeen = state;
 }
+const modelCheckBody = () => {
+  const body = scanSettings();
+  return {base_url: body.base_url, model: body.model, model_pass2: body.model_pass2, api_key: body.api_key,
+    timeout: body.timeout, temperature: body.temperature, temperature_pass2: body.temperature_pass2};
+};
+async function modelRequest(path, button, working) {
+  button.disabled = true;
+  setText("model-check", working);
+  try {
+    const response = await fetch(path, {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(modelCheckBody())});
+    let payload = {};
+    try { payload = await response.json(); } catch (err) { payload = {}; }
+    return {ok: response.ok, payload};
+  } catch (err) {
+    return {ok: false, payload: {error: "The page could not reach the local server."}};
+  } finally {
+    button.disabled = document.getElementById("scan-start").disabled;
+  }
+}
+document.getElementById("scan-load-models").addEventListener("click", async ev => {
+  const result = await modelRequest("/api/models", ev.target, "Loading models...");
+  if (!result.ok) { setText("model-check", result.payload.error || "Could not load the models."); return; }
+  const list = document.getElementById("model-ids");
+  list.innerHTML = "";
+  (result.payload.models || []).forEach(id => {
+    const option = document.createElement("option");
+    option.value = id;
+    list.appendChild(option);
+  });
+  setText("model-check", (result.payload.models || []).length + " models loaded.");
+});
+document.getElementById("scan-check").addEventListener("click", async ev => {
+  const result = await modelRequest("/api/models/check", ev.target, "Checking...");
+  if (!result.ok) setText("model-check", result.payload.error || "The check failed.");
+  else setText("model-check", result.payload.ok ? "The models answered the test request." : (result.payload.error || "The check failed."));
+});
 document.getElementById("tab-scan").addEventListener("click", () => { tabChosen = true; showTab("scan"); });
 document.getElementById("tab-review").addEventListener("click", () => { tabChosen = true; showTab("review"); });
 document.getElementById("tab-help").addEventListener("click", () => { tabChosen = true; showTab("help"); });
@@ -1051,6 +1101,15 @@ schedulePoll();
 _MAX_BODY = 64 * 1024 * 1024  # a long list of paths to copy fits; a hostile page cannot fill the memory
 
 
+def _model_number(body: dict, key: str, default: float | None, low: float, high: float) -> float | None:
+    value = body.get(key)
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= high:
+        raise ScanRequestError(f"{key} must be a number from {low:g} to {high:g}")
+    return float(value)
+
+
 class AuditHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args) -> None:
         return
@@ -1106,6 +1165,9 @@ class AuditHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/decide":
             self._decide()
+            return
+        if path in {"/api/models", "/api/models/check"}:
+            self._models(path.endswith("/check"))
             return
         if path != "/api/copy":
             self._send(404, "text/plain", b"not found")
@@ -1194,6 +1256,38 @@ class AuditHandler(BaseHTTPRequestHandler):
             changed = database.set_owner_decisions(paths, decision, note)
         body = json.dumps({"changed": changed, "ignored": len(paths) - changed}).encode("utf-8")
         self._send(200, "application/json; charset=utf-8", body)
+
+    def _models(self, check: bool) -> None:
+        """The model list, or the probe the scan runs first. The server's own key is used when the form has none."""
+        try:
+            body = self._json_object()
+            config = config_from_rules(
+                base_url=str(body.get("base_url") or "").strip() or None,
+                api_key=resolve_api_key(str(body.get("api_key") or "").strip() or self.server.scan_session._api_key),
+                model_pass1=str(body.get("model") or "").strip() or None,
+                model_pass2=str(body.get("model_pass2") or "").strip() or None,
+                timeout=_model_number(body, "timeout", 15, 0.1, 600),
+                temperature=_model_number(body, "temperature", None, 0, 2),
+                temperature_pass2=_model_number(body, "temperature_pass2", None, 0, 2),
+            )
+        except ScanRequestError as exc:
+            self._send_json(exc.status, {"error": str(exc)})
+            return
+        try:
+            if check:
+                check_endpoint(config, attempts=1, client=UrllibChatClient(config))
+                payload = {"ok": True}
+            else:
+                payload = {"models": list_models(config)}
+        except LLMUnreachable as exc:
+            if not check:
+                self._send_json(502, {"error": str(exc) or "the endpoint did not answer"})
+                return
+            payload = {"ok": False, "error": str(exc)}
+        self._send_json(200, payload)
+
+    def _send_json(self, code: int, payload: dict) -> None:
+        self._send(code, "application/json; charset=utf-8", json.dumps(payload, ensure_ascii=False).encode("utf-8"))
 
     def _json_object(self) -> dict:
         raw = self._body
