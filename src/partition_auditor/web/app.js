@@ -14,6 +14,7 @@ let groupFilter = "";
 const selected = new Map();
 let activePath = "";
 let anchorPath = "";
+let markBusy = false;
 let detailsTimer = 0;
 const fullFolders = new Set();
 const folderGen = new Map();
@@ -63,8 +64,10 @@ function effectiveOwner(owner, hide) {
   // An Owner filter chosen explicitly wins; otherwise hiding reviewed files means "not marked".
   return owner || (hide ? "none" : "");
 }
-function hiddenCount(counts) {
-  return counts ? (Number(counts.keep) || 0) + (Number(counts.discard) || 0) : 0;
+function leavesList(eff, decision) {
+  // Does a file just marked `decision` drop out of a list filtered by the effective owner `eff`?
+  if (eff === "none") return decision !== null;
+  return eff ? decision !== eff : false;
 }
 function neighbourActive(paths, active, gone) {
   // The row to make active when the active one leaves the list: the next one that stays, else the previous.
@@ -77,15 +80,16 @@ function neighbourActive(paths, active, gone) {
 }
 const COLUMN_DEFAULTS = [40, 76, 320, 110, 150, 120, 56, 80, 360];
 const MIN_COLUMN = 40;
+const MAX_COLUMN = 2000;
 function validColumns(value) {
   // Stored widths count only when every column has a finite width of at least the minimum.
   const ok = Array.isArray(value) && value.length === COLUMN_DEFAULTS.length
-    && value.every(n => typeof n === "number" && Number.isFinite(n) && n >= MIN_COLUMN);
+    && value.every(n => typeof n === "number" && Number.isFinite(n) && n >= MIN_COLUMN && n <= MAX_COLUMN);
   return ok ? value.slice() : COLUMN_DEFAULTS.slice();
 }
 function resizedColumns(widths, index, width) {
   const out = widths.slice();
-  out[index] = Math.max(MIN_COLUMN, Math.round(Number(width) || 0));
+  out[index] = Math.min(MAX_COLUMN, Math.max(MIN_COLUMN, Math.round(Number(width) || 0)));
   return out;
 }
 function resetColumn(widths, index) {
@@ -97,7 +101,9 @@ function resetColumn(widths, index) {
 // <selection-logic> Pure functions, no DOM: tests/test_selection.py runs this block with node.
 const MARK_KEYS = {k: "keep", n: "discard", u: null};
 function keyAction(key, mods) {
-  if (mods.meta || mods.alt) return null;
+  if (mods.meta || mods.alt || mods.folders) return null;
+  // A held key would mark one file after another as the active row moves on.
+  if (mods.repeat && Object.prototype.hasOwnProperty.call(MARK_KEYS, key)) return null;
   if (mods.ctrl) return (key === "a" || key === "A") && !mods.shift ? "selectAll" : null;
   if (key === "ArrowDown") return mods.shift ? "extendDown" : "down";
   if (key === "ArrowUp") return mods.shift ? "extendUp" : "up";
@@ -148,8 +154,16 @@ function markTargets(selectedKeys, activeRow) {
   if (picked.length) return picked;
   return activeRow ? [activeRow] : [];
 }
-function offerSelectFiltered(state, total, selectedCount) {
-  return state === "all" && total > selectedCount;
+function offerSelectFiltered(state, total, pageCount) {
+  return state === "all" && total > pageCount;
+}
+function offPageCount(targets, pagePaths) {
+  const here = new Set(pagePaths);
+  return Array.from(targets).filter(path => !here.has(path)).length;
+}
+function validAnchor(pagePaths, anchor, path) {
+  // An anchor left on another page cannot start a range here.
+  return pagePaths.includes(anchor) ? anchor : path;
 }
 // </selection-logic>
 function folderOf(file) {
@@ -319,10 +333,10 @@ function updateCount() {
   document.getElementById("count").textContent = selected.size + " selected · " + formatSize(bytes) + " · " + shown;
   const pages = Math.max(1, Math.ceil(total / PAGE));
   document.getElementById("page-label").textContent = total ? ("Page " + (page + 1) + " of " + pages) : "";
-  const canMark = selected.size > 0 || currentActive() !== "";
+  const canMark = !markBusy && (selected.size > 0 || currentActive() !== "");
   ["mark-keep", "mark-discard", "mark-clear"].forEach(id => { document.getElementById(id).disabled = !canMark; });
   document.getElementById("export-selected").disabled = !selected.size;
-  document.getElementById("select-filtered").hidden = !offerSelectFiltered(pageSelectionState(Array.from(selected.keys()), pagePaths()), total, selected.size);
+  document.getElementById("select-filtered").hidden = !offerSelectFiltered(pageSelectionState(Array.from(selected.keys()), pagePaths()), total, files.length);
   setText("select-filtered-n", total.toLocaleString());
   document.getElementById("prev").disabled = page <= 0;
   document.getElementById("next").disabled = !total || (page + 1) * PAGE >= total;
@@ -380,8 +394,8 @@ function setActive(path, delay) {
 function clickRow(path, ev) {
   // A plain click moves the active row only; Ctrl toggles the row, Shift selects the range from the anchor.
   if (ev.shiftKey) {
-    applySelection(rangeSelection(selected.keys(), pagePaths(), anchorPath || path, path));
-    if (!anchorPath) anchorPath = path;
+    anchorPath = validAnchor(pagePaths(), anchorPath, path);
+    applySelection(rangeSelection(selected.keys(), pagePaths(), anchorPath, path));
   } else {
     if (ev.ctrlKey || ev.metaKey) applySelection(toggled(selected.keys(), path));
     anchorPath = path;
@@ -390,9 +404,13 @@ function clickRow(path, ev) {
   focusTable();
 }
 function clickBox(path, on, shift) {
-  if (shift) applySelection(rangeSelection(selected.keys(), pagePaths(), anchorPath || path, path));
-  else applySelection(pageToggle(selected.keys(), [path], on));
-  if (!shift || !anchorPath) anchorPath = path;
+  if (shift) {
+    anchorPath = validAnchor(pagePaths(), anchorPath, path);
+    applySelection(rangeSelection(selected.keys(), pagePaths(), anchorPath, path));
+  } else {
+    applySelection(pageToggle(selected.keys(), [path], on));
+    anchorPath = path;
+  }
   setActive(path, 0);
   focusTable();
 }
@@ -502,7 +520,6 @@ function render() {
       verdict.appendChild(badge);
     }
     const ownerCell = document.createElement("td");
-    ownerCell.textContent = ownerText(file);
     if (file.owner) {
       const restore = document.createElement("button");
       restore.type = "button";
@@ -510,9 +527,9 @@ function render() {
       restore.textContent = "Restore";
       restore.title = "Remove the mark from this file";
       restore.addEventListener("click", ev => { ev.stopPropagation(); markPaths([file.path], null); });
-      ownerCell.appendChild(document.createTextNode(" "));
       ownerCell.appendChild(restore);
     }
+    ownerCell.appendChild(document.createTextNode(ownerText(file)));
     const category = document.createElement("td");
     category.textContent = file.category || "";
     const pool = document.createElement("td");
@@ -555,10 +572,10 @@ function renderExtensions(list) {
   });
   select.value = current;
 }
-function renderHideReviewed(counts) {
+function renderHideReviewed(marked) {
   const box = document.getElementById("hide-reviewed");
   const explicit = document.getElementById("owner").value !== "";
-  const n = hiddenCount(counts);
+  const n = Number(marked) || 0;
   box.disabled = explicit;
   box.parentElement.title = explicit ? "The Owner filter decides which marked files are shown" : "Do not list the files you already marked keep or not needed";
   const show = document.getElementById("show-hidden");
@@ -591,7 +608,17 @@ function renderOwnerCounts(counts) {
   });
 }
 async function markPaths(paths, decision) {
-  if (!paths.length) return false;
+  if (!paths.length || markBusy) return false;
+  markBusy = true;
+  updateCount();
+  try {
+    return await saveMarks(paths, decision);
+  } finally {
+    markBusy = false;
+    updateCount();
+  }
+}
+async function saveMarks(paths, decision) {
   let response;
   try {
     response = await fetch("/api/decide", {
@@ -611,7 +638,7 @@ async function markPaths(paths, decision) {
   // A marked file leaves the list while reviewed files are hidden: the active row moves to its neighbour
   // and the file leaves the selection too.
   const fallback = neighbourActive(pagePaths(), activePath, paths);
-  const leaves = decision !== null && hideActive();
+  const leaves = leavesList(effectiveOwner(document.getElementById("owner").value, document.getElementById("hide-reviewed").checked), decision);
   if (leaves) paths.forEach(path => selected.delete(path));
   const word = decision === "keep" ? "marked keep" : decision === "discard" ? "marked not needed" : "mark cleared";
   flashNote(fileCount(paths.length) + " " + word);
@@ -626,7 +653,10 @@ async function markPaths(paths, decision) {
   return true;
 }
 function markSelected(decision) {
-  return markPaths(markTargets(selected.keys(), currentActive()), decision);
+  const targets = markTargets(selected.keys(), currentActive());
+  const far = offPageCount(targets, pagePaths());
+  if (far > 0 && !window.confirm("Mark " + fileCount(targets.length) + ", " + far.toLocaleString() + " of them on other pages?")) return Promise.resolve(false);
+  return markPaths(targets, decision);
 }
 function fillOwnerActions(path) {
   const host = document.getElementById("details-owner-actions");
@@ -636,7 +666,7 @@ function fillOwnerActions(path) {
     btn.type = "button";
     btn.textContent = text;
     btn.addEventListener("click", async () => {
-      if (await markPaths([path], decision)) openDetails(path);
+      await markPaths([path], decision);
     });
     host.appendChild(btn);
   });
@@ -655,7 +685,7 @@ document.addEventListener("keydown", async ev => {
   if (document.getElementById("panel-files").hidden || document.querySelector("dialog[open]")) return;
   const tag = ev.target && ev.target.tagName;
   if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA" || tag === "BUTTON") return;
-  const action = keyAction(ev.key, {ctrl: ev.ctrlKey, shift: ev.shiftKey, alt: ev.altKey, meta: ev.metaKey});
+  const action = keyAction(ev.key, {ctrl: ev.ctrlKey, shift: ev.shiftKey, alt: ev.altKey, meta: ev.metaKey, repeat: ev.repeat, folders: foldersOpen});
   if (!action) return;
   ev.preventDefault();
   const active = currentActive();
@@ -732,7 +762,7 @@ async function load(reset) {
   else if (!total) emptyMessage = "No files match these filters.";
   labelLists(payload.lists, payload.list_sizes);
   renderExtensions(payload.extensions);
-  renderHideReviewed(payload.owner_counts);
+  renderHideReviewed(payload.marked_count);
   renderOwnerCounts(payload.owner_counts);
   renderCounts(payload.counts, payload.count_sizes);
   renderGroups(payload.groups, payload.group_sizes);
@@ -747,7 +777,7 @@ document.getElementById("clear-filters").addEventListener("click", () => {
   load(true);
 });
 ["list","verdict","owner","pool","ext"].forEach(id => {
-  document.getElementById(id).addEventListener("change", () => { if (id !== "pool") groupFilter = ""; if (id === "owner") remember(); load(true); });
+  document.getElementById(id).addEventListener("change", () => { if (id !== "pool") groupFilter = ""; if (id === "owner") remember(); load(true); if (id === "ext") focusTable(); });
 });
 ["category","path","min","max","q"].forEach(id => {
   document.getElementById(id).addEventListener("keydown", ev => {
@@ -757,17 +787,20 @@ document.getElementById("clear-filters").addEventListener("click", () => {
 document.getElementById("hide-reviewed").addEventListener("change", ev => {
   saveUiPref("hideReviewed", ev.target.checked);
   load(true);
+  focusTable();
 });
 document.getElementById("show-hidden").addEventListener("click", () => {
   document.getElementById("hide-reviewed").checked = false;
   saveUiPref("hideReviewed", false);
   load(true);
+  focusTable();
 });
 document.getElementById("page-size").addEventListener("change", ev => {
   PAGE = validPageSize(Number(ev.target.value));
   ev.target.value = String(PAGE);
   saveUiPref("pageSize", PAGE);
   load(true);
+  focusTable();
 });
 document.getElementById("prev").addEventListener("click", () => { if (page > 0) { page -= 1; load(false); } });
 document.getElementById("next").addEventListener("click", () => { if ((page + 1) * PAGE < total) { page += 1; load(false); } });
@@ -1607,8 +1640,11 @@ document.getElementById("nav-toggle").addEventListener("click", () => {
 });
 let columnWidths = COLUMN_DEFAULTS.slice();
 function applyColumns() {
+  // The last column (Summary) has no width of its own: it takes the room the others leave, so a dragged
+  // edge follows the pointer. Its stored width is the least the table gives it.
   const table = document.getElementById("files-table");
-  document.querySelectorAll("#cols col").forEach((col, i) => { col.style.width = columnWidths[i] + "px"; });
+  const last = columnWidths.length - 1;
+  document.querySelectorAll("#cols col").forEach((col, i) => { col.style.width = i < last ? columnWidths[i] + "px" : ""; });
   table.style.setProperty("--tw", columnWidths.reduce((a, b) => a + b, 0) + "px");
 }
 function initColumns() {
@@ -1622,26 +1658,37 @@ function initColumns() {
     grip.className = "grip";
     grip.title = "Drag to resize, double-click to reset";
     grip.addEventListener("pointerdown", ev => {
+      if (ev.button !== 0) return;
       ev.preventDefault();
       ev.stopPropagation();
-      // Freeze the widths as shown, so the dragged column grows by exactly the distance moved.
-      columnWidths = validColumns(Array.from(th.parentElement.children).map(cell => Math.max(MIN_COLUMN, Math.round(cell.getBoundingClientRect().width))));
-      const start = columnWidths[i];
+      // The widths as shown now: the dragged column grows by exactly the distance moved. A click without
+      // a move changes and saves nothing.
+      const shown = validColumns(Array.from(th.parentElement.children).map(cell => Math.max(MIN_COLUMN, Math.min(MAX_COLUMN, Math.round(cell.getBoundingClientRect().width)))));
+      shown[shown.length - 1] = columnWidths[shown.length - 1];
       const x0 = ev.clientX;
+      let moved = false;
+      let done = false;
       grip.setPointerCapture(ev.pointerId);
       grip.classList.add("drag");
-      const move = e => { columnWidths = resizedColumns(columnWidths, i, start + e.clientX - x0); applyColumns(); };
+      const move = e => {
+        moved = true;
+        columnWidths = resizedColumns(shown, i, shown[i] + e.clientX - x0);
+        applyColumns();
+      };
       const stop = () => {
+        if (done) return;
+        done = true;
         grip.removeEventListener("pointermove", move);
         grip.removeEventListener("pointerup", stop);
         grip.removeEventListener("pointercancel", stop);
+        grip.removeEventListener("lostpointercapture", stop);
         grip.classList.remove("drag");
-        saveUiPref("columns", columnWidths);
+        if (moved) saveUiPref("columns", columnWidths);
       };
       grip.addEventListener("pointermove", move);
       grip.addEventListener("pointerup", stop);
       grip.addEventListener("pointercancel", stop);
-      applyColumns();
+      grip.addEventListener("lostpointercapture", stop);
     });
     grip.addEventListener("dblclick", ev => {
       ev.stopPropagation();

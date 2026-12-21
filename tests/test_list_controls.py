@@ -78,9 +78,16 @@ def test_an_explicit_owner_filter_wins_over_hide_reviewed(tmp_path: Path):
     assert _run(tmp_path, expression) == ["none", "", "keep", "discard"]
 
 
-def test_hidden_count_is_marked_keep_plus_not_needed(tmp_path: Path):
-    expression = "[hiddenCount({keep: 3, discard: 4, review_unmarked: 9}), hiddenCount({}), hiddenCount(null), hiddenCount({keep: 'x'})]"
-    assert _run(tmp_path, expression) == [7, 0, 0, 0]
+@pytest.mark.parametrize(
+    ("eff", "decision", "expected"),
+    [
+        ("none", "keep", True), ("none", "discard", True), ("none", None, False),
+        ("keep", "keep", False), ("keep", "discard", True), ("keep", None, True),
+        ("discard", "discard", False), ("discard", "keep", True), ("", "keep", False), ("", None, False),
+    ],
+)
+def test_a_marked_file_leaves_the_list_by_the_effective_owner_filter(tmp_path: Path, eff: str, decision, expected: bool):
+    assert _run(tmp_path, f"leavesList({json.dumps(eff)}, {json.dumps(decision)})") is expected
 
 
 @pytest.mark.parametrize(
@@ -134,3 +141,10 @@ def test_the_table_is_fixed_and_the_columns_are_saved():
     assert 'saveUiPref("columns", columnWidths)' in _PAGE
     assert "table-layout: fixed" in _PAGE
     assert 'id="files-table"' in _PAGE
+
+
+def test_column_widths_have_an_upper_limit(tmp_path: Path):
+    defaults = _run(tmp_path, "COLUMN_DEFAULTS")
+    assert _run(tmp_path, "validColumns([40,76,320,110,150,120,56,80,2001])") == defaults
+    assert _run(tmp_path, "validColumns([40,76,320,110,150,120,56,80,2000])")[-1] == 2000
+    assert _run(tmp_path, "resizedColumns(COLUMN_DEFAULTS, 2, 99999)")[2] == 2000

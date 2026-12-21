@@ -195,3 +195,5 @@ label.toggle input { width: auto; margin: 0; }
 button.link { background: transparent; border: 0; padding: 0; color: var(--accent); }
 button.link:hover { text-decoration: underline; }
 #rows button.restore { padding: 0 0.4rem; font-size: 0.78rem; margin-left: 0.3rem; }
+html { scroll-padding-top: 7.5rem; scroll-padding-bottom: 4.5rem; }
+.table-wrap { scroll-padding-top: 2.2rem; }
