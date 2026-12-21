@@ -49,6 +49,16 @@ function validPageSize(value) {
   // Stored junk (a string, a number that is not offered, null) means the default.
   return PAGE_SIZES.includes(value) ? value : DEFAULT_PAGE;
 }
+function extensionChoices(list, current) {
+  // Any, then the extensions of the last answer; a chosen one that is not in it stays as an extra option.
+  const out = [{value: "", label: "Any"}];
+  (Array.isArray(list) ? list : []).forEach(item => {
+    if (!item || typeof item.ext !== "string" || !item.ext) return;
+    out.push({value: item.ext, label: item.ext + " (" + (Number(item.count) || 0).toLocaleString("en-US") + ")"});
+  });
+  if (current && !out.some(opt => opt.value === current)) out.push({value: current, label: current});
+  return out;
+}
 // </list-logic>
 // <selection-logic> Pure functions, no DOM: tests/test_selection.py runs this block with node.
 const MARK_KEYS = {k: "keep", n: "discard", u: null};
@@ -482,6 +492,18 @@ function ownerText(file) {
   if (!file.owner) return "";
   return (OWNER_WORDS[file.owner] || file.owner) + (file.owner_stale ? " (file changed)" : "");
 }
+function renderExtensions(list) {
+  const select = document.getElementById("ext");
+  const current = select.value;
+  select.innerHTML = "";
+  extensionChoices(list, current).forEach(choice => {
+    const opt = document.createElement("option");
+    opt.value = choice.value;
+    opt.textContent = choice.label;
+    select.appendChild(opt);
+  });
+  select.value = current;
+}
 function renderOwnerCounts(counts) {
   const host = document.getElementById("owner-counts");
   host.innerHTML = "";
@@ -638,6 +660,7 @@ async function load(reset) {
   else if (!total && !(payload.lists && payload.lists.all)) emptyMessage = "No files yet. Start a scan, then review them here.";
   else if (!total) emptyMessage = "No files match these filters.";
   labelLists(payload.lists, payload.list_sizes);
+  renderExtensions(payload.extensions);
   renderOwnerCounts(payload.owner_counts);
   renderCounts(payload.counts, payload.count_sizes);
   renderGroups(payload.groups, payload.group_sizes);
@@ -651,10 +674,10 @@ document.getElementById("clear-filters").addEventListener("click", () => {
   groupFilter = "";
   load(true);
 });
-["list","verdict","owner","pool"].forEach(id => {
+["list","verdict","owner","pool","ext"].forEach(id => {
   document.getElementById(id).addEventListener("change", () => { if (id !== "pool") groupFilter = ""; if (id === "owner") remember(); load(true); });
 });
-["category","path","ext","min","max","q"].forEach(id => {
+["category","path","min","max","q"].forEach(id => {
   document.getElementById(id).addEventListener("keydown", ev => {
     if (ev.key === "Enter") { ev.preventDefault(); document.getElementById("apply").click(); }
   });

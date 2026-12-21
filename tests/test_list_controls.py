@@ -41,3 +41,33 @@ def test_the_page_reads_and_saves_the_size_without_dropping_other_prefs():
     assert "PAGE = validPageSize(data.pageSize)" in _PAGE
     assert 'saveUiPref("pageSize", PAGE)' in _PAGE
     assert "Object.assign(uiPrefs(), data)" in _PAGE
+
+
+def test_extension_choices_start_with_any_and_label_the_counts(tmp_path: Path):
+    out = _run(tmp_path, "extensionChoices([{ext: 'pdf', count: 1234}, {ext: 'jpg', count: 7}], '')")
+    assert out == [
+        {"value": "", "label": "Any"},
+        {"value": "pdf", "label": "pdf (1,234)"},
+        {"value": "jpg", "label": "jpg (7)"},
+    ]
+
+
+def test_a_chosen_extension_missing_from_the_list_is_kept(tmp_path: Path):
+    out = _run(tmp_path, "extensionChoices([{ext: 'pdf', count: 1}], 'xyz')")
+    assert out[-1] == {"value": "xyz", "label": "xyz"}
+    assert [o["value"] for o in out] == ["", "pdf", "xyz"]
+    assert len(_run(tmp_path, "extensionChoices([{ext: 'pdf', count: 1}], 'pdf')")) == 2
+
+
+def test_extension_choices_survive_a_missing_or_broken_list(tmp_path: Path):
+    expression = "[extensionChoices(undefined, ''), extensionChoices([null, {ext: 5}, {ext: ''}, {count: 1}], 'a')]"
+    assert _run(tmp_path, expression) == [
+        [{"value": "", "label": "Any"}],
+        [{"value": "", "label": "Any"}, {"value": "a", "label": "a"}],
+    ]
+
+
+def test_the_extension_filter_is_a_select_that_still_sends_ext():
+    assert '<select id="ext">' in _PAGE
+    assert 'id="ext" placeholder' not in _PAGE
+    assert '["list","verdict","owner","category","pool","path","ext","q"]' in _PAGE
