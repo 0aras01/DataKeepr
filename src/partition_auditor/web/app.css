@@ -188,3 +188,8 @@ summary { cursor: pointer; color: var(--accent); }
 .action-bar button.link:hover { text-decoration: underline; }
 label.inline { flex-direction: row; align-items: center; gap: 0.4rem; }
 label.inline select { width: auto; }
+label.toggle { flex-direction: row; align-items: center; gap: 0.3rem; cursor: pointer; }
+label.toggle input { width: auto; margin: 0; }
+button.link { background: transparent; border: 0; padding: 0; color: var(--accent); }
+button.link:hover { text-decoration: underline; }
+#rows button.restore { padding: 0 0.4rem; font-size: 0.78rem; margin-left: 0.3rem; }

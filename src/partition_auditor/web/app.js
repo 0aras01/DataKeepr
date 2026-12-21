@@ -59,6 +59,22 @@ function extensionChoices(list, current) {
   if (current && !out.some(opt => opt.value === current)) out.push({value: current, label: current});
   return out;
 }
+function effectiveOwner(owner, hide) {
+  // An Owner filter chosen explicitly wins; otherwise hiding reviewed files means "not marked".
+  return owner || (hide ? "none" : "");
+}
+function hiddenCount(counts) {
+  return counts ? (Number(counts.keep) || 0) + (Number(counts.discard) || 0) : 0;
+}
+function neighbourActive(paths, active, gone) {
+  // The row to make active when the active one leaves the list: the next one that stays, else the previous.
+  const at = paths.indexOf(active);
+  if (at < 0) return "";
+  const goneSet = new Set(gone);
+  for (let i = at + 1; i < paths.length; i++) if (!goneSet.has(paths[i])) return paths[i];
+  for (let i = at - 1; i >= 0; i--) if (!goneSet.has(paths[i])) return paths[i];
+  return "";
+}
 // </list-logic>
 // <selection-logic> Pure functions, no DOM: tests/test_selection.py runs this block with node.
 const MARK_KEYS = {k: "keep", n: "discard", u: null};
@@ -140,12 +156,18 @@ function formatElapsed(sec) {
   if (minutes >= 60) return Math.floor(minutes / 60) + "h " + (minutes % 60) + "m";
   return minutes + "m " + String(sec % 60).padStart(2, "0") + "s";
 }
-function params() {
+function hideActive() {
+  return !document.getElementById("owner").value && document.getElementById("hide-reviewed").checked;
+}
+function params(keepMarked) {
+  // keepMarked: the folder tools work on every file under the filters, marked ones too.
   const q = new URLSearchParams();
-  ["list","verdict","owner","category","pool","path","ext","q"].forEach(id => {
+  ["list","verdict","category","pool","path","ext","q"].forEach(id => {
     const el = document.getElementById(id);
     if (el && el.value) q.set(id, el.value);
   });
+  const owner = effectiveOwner(document.getElementById("owner").value, !keepMarked && document.getElementById("hide-reviewed").checked);
+  if (owner) q.set("owner", owner);
   ["min","max"].forEach(id => {
     const el = document.getElementById(id);
     if (!el || el.value === "") return;
@@ -205,6 +227,7 @@ function restoreLocal() {
   if (data.exportFormat) document.getElementById("export-format").value = data.exportFormat;
   if (data.exportLevel) document.getElementById("export-level").value = data.exportLevel;
   if (typeof data.exportVolume === "string") document.getElementById("export-volume").value = data.exportVolume;
+  if (typeof data.hideReviewed === "boolean") document.getElementById("hide-reviewed").checked = data.hideReviewed;
   PAGE = validPageSize(data.pageSize);
   document.getElementById("page-size").value = String(PAGE);
 }
@@ -462,6 +485,16 @@ function render() {
     }
     const ownerCell = document.createElement("td");
     ownerCell.textContent = ownerText(file);
+    if (file.owner) {
+      const restore = document.createElement("button");
+      restore.type = "button";
+      restore.className = "restore";
+      restore.textContent = "Restore";
+      restore.title = "Remove the mark from this file";
+      restore.addEventListener("click", ev => { ev.stopPropagation(); markPaths([file.path], null); });
+      ownerCell.appendChild(document.createTextNode(" "));
+      ownerCell.appendChild(restore);
+    }
     const category = document.createElement("td");
     category.textContent = file.category || "";
     const pool = document.createElement("td");
@@ -503,6 +536,16 @@ function renderExtensions(list) {
     select.appendChild(opt);
   });
   select.value = current;
+}
+function renderHideReviewed(counts) {
+  const box = document.getElementById("hide-reviewed");
+  const explicit = document.getElementById("owner").value !== "";
+  const n = hiddenCount(counts);
+  box.disabled = explicit;
+  box.parentElement.title = explicit ? "The Owner filter decides which marked files are shown" : "Do not list the files you already marked keep or not needed";
+  const show = document.getElementById("show-hidden");
+  show.hidden = !(hideActive() && n > 0);
+  show.textContent = "Show " + n.toLocaleString() + " hidden";
 }
 function renderOwnerCounts(counts) {
   const host = document.getElementById("owner-counts");
@@ -547,10 +590,20 @@ async function markPaths(paths, decision) {
     return false;
   }
   document.getElementById("log").textContent = "";
+  // A marked file leaves the list while reviewed files are hidden: the active row moves to its neighbour
+  // and the file leaves the selection too.
+  const fallback = neighbourActive(pagePaths(), activePath, paths);
+  const leaves = decision !== null && hideActive();
+  if (leaves) paths.forEach(path => selected.delete(path));
   const word = decision === "keep" ? "marked keep" : decision === "discard" ? "marked not needed" : "mark cleared";
   flashNote(fileCount(paths.length) + " " + word);
   await load(false);
   loadExportSummary();
+  if (activePath && !files.some(file => file.path === activePath)) {
+    activePath = files.some(file => file.path === fallback) ? fallback : "";
+    anchorPath = activePath;
+    paintRows();
+  }
   if (activePath) openDetails(activePath);
   return true;
 }
@@ -661,6 +714,7 @@ async function load(reset) {
   else if (!total) emptyMessage = "No files match these filters.";
   labelLists(payload.lists, payload.list_sizes);
   renderExtensions(payload.extensions);
+  renderHideReviewed(payload.owner_counts);
   renderOwnerCounts(payload.owner_counts);
   renderCounts(payload.counts, payload.count_sizes);
   renderGroups(payload.groups, payload.group_sizes);
@@ -681,6 +735,15 @@ document.getElementById("clear-filters").addEventListener("click", () => {
   document.getElementById(id).addEventListener("keydown", ev => {
     if (ev.key === "Enter") { ev.preventDefault(); document.getElementById("apply").click(); }
   });
+});
+document.getElementById("hide-reviewed").addEventListener("change", ev => {
+  saveUiPref("hideReviewed", ev.target.checked);
+  load(true);
+});
+document.getElementById("show-hidden").addEventListener("click", () => {
+  document.getElementById("hide-reviewed").checked = false;
+  saveUiPref("hideReviewed", false);
+  load(true);
 });
 document.getElementById("page-size").addEventListener("change", ev => {
   PAGE = validPageSize(Number(ev.target.value));
@@ -991,7 +1054,7 @@ function showFolders(open) {
 }
 async function loadFolders() {
   const gen = ++folderViewGen;
-  const q = params();
+  const q = params(true);
   q.set("parent", underFolder);
   let view = null;
   try {
@@ -1061,7 +1124,7 @@ async function markFolder(folder, decision, button) {
   const label = decision === "keep" ? "keep" : decision === "discard" ? "not needed" : "";
   button.disabled = true;
   try {
-    const q = params();
+    const q = params(true);
     q.set("under", folder);
     q.set("paths_only", "1");
     const response = await fetch("/api/files?" + q.toString());

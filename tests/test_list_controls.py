@@ -70,4 +70,39 @@ def test_extension_choices_survive_a_missing_or_broken_list(tmp_path: Path):
 def test_the_extension_filter_is_a_select_that_still_sends_ext():
     assert '<select id="ext">' in _PAGE
     assert 'id="ext" placeholder' not in _PAGE
-    assert '["list","verdict","owner","category","pool","path","ext","q"]' in _PAGE
+    assert '["list","verdict","category","pool","path","ext","q"]' in _PAGE
+
+
+def test_an_explicit_owner_filter_wins_over_hide_reviewed(tmp_path: Path):
+    expression = "[effectiveOwner('', true), effectiveOwner('', false), effectiveOwner('keep', true), effectiveOwner('discard', false)]"
+    assert _run(tmp_path, expression) == ["none", "", "keep", "discard"]
+
+
+def test_hidden_count_is_marked_keep_plus_not_needed(tmp_path: Path):
+    expression = "[hiddenCount({keep: 3, discard: 4, review_unmarked: 9}), hiddenCount({}), hiddenCount(null), hiddenCount({keep: 'x'})]"
+    assert _run(tmp_path, expression) == [7, 0, 0, 0]
+
+
+@pytest.mark.parametrize(
+    ("active", "gone", "expected"),
+    [
+        ("b", ["b"], "c"),
+        ("c", ["c", "d"], "b"),
+        ("d", ["d"], "c"),
+        ("a", ["a", "b", "c", "d"], ""),
+        ("b", ["b", "c"], "d"),
+        ("zz", ["b"], ""),
+        ("b", [], "c"),
+    ],
+)
+def test_the_active_row_moves_to_a_neighbour_that_stays(tmp_path: Path, active: str, gone: list[str], expected: str):
+    expression = f"neighbourActive(['a','b','c','d'], {json.dumps(active)}, {json.dumps(gone)})"
+    assert _run(tmp_path, expression) == expected
+
+
+def test_the_hide_choice_is_saved_and_the_folder_tools_ignore_it():
+    assert 'saveUiPref("hideReviewed", ev.target.checked)' in _PAGE
+    assert "data.hideReviewed" in _PAGE
+    assert _PAGE.count("params(true)") == 2
+    assert '"decision": null' not in _PAGE  # the Restore button reuses markPaths(paths, null)
+    assert "markPaths([file.path], null)" in _PAGE
