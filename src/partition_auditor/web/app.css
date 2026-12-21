@@ -174,8 +174,10 @@ summary { cursor: pointer; color: var(--accent); }
 .action-bar .grow { flex: 1; }
 #flash { color: var(--ok); }
 #rows td { height: 28px; padding-top: 0.1rem; padding-bottom: 0.1rem; vertical-align: middle; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#rows td.file-cell { max-width: 20rem; }
-#rows td.summary-cell { max-width: 18rem; }
+#files-table { table-layout: fixed; width: max(100%, var(--tw, 100%)); }
+#files-table th { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+th .grip { position: absolute; top: 0; right: 0; bottom: 0; width: 7px; cursor: col-resize; touch-action: none; }
+th .grip:hover, th .grip.drag { border-right: 2px solid var(--accent); }
 #rows td.num, th.num { text-align: right; }
 #rows .badge { padding-top: 0; padding-bottom: 0; }
 #rows tr.sel td { background: var(--sel); }

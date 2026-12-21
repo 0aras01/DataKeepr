@@ -106,3 +106,31 @@ def test_the_hide_choice_is_saved_and_the_folder_tools_ignore_it():
     assert _PAGE.count("params(true)") == 2
     assert '"decision": null' not in _PAGE  # the Restore button reuses markPaths(paths, null)
     assert "markPaths([file.path], null)" in _PAGE
+
+
+def test_stored_column_widths_are_validated(tmp_path: Path):
+    good = "[40, 64, 300, 110, 150, 120, 56, 80, 400]"
+    assert _run(tmp_path, f"validColumns({good})") == [40, 64, 300, 110, 150, 120, 56, 80, 400]
+    defaults = _run(tmp_path, "COLUMN_DEFAULTS")
+    assert len(defaults) == 9 and min(defaults) >= 40
+    junk = [
+        "null", "'x'", "{}", "[]", "[1,2,3]", "[40,64,300,110,150,120,56,80]", "[40,64,300,110,150,120,56,80,400,90]",
+        "[40,64,300,110,150,120,56,80,39]", "[40,64,300,110,150,120,56,80,'400']", "[40,64,300,110,150,120,56,80,NaN]",
+        "[40,64,300,110,150,120,56,80,Infinity]", "[40,64,300,110,150,120,56,80,null]",
+    ]
+    for value in junk:
+        assert _run(tmp_path, f"validColumns({value})") == defaults, value
+
+
+def test_resizing_never_goes_below_the_minimum_and_reset_restores_the_default(tmp_path: Path):
+    assert _run(tmp_path, "resizedColumns(COLUMN_DEFAULTS, 2, 10)")[2] == 40
+    assert _run(tmp_path, "resizedColumns(COLUMN_DEFAULTS, 2, 250.6)")[2] == 251
+    assert _run(tmp_path, "resizedColumns(COLUMN_DEFAULTS, 2, NaN)")[2] == 40
+    assert _run(tmp_path, "resetColumn(resizedColumns(COLUMN_DEFAULTS, 2, 90), 2)") == _run(tmp_path, "COLUMN_DEFAULTS")
+    assert _run(tmp_path, "resizedColumns(COLUMN_DEFAULTS, 2, 90).length") == 9
+
+
+def test_the_table_is_fixed_and_the_columns_are_saved():
+    assert 'saveUiPref("columns", columnWidths)' in _PAGE
+    assert "table-layout: fixed" in _PAGE
+    assert 'id="files-table"' in _PAGE

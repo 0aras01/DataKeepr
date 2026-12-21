@@ -75,6 +75,24 @@ function neighbourActive(paths, active, gone) {
   for (let i = at - 1; i >= 0; i--) if (!goneSet.has(paths[i])) return paths[i];
   return "";
 }
+const COLUMN_DEFAULTS = [40, 64, 320, 110, 150, 120, 56, 80, 360];
+const MIN_COLUMN = 40;
+function validColumns(value) {
+  // Stored widths count only when every column has a finite width of at least the minimum.
+  const ok = Array.isArray(value) && value.length === COLUMN_DEFAULTS.length
+    && value.every(n => typeof n === "number" && Number.isFinite(n) && n >= MIN_COLUMN);
+  return ok ? value.slice() : COLUMN_DEFAULTS.slice();
+}
+function resizedColumns(widths, index, width) {
+  const out = widths.slice();
+  out[index] = Math.max(MIN_COLUMN, Math.round(Number(width) || 0));
+  return out;
+}
+function resetColumn(widths, index) {
+  const out = widths.slice();
+  out[index] = COLUMN_DEFAULTS[index];
+  return out;
+}
 // </list-logic>
 // <selection-logic> Pure functions, no DOM: tests/test_selection.py runs this block with node.
 const MARK_KEYS = {k: "keep", n: "discard", u: null};
@@ -1587,6 +1605,54 @@ document.getElementById("nav-toggle").addEventListener("click", () => {
   saveUiPref("navMin", min);
   applyNavMin(min);
 });
+let columnWidths = COLUMN_DEFAULTS.slice();
+function applyColumns() {
+  const table = document.getElementById("files-table");
+  document.querySelectorAll("#cols col").forEach((col, i) => { col.style.width = columnWidths[i] + "px"; });
+  table.style.setProperty("--tw", columnWidths.reduce((a, b) => a + b, 0) + "px");
+}
+function initColumns() {
+  columnWidths = validColumns(uiPrefs().columns);
+  const cols = document.getElementById("cols");
+  cols.innerHTML = "";
+  columnWidths.forEach(() => cols.appendChild(document.createElement("col")));
+  document.querySelectorAll("#files-table thead th").forEach((th, i) => {
+    if (i === 0) return;
+    const grip = document.createElement("span");
+    grip.className = "grip";
+    grip.title = "Drag to resize, double-click to reset";
+    grip.addEventListener("pointerdown", ev => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      // Freeze the widths as shown, so the dragged column grows by exactly the distance moved.
+      columnWidths = validColumns(Array.from(th.parentElement.children).map(cell => Math.max(MIN_COLUMN, Math.round(cell.getBoundingClientRect().width))));
+      const start = columnWidths[i];
+      const x0 = ev.clientX;
+      grip.setPointerCapture(ev.pointerId);
+      grip.classList.add("drag");
+      const move = e => { columnWidths = resizedColumns(columnWidths, i, start + e.clientX - x0); applyColumns(); };
+      const stop = () => {
+        grip.removeEventListener("pointermove", move);
+        grip.removeEventListener("pointerup", stop);
+        grip.removeEventListener("pointercancel", stop);
+        grip.classList.remove("drag");
+        saveUiPref("columns", columnWidths);
+      };
+      grip.addEventListener("pointermove", move);
+      grip.addEventListener("pointerup", stop);
+      grip.addEventListener("pointercancel", stop);
+      applyColumns();
+    });
+    grip.addEventListener("dblclick", ev => {
+      ev.stopPropagation();
+      columnWidths = resetColumn(columnWidths, i);
+      applyColumns();
+      saveUiPref("columns", columnWidths);
+    });
+    th.appendChild(grip);
+  });
+  applyColumns();
+}
 function applyDetailsMin(min) {
   document.getElementById("details").classList.toggle("min", min);
   document.getElementById("details-toggle").textContent = min ? "«" : "»";
@@ -1600,6 +1666,7 @@ applyTheme(currentTheme(uiPrefs()));
 applyNavMin(uiPrefs().navMin === true);
 applyDetailsMin(uiPrefs().detailsMin === true);
 restoreLocal();
+initColumns();
 showTab("scan");
 syncLocked(false);
 load(true);
