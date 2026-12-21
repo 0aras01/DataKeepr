@@ -15,6 +15,7 @@ const selected = new Map();
 let activePath = "";
 let anchorPath = "";
 let markBusy = false;
+let foldersOpen = false;
 let detailsTimer = 0;
 const fullFolders = new Set();
 const folderGen = new Map();
@@ -333,7 +334,7 @@ function updateCount() {
   document.getElementById("count").textContent = selected.size + " selected · " + formatSize(bytes) + " · " + shown;
   const pages = Math.max(1, Math.ceil(total / PAGE));
   document.getElementById("page-label").textContent = total ? ("Page " + (page + 1) + " of " + pages) : "";
-  const canMark = !markBusy && (selected.size > 0 || currentActive() !== "");
+  const canMark = !markBusy && !foldersOpen && (selected.size > 0 || currentActive() !== "");
   ["mark-keep", "mark-discard", "mark-clear"].forEach(id => { document.getElementById(id).disabled = !canMark; });
   document.getElementById("export-selected").disabled = !selected.size;
   document.getElementById("select-filtered").hidden = !offerSelectFiltered(pageSelectionState(Array.from(selected.keys()), pagePaths()), total, files.length);
@@ -649,7 +650,9 @@ async function saveMarks(paths, decision) {
     anchorPath = activePath;
     paintRows();
   }
-  if (activePath) openDetails(activePath);
+  // The panel may show a file from another page: refresh it too, since its mark just changed.
+  const show = activePath || (detailsPath && paths.includes(detailsPath) ? detailsPath : "");
+  if (show) openDetails(show);
   return true;
 }
 function markSelected(decision) {
@@ -1069,7 +1072,6 @@ document.getElementById("rebuild-reports").addEventListener("click", async (ev) 
 // folder table totals each child folder under the same filters, so its rows add up to the listed total.
 const FOLDER_ROWS = 1000;
 let underFolder = "";
-let foldersOpen = false;
 let folderViewGen = 0;
 function setUnder(folder) {
   underFolder = folder || "";
