@@ -356,6 +356,10 @@ class AuditHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+_MAX_LIMIT = 500  # rows per page; a request without `limit` still gets every row (the export reads paths that way)
+_MAX_EXTENSIONS = 200
+
+
 def query_files(out: Path | str, query: dict[str, list[str]]) -> dict:
     """Filter, count and page in SQLite; only the rows on the page are decoded."""
     path = Path(out) / "database" / "file_audit.sqlite"
@@ -363,6 +367,8 @@ def query_files(out: Path | str, query: dict[str, list[str]]) -> dict:
     limit = _int(_one(query, "limit"))
     if limit is not None and limit < 0:
         limit = 0
+    if limit is not None:
+        limit = min(limit, _MAX_LIMIT)
     result = {
         "source": "",
         "files": [],
@@ -377,6 +383,7 @@ def query_files(out: Path | str, query: dict[str, list[str]]) -> dict:
         "lists": {"1": 0, "2": 0, "3": 0, "near": 0, "all": 0},
         "list_sizes": {"1": 0, "2": 0, "3": 0, "near": 0, "all": 0},
         "owner_counts": {"keep": 0, "discard": 0, "review_unmarked": 0},
+        "extensions": [],
         "no_scan": not path.is_file(),
     }
     if result["no_scan"]:
@@ -458,6 +465,18 @@ def _fill_page(conn, out: Path | str, query: dict[str, list[str]], result: dict)
     direction = "DESC" if _one(query, "order").casefold() == "desc" else "ASC"
     page = f"{_OWNED} WHERE {' AND '.join(where)} ORDER BY {order} {direction}, path LIMIT ? OFFSET ?"
     paging = [-1 if result["limit"] is None else result["limit"], result["offset"]]
+    if _one(query, "paths_only").casefold() not in {"1", "true", "yes"}:
+        # The ext filter is left out so the list can offer the other extensions.
+        where_ext, params_ext = _filters(query, skip=("ext",))
+        result["extensions"] = [
+            {"ext": ext, "count": count}
+            for ext, count in conn.execute(
+                f"SELECT lower(ltrim(ext, '.')) AS e, count(*) AS n {_OWNED} "
+                f"WHERE {' AND '.join(where_ext)} AND coalesce(ext, '') NOT IN ('', '.') "
+                f"GROUP BY e ORDER BY n DESC, e LIMIT {_MAX_EXTENSIONS}",
+                params_ext,
+            )
+        ]
     if _one(query, "paths_only").casefold() in {"1", "true", "yes"}:
         rows = conn.execute(f"SELECT path, rel_path, size {page}", params + paging)
         result["files"] = [{"path": p, "rel_path": rel, "size": size} for p, rel, size in rows]
