@@ -122,7 +122,7 @@ tr.folder td { background: var(--soft); font-weight: 650; }
 tbody tr:hover td { background: var(--soft); }
 .name { font-weight: 650; }
 .folder-name, .sample { color: var(--muted); font-size: 0.85rem; }
-img.thumb { max-width: 96px; max-height: 64px; cursor: zoom-in; display: block; }
+img.thumb { max-width: 36px; max-height: 22px; cursor: zoom-in; display: block; }
 .badge, .chip { display: inline-block; border-radius: 999px; padding: 0.05rem 0.5rem; font-size: 0.78rem; font-weight: 650; }
 .badge.keep, .chip.keep { background: var(--ok-bg); color: var(--ok); }
 .badge.review, .chip.review { background: var(--warn-bg); color: var(--warn); }
@@ -171,3 +171,8 @@ summary { cursor: pointer; color: var(--accent); }
 .action-bar { position: sticky; bottom: 0; z-index: 2; display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin-top: 0.65rem; padding: 0.5rem 0.8rem; background: var(--card); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 -2px 6px var(--shade); }
 .action-bar .grow { flex: 1; }
 #flash { color: var(--ok); }
+#rows td { height: 28px; padding-top: 0.1rem; padding-bottom: 0.1rem; vertical-align: middle; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#rows td.file-cell { max-width: 20rem; }
+#rows td.summary-cell { max-width: 18rem; }
+#rows td.num, th.num { text-align: right; }
+#rows .badge { padding-top: 0; padding-bottom: 0; }

@@ -263,15 +263,17 @@ function render() {
       preview.appendChild(img);
     }
     const pathCell = document.createElement("td");
-    const name = document.createElement("div");
+    const name = document.createElement("span");
     name.className = "name";
     name.textContent = file.name || file.rel_path || "";
     tr.addEventListener("click", ev => { if (ev.target.tagName !== "INPUT") openDetails(file.path); });
-    const where = document.createElement("div");
+    const where = document.createElement("span");
     where.className = "folder-name";
     where.textContent = folder;
+    pathCell.className = "file-cell";
     pathCell.title = file.rel_path || file.path || "";
     pathCell.appendChild(name);
+    pathCell.appendChild(document.createTextNode(" "));
     pathCell.appendChild(where);
     const verdict = document.createElement("td");
     if (file.verdict) {
@@ -293,20 +295,20 @@ function render() {
     pool.textContent = file.pool || "";
     const size = document.createElement("td");
     size.textContent = formatSize(file.size);
+    size.className = "num";
     const summary = document.createElement("td");
+    summary.className = "summary-cell";
     summary.textContent = file.summary || "";
-    if (file.content_sample) {
-      const sample = document.createElement("div");
-      sample.className = "sample";
-      sample.textContent = String(file.content_sample).slice(0, 180);
-      summary.appendChild(sample);
+    const more = [];
+    if (file.content_sample) more.push(String(file.content_sample).slice(0, 180));
+    if (file.why) more.push("Why: " + file.why);
+    if (more.length) {
+      const tail = document.createElement("span");
+      tail.className = "sample";
+      tail.textContent = (file.summary ? " · " : "") + more.join(" · ");
+      summary.appendChild(tail);
     }
-    if (file.why) {
-      const why = document.createElement("div");
-      why.className = "why";
-      why.textContent = "Why: " + file.why;
-      summary.appendChild(why);
-    }
+    summary.title = [file.summary || ""].concat(more).filter(Boolean).join("\n");
     [pick, preview, pathCell, verdict, ownerCell, category, pool, size, summary].forEach(cell => tr.appendChild(cell));
     body.appendChild(tr);
   });
