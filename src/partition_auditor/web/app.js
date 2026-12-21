@@ -1,0 +1,1299 @@
+const PAGE = 80;
+const STORE = "partition-auditor-ui";
+const phaseNames = {counting:"Counting", inventory:"Inventory", content:"Content", installation:"Installation", manual_review:"Manual review", classification:"Classification", decisions:"Decisions", reports:"Reports"};
+const listNames = {"1":"List 1 KEEP/REVIEW", near:"Near threshold", "2":"List 2", "3":"Register 3", all:"All files"};
+const scanInputs = ["scan-source","scan-output","scan-sha256","scan-resume","scan-no-ai","scan-base-url","scan-model","scan-model-pass2","scan-api-key","scan-batch-size","scan-timeout","scan-temperature","scan-temperature-pass2","scan-parallel-requests"];
+let files = [];
+let total = 0;
+let page = 0;
+let sortKey = "rel_path";
+let sortDir = "asc";
+let loadGen = 0;
+let emptyMessage = "No files match these filters.";
+let groupFilter = "";
+const selected = new Map();
+const fullFolders = new Set();
+const folderGen = new Map();
+let scanFormReady = false;
+let scanSeen = "idle";
+let tabChosen = false;
+let runSince = 0;
+let rateSample = null;
+let browseTarget = null;
+let browsePath = "";
+let browseParent = null;
+
+function folderOf(file) {
+  const rel = String(file.rel_path || file.name || "");
+  let slash = rel.lastIndexOf("/");
+  const back = rel.lastIndexOf(String.fromCharCode(92));
+  if (back > slash) slash = back;
+  return slash >= 0 ? rel.slice(0, slash) : "";
+}
+function formatSize(n) {
+  const bytes = Number(n) || 0;
+  if (bytes < 1024) return bytes + " B";
+  const units = ["KB", "MB", "GB", "TB"];
+  let value = bytes / 1024;
+  let index = 0;
+  while (value >= 1024 && index < units.length - 1) { value /= 1024; index += 1; }
+  return (value >= 10 ? value.toFixed(0) : value.toFixed(1)) + " " + units[index];
+}
+function formatElapsed(sec) {
+  if (!sec) return "";
+  const minutes = Math.floor(sec / 60);
+  if (minutes >= 60) return Math.floor(minutes / 60) + "h " + (minutes % 60) + "m";
+  return minutes + "m " + String(sec % 60).padStart(2, "0") + "s";
+}
+function params() {
+  const q = new URLSearchParams();
+  ["list","verdict","owner","category","pool","path","ext","q"].forEach(id => {
+    const el = document.getElementById(id);
+    if (el && el.value) q.set(id, el.value);
+  });
+  ["min","max"].forEach(id => {
+    const el = document.getElementById(id);
+    if (!el || el.value === "") return;
+    const unitEl = document.getElementById(id + "-unit");
+    const unit = unitEl ? Number(unitEl.value) || 1 : 1;
+    const n = Number(el.value);
+    if (!Number.isFinite(n)) return;
+    q.set(id, String(Math.round(n * unit)));
+  });
+  if (groupFilter) q.set("group", groupFilter);
+  if (underFolder) q.set("under", underFolder);
+  return q;
+}
+function remember() {
+  const data = {
+    source: document.getElementById("scan-source").value,
+    dest: document.getElementById("dest").value,
+    list: document.getElementById("list").value,
+    owner: document.getElementById("owner").value,
+    under: underFolder,
+    sha256: document.getElementById("scan-sha256").value,
+    resume: document.getElementById("scan-resume").checked,
+    noAi: document.getElementById("scan-no-ai").checked,
+    baseUrl: document.getElementById("scan-base-url").value,
+    model: document.getElementById("scan-model").value,
+    modelPass2: document.getElementById("scan-model-pass2").value,
+    batch: document.getElementById("scan-batch-size").value,
+    timeout: document.getElementById("scan-timeout").value,
+    temperature: document.getElementById("scan-temperature").value,
+    temperaturePass2: document.getElementById("scan-temperature-pass2").value,
+    parallelRequests: document.getElementById("scan-parallel-requests").value
+  };
+  data.exportFormat = document.getElementById("export-format").value;
+  data.exportLevel = document.getElementById("export-level").value;
+  data.exportVolume = document.getElementById("export-volume").value;
+  try { localStorage.setItem(STORE, JSON.stringify(data)); } catch (err) {}
+}
+function restoreLocal() {
+  let data = {};
+  try { data = JSON.parse(localStorage.getItem(STORE) || "{}"); } catch (err) { return; }
+  if (data.source) document.getElementById("scan-source").value = data.source;
+  if (data.dest) document.getElementById("dest").value = data.dest;
+  if (data.list) document.getElementById("list").value = data.list;
+  if (data.owner) document.getElementById("owner").value = data.owner;
+  if (typeof data.under === "string") underFolder = data.under;
+  if (data.sha256) document.getElementById("scan-sha256").value = data.sha256;
+  if (typeof data.resume === "boolean") document.getElementById("scan-resume").checked = data.resume;
+  if (typeof data.noAi === "boolean") document.getElementById("scan-no-ai").checked = data.noAi;
+  if (data.baseUrl) document.getElementById("scan-base-url").value = data.baseUrl;
+  if (data.model) document.getElementById("scan-model").value = data.model;
+  if (data.modelPass2) document.getElementById("scan-model-pass2").value = data.modelPass2;
+  if (data.batch) document.getElementById("scan-batch-size").value = data.batch;
+  if (data.timeout) document.getElementById("scan-timeout").value = data.timeout;
+  if (typeof data.temperature === "string") document.getElementById("scan-temperature").value = data.temperature;
+  if (typeof data.temperaturePass2 === "string") document.getElementById("scan-temperature-pass2").value = data.temperaturePass2;
+  if (data.parallelRequests) document.getElementById("scan-parallel-requests").value = data.parallelRequests;
+  if (data.exportFormat) document.getElementById("export-format").value = data.exportFormat;
+  if (data.exportLevel) document.getElementById("export-level").value = data.exportLevel;
+  if (typeof data.exportVolume === "string") document.getElementById("export-volume").value = data.exportVolume;
+}
+function showTab(name) {
+  ["scan", "review", "help"].forEach(id => {
+    document.getElementById("panel-" + id).hidden = name !== id;
+    const tab = document.getElementById("tab-" + id);
+    tab.classList.toggle("on", name === id);
+    tab.setAttribute("aria-selected", name === id ? "true" : "false");
+  });
+}
+function fileCount(n) {
+  const count = Number(n) || 0;
+  return count.toLocaleString() + (count === 1 ? " file" : " files");
+}
+function labelLists(lists, sizes) {
+  if (!lists) return;
+  Array.from(document.getElementById("list").options).forEach(opt => {
+    const base = listNames[opt.value] || opt.value;
+    const n = lists[opt.value];
+    opt.textContent = n == null ? base : base + " · " + fileCount(n) + " · " + formatSize((sizes || {})[opt.value]);
+  });
+}
+function renderCounts(counts, sizes) {
+  const host = document.getElementById("verdict-counts");
+  host.innerHTML = "";
+  const active = document.getElementById("verdict").value;
+  Object.keys(counts || {}).sort().forEach(key => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "chip " + (key || "unset").toLowerCase();
+    btn.textContent = (key || "Unset") + " " + Number(counts[key]).toLocaleString() + " · " + formatSize((sizes || {})[key]);
+    if (key && key === active) btn.classList.add("on");
+    btn.addEventListener("click", () => {
+      groupFilter = "";
+      const verdict = document.getElementById("verdict");
+      verdict.value = key;
+      if (verdict.value !== key && key) {
+        const opt = document.createElement("option");
+        opt.value = key;
+        opt.textContent = key;
+        verdict.appendChild(opt);
+        verdict.value = key;
+      }
+      load(true);
+    });
+    host.appendChild(btn);
+  });
+}
+function renderGroups(groups, sizes) {
+  // REVIEW files grouped by why they need a person; a chosen group narrows the list,
+  // so "Select all filtered" then selects that whole group.
+  const host = document.getElementById("group-counts");
+  host.innerHTML = "";
+  Object.keys(groups || {}).sort((a, b) => groups[b] - groups[a]).forEach(key => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "chip group" + (key === groupFilter ? " on" : "");
+    btn.textContent = key + " " + Number(groups[key]).toLocaleString() + " · " + formatSize((sizes || {})[key]);
+    btn.title = key === groupFilter ? "Show every group again" : "Show only this group";
+    btn.addEventListener("click", () => { groupFilter = key === groupFilter ? "" : key; load(true); });
+    host.appendChild(btn);
+  });
+}
+function updateCount() {
+  let bytes = 0;
+  selected.forEach(size => { bytes += Number(size) || 0; });
+  const from = total ? page * PAGE + 1 : 0;
+  const to = total ? Math.min(total, page * PAGE + files.length) : 0;
+  const shown = total ? (from + "–" + to + " of " + total.toLocaleString()) : "0 shown";
+  document.getElementById("count").textContent = selected.size + " selected · " + formatSize(bytes) + " · " + shown;
+  const pages = Math.max(1, Math.ceil(total / PAGE));
+  document.getElementById("page-label").textContent = total ? ("Page " + (page + 1) + " of " + pages) : "";
+  document.getElementById("prev").disabled = page <= 0;
+  document.getElementById("next").disabled = !total || (page + 1) * PAGE >= total;
+  exportReady();
+}
+function render() {
+  const body = document.getElementById("rows");
+  body.innerHTML = "";
+  if (!files.length) {
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 9;
+    td.className = "empty";
+    td.textContent = emptyMessage;
+    tr.appendChild(td);
+    body.appendChild(tr);
+    updateCount();
+    return;
+  }
+  let lastFolder = null;
+  files.forEach(file => {
+    const folder = folderOf(file);
+    if (folder !== lastFolder) {
+      lastFolder = folder;
+      const head = document.createElement("tr");
+      head.className = "folder";
+      const cell = document.createElement("td");
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.className = "folder";
+      box.dataset.folder = folder;
+      box.title = "Select every file in this folder";
+      const visible = files.filter(item => folderOf(item) === folder);
+      const picked = visible.filter(item => selected.has(item.path)).length;
+      box.checked = fullFolders.has(folder) || (visible.length > 0 && picked === visible.length);
+      box.indeterminate = !box.checked && picked > 0;
+      box.addEventListener("change", () => setFolderSelected(folder, box.checked));
+      cell.appendChild(box);
+      const label = document.createElement("td");
+      label.colSpan = 8;
+      label.textContent = folder || "(top)";
+      head.appendChild(cell);
+      head.appendChild(label);
+      body.appendChild(head);
+    }
+    const tr = document.createElement("tr");
+    tr.tabIndex = 0;
+    tr.dataset.path = file.path;
+    const pick = document.createElement("td");
+    const fileBox = document.createElement("input");
+    fileBox.type = "checkbox";
+    fileBox.className = "file";
+    fileBox.dataset.path = file.path;
+    fileBox.dataset.folder = folder;
+    fileBox.checked = selected.has(file.path);
+    fileBox.addEventListener("change", () => {
+      if (fileBox.checked) selected.set(file.path, Number(file.size) || 0);
+      else { selected.delete(file.path); fullFolders.delete(folder); }
+      updateCount();
+      document.querySelectorAll(".folder").forEach(headBox => {
+        if (headBox.dataset.folder !== folder) return;
+        const mates = Array.from(document.querySelectorAll(".file")).filter(item => item.dataset.folder === folder);
+        const n = mates.filter(item => item.checked).length;
+        headBox.checked = mates.length > 0 && n === mates.length;
+        headBox.indeterminate = n > 0 && n < mates.length;
+      });
+    });
+    pick.appendChild(fileBox);
+    const preview = document.createElement("td");
+    if (file.thumbnail) {
+      const img = document.createElement("img");
+      img.className = "thumb";
+      img.alt = "";
+      img.src = file.thumbnail;
+      img.addEventListener("click", () => {
+        document.getElementById("lightbox-img").src = file.thumbnail;
+        document.getElementById("lightbox").showModal();
+      });
+      preview.appendChild(img);
+    }
+    const pathCell = document.createElement("td");
+    const name = document.createElement("div");
+    name.className = "name";
+    name.textContent = file.name || file.rel_path || "";
+    name.classList.add("open-details");
+    name.addEventListener("click", () => openDetails(file.path));
+    const where = document.createElement("div");
+    where.className = "folder-name";
+    where.textContent = folder;
+    pathCell.title = file.rel_path || file.path || "";
+    pathCell.appendChild(name);
+    pathCell.appendChild(where);
+    const verdict = document.createElement("td");
+    if (file.verdict) {
+      const badge = document.createElement("span");
+      badge.className = "badge " + String(file.verdict).toLowerCase();
+      let text = file.verdict;
+      const pct = file.confidence != null && file.confidence !== "" ? Math.round(Number(file.confidence) * 100) + "%" : "";
+      // The confidence of a blocked delete proposal would read as certainty about the REVIEW.
+      if (file.demoted) badge.title = "Delete proposal" + (pct ? " " + pct : "") + " blocked by a safety rule";
+      else if (pct) text += " " + pct;
+      badge.textContent = text;
+      verdict.appendChild(badge);
+    }
+    const ownerCell = document.createElement("td");
+    ownerCell.textContent = ownerText(file);
+    const category = document.createElement("td");
+    category.textContent = file.category || "";
+    const pool = document.createElement("td");
+    pool.textContent = file.pool || "";
+    const size = document.createElement("td");
+    size.textContent = formatSize(file.size);
+    const summary = document.createElement("td");
+    summary.textContent = file.summary || "";
+    if (file.content_sample) {
+      const sample = document.createElement("div");
+      sample.className = "sample";
+      sample.textContent = String(file.content_sample).slice(0, 180);
+      summary.appendChild(sample);
+    }
+    if (file.why) {
+      const why = document.createElement("div");
+      why.className = "why";
+      why.textContent = "Why: " + file.why;
+      summary.appendChild(why);
+    }
+    [pick, preview, pathCell, verdict, ownerCell, category, pool, size, summary].forEach(cell => tr.appendChild(cell));
+    body.appendChild(tr);
+  });
+  updateCount();
+}
+const OWNER_WORDS = {keep: "keep", discard: "not needed"};
+function ownerText(file) {
+  if (!file.owner) return "";
+  return (OWNER_WORDS[file.owner] || file.owner) + (file.owner_stale ? " (file changed)" : "");
+}
+function renderOwnerCounts(counts) {
+  const host = document.getElementById("owner-counts");
+  host.innerHTML = "";
+  if (!counts) return;
+  const owner = document.getElementById("owner");
+  const verdict = document.getElementById("verdict");
+  [["keep", "Marked keep " + Number(counts.keep || 0).toLocaleString()],
+   ["discard", "not needed " + Number(counts.discard || 0).toLocaleString()],
+   ["none", "REVIEW not marked " + Number(counts.review_unmarked || 0).toLocaleString()]].forEach(([key, text]) => {
+    // "none" also filters the verdict: the REVIEW files nobody has marked yet are the work left.
+    const on = owner.value === key && (key !== "none" || verdict.value === "REVIEW");
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "chip group" + (on ? " on" : "");
+    btn.textContent = text;
+    btn.title = on ? "Show every file again" : "Show only these files";
+    btn.addEventListener("click", () => {
+      owner.value = on ? "" : key;
+      if (key === "none") verdict.value = on ? "" : "REVIEW";
+      remember();
+      load(true);
+    });
+    host.appendChild(btn);
+  });
+}
+async function markPaths(paths, decision) {
+  if (!paths.length) return false;
+  let response;
+  try {
+    response = await fetch("/api/decide", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({paths: paths, decision: decision})
+    });
+  } catch (err) {
+    document.getElementById("log").textContent = "Could not save the mark.";
+    return false;
+  }
+  if (!response.ok) {
+    document.getElementById("log").textContent = "Could not save the mark.";
+    return false;
+  }
+  document.getElementById("log").textContent = "";
+  await load(false);
+  loadExportSummary();
+  return true;
+}
+function focusRow(path) {
+  const row = Array.from(document.querySelectorAll("#rows tr[data-path]")).find(item => item.dataset.path === path);
+  if (row) row.focus();
+}
+function markSelected(decision) {
+  return markPaths(Array.from(selected.keys()), decision);
+}
+function fillOwnerActions(path) {
+  const host = document.getElementById("details-owner-actions");
+  host.innerHTML = "";
+  [["Mark keep", "keep"], ["Mark not needed", "discard"], ["Clear mark", null]].forEach(([text, decision]) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = text;
+    btn.addEventListener("click", async () => {
+      if (await markPaths([path], decision)) openDetails(path);
+    });
+    host.appendChild(btn);
+  });
+}
+document.getElementById("mark-keep").addEventListener("click", () => markSelected("keep"));
+document.getElementById("mark-discard").addEventListener("click", () => markSelected("discard"));
+document.getElementById("mark-clear").addEventListener("click", () => markSelected(null));
+document.addEventListener("keydown", async ev => {
+  if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+  const row = ev.target && ev.target.closest ? ev.target.closest("#rows tr[data-path]") : null;
+  if (!row) return;
+  const tag = ev.target.tagName;
+  if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA" || tag === "BUTTON") return;
+  const path = row.dataset.path;
+  const marks = {k: "keep", n: "discard", u: null};
+  if (Object.prototype.hasOwnProperty.call(marks, ev.key)) {
+    ev.preventDefault();
+    if (await markPaths([path], marks[ev.key])) focusRow(path);
+  } else if (ev.key === "j" || ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+    ev.preventDefault();
+    const rows = Array.from(document.querySelectorAll("#rows tr[data-path]"));
+    const next = rows[rows.indexOf(row) + (ev.key === "ArrowUp" ? -1 : 1)];
+    if (next) next.focus();
+  } else if (ev.key === " ") {
+    ev.preventDefault();
+    const box = row.querySelector("input.file");
+    if (box) box.click();
+  } else if (ev.key === "Enter") {
+    ev.preventDefault();
+    openDetails(path);
+  }
+});
+async function setFolderSelected(folder, on) {
+  const gen = (folderGen.get(folder) || 0) + 1;
+  folderGen.set(folder, gen);
+  const q = params();
+  if (folder) q.set("path", folder);
+  q.set("paths_only", "1");
+  const response = await fetch("/api/files?" + q.toString());
+  const payload = await response.json();
+  if (folderGen.get(folder) !== gen) return;
+  (payload.files || []).forEach(file => {
+    if (folderOf(file) !== folder) return;
+    if (on) selected.set(file.path, Number(file.size) || 0);
+    else selected.delete(file.path);
+  });
+  if (on) fullFolders.add(folder); else fullFolders.delete(folder);
+  render();
+}
+async function load(reset) {
+  if (reset) page = 0;
+  const gen = ++loadGen;
+  const q = params();
+  q.set("limit", String(PAGE));
+  q.set("offset", String(page * PAGE));
+  q.set("sort", sortKey);
+  q.set("order", sortDir);
+  let payload = {};
+  let response;
+  try {
+    response = await fetch("/api/files?" + q.toString());
+    payload = await response.json();
+  } catch (err) {
+    if (gen !== loadGen) return;
+    files = [];
+    total = 0;
+    emptyMessage = "Could not load files.";
+    render();
+    return;
+  }
+  if (gen !== loadGen) return;
+  if (!response.ok) {
+    files = [];
+    total = 0;
+    emptyMessage = payload.error || "Could not load files.";
+    render();
+    return;
+  }
+  total = Number(payload.total || 0);
+  if (total && page * PAGE >= total) {
+    page = Math.max(0, Math.ceil(total / PAGE) - 1);
+    return load(false);
+  }
+  files = payload.files || [];
+  document.getElementById("source").textContent = "Source (read-only): " + (payload.source || "");
+  if (payload.no_scan) emptyMessage = "No scan in this folder yet. Start one on the Scan tab, or open the output folder of an earlier scan.";
+  else if (!total && !(payload.lists && payload.lists.all)) emptyMessage = "No files yet. Start a scan, then review them here.";
+  else if (!total) emptyMessage = "No files match these filters.";
+  labelLists(payload.lists, payload.list_sizes);
+  renderOwnerCounts(payload.owner_counts);
+  renderCounts(payload.counts, payload.count_sizes);
+  renderGroups(payload.groups, payload.group_sizes);
+  showFolderBar(payload);
+  render();
+}
+document.getElementById("apply").addEventListener("click", () => { remember(); load(true); });
+document.getElementById("refresh").addEventListener("click", () => load(false));
+document.getElementById("clear-filters").addEventListener("click", () => {
+  ["verdict","owner","category","pool","path","ext","min","max","q"].forEach(id => { document.getElementById(id).value = ""; });
+  groupFilter = "";
+  load(true);
+});
+["list","verdict","owner","pool"].forEach(id => {
+  document.getElementById(id).addEventListener("change", () => { if (id !== "pool") groupFilter = ""; if (id === "owner") remember(); load(true); });
+});
+["category","path","ext","min","max","q"].forEach(id => {
+  document.getElementById(id).addEventListener("keydown", ev => {
+    if (ev.key === "Enter") { ev.preventDefault(); document.getElementById("apply").click(); }
+  });
+});
+document.getElementById("prev").addEventListener("click", () => { if (page > 0) { page -= 1; load(false); } });
+document.getElementById("next").addEventListener("click", () => { if ((page + 1) * PAGE < total) { page += 1; load(false); } });
+document.querySelectorAll("[data-sort]").forEach(btn => {
+  btn.addEventListener("click", () => {
+    const key = btn.dataset.sort;
+    if (sortKey === key) sortDir = sortDir === "asc" ? "desc" : "asc";
+    else { sortKey = key; sortDir = key === "size" ? "desc" : "asc"; }
+    load(true);
+  });
+});
+document.getElementById("all").addEventListener("click", async () => {
+  const button = document.getElementById("all");
+  button.disabled = true;
+  try {
+    const q = params();
+    q.set("paths_only", "1");
+    const response = await fetch("/api/files?" + q.toString());
+    const payload = await response.json();
+    if (!response.ok) {
+      document.getElementById("log").textContent = payload.error || "Could not select files.";
+      return;
+    }
+    (payload.files || []).forEach(file => selected.set(file.path, Number(file.size) || 0));
+    render();
+  } finally {
+    button.disabled = false;
+  }
+});
+document.getElementById("none").addEventListener("click", () => {
+  document.querySelectorAll(".file, .folder").forEach(box => { box.checked = false; box.indeterminate = false; });
+  selected.clear();
+  fullFolders.clear();
+  updateCount();
+});
+// The export card. Nothing is chosen for the owner: no option is checked when the page opens,
+// and the choice is never remembered.
+let exportSeen = "idle";
+let exportFormatSeen = "";
+let exportSizes = null;
+let exportSample = null;
+let exportTimer = 0;
+function exportBusy() {
+  return exportSeen === "running" || exportSeen === "stopping";
+}
+function exportChoice() {
+  const picked = document.querySelector('input[name="export-select"]:checked');
+  return picked ? picked.value : "";
+}
+function filesAndSize(count, bytes) {
+  const n = Number(count) || 0;
+  return n.toLocaleString() + (n === 1 ? " file · " : " files · ") + formatSize(bytes);
+}
+function exportReady() {
+  const busy = exportBusy();
+  let bytes = 0;
+  selected.forEach(size => { bytes += Number(size) || 0; });
+  const sizes = Object.assign({}, exportSizes, {paths: {files: selected.size, bytes: bytes}});
+  document.querySelectorAll("[data-export-size]").forEach(el => {
+    const item = sizes[el.dataset.exportSize];
+    el.textContent = item ? "· " + filesAndSize(item.files, item.bytes) : "";
+  });
+  document.querySelectorAll('input[name="export-select"]').forEach(box => { box.disabled = busy; });
+  const archive = document.getElementById("export-format").value === "7z";
+  document.getElementById("export-format").disabled = busy;
+  document.getElementById("dest").disabled = busy;
+  document.getElementById("export-level").disabled = busy || !archive;
+  document.getElementById("export-volume").disabled = busy || !archive;
+  const browse = document.querySelector('.browse[data-target="dest"]');
+  if (browse) browse.disabled = busy;
+  const choice = exportChoice();
+  const ready = choice && document.getElementById("dest").value.trim() && (choice !== "paths" || selected.size > 0);
+  document.getElementById("export-start").disabled = busy || !ready;
+  document.getElementById("export-stop").disabled = exportSeen !== "running";
+}
+async function loadExportSummary() {
+  try {
+    const response = await fetch("/api/export/summary");
+    exportSizes = response.ok ? await response.json() : null;
+  } catch (err) {
+    exportSizes = null;
+  }
+  exportReady();
+}
+function sizePair(done, total) {
+  // "1.2/48.0 GB": both numbers in the unit of the total.
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let scale = 1;
+  let index = 0;
+  while (total / scale >= 1024 && index < units.length - 1) { scale *= 1024; index += 1; }
+  const digits = index ? 1 : 0;
+  return (done / scale).toFixed(digits) + "/" + (total / scale).toFixed(digits) + " " + units[index];
+}
+function exportEta(sec) {
+  if (sec < 60) return "ETA " + Math.max(1, Math.round(sec)) + " s";
+  const minutes = Math.round(sec / 60);
+  return "ETA " + (minutes < 60 ? minutes + " min" : Math.floor(minutes / 60) + " h " + (minutes % 60) + " min");
+}
+function renderExport(status) {
+  const state = status.state || "idle";
+  exportSeen = state;
+  exportFormatSeen = status.format || "";
+  const filesDone = Number(status.files_done) || 0;
+  const filesTotal = Number(status.files_total) || 0;
+  const bytesDone = Number(status.bytes_done) || 0;
+  const bytesTotal = Number(status.bytes_total) || 0;
+  let eta = "";
+  if (state === "running") {
+    // The byte rate this page has seen since the export started or the page opened.
+    const now = Date.now();
+    if (!exportSample) exportSample = {t: now, bytes: bytesDone};
+    const seconds = (now - exportSample.t) / 1000;
+    const rate = seconds >= 3 ? (bytesDone - exportSample.bytes) / seconds : 0;
+    if (rate > 0 && bytesTotal > bytesDone) eta = exportEta((bytesTotal - bytesDone) / rate);
+  } else {
+    exportSample = null;
+  }
+  const share = bytesTotal > 0 ? bytesDone / bytesTotal : (filesTotal > 0 ? filesDone / filesTotal : (state === "finished" ? 1 : 0));
+  const pct = Math.round(100 * Math.max(0, Math.min(1, share)));
+  const bar = document.getElementById("export-bar");
+  bar.hidden = state === "idle";
+  bar.firstElementChild.style.width = pct + "%";
+  bar.setAttribute("aria-valuenow", String(pct));
+  const parts = [];
+  if (state !== "idle") parts.push(filesDone.toLocaleString() + "/" + filesTotal.toLocaleString() + " files", sizePair(bytesDone, bytesTotal));
+  if (eta) parts.push(eta);
+  if (state === "stopping") parts.push("stopping");
+  setText("export-progress", parts.join(" · "));
+  setText("export-current", exportBusy() && status.current ? "Now: " + status.current : "");
+  renderExportResult(status);
+  exportReady();
+}
+function renderExportResult(status) {
+  // textContent only: file names and errors come from the scanned disk.
+  const host = document.getElementById("export-result");
+  const state = status.state || "idle";
+  const failures = status.failures || [];
+  const key = JSON.stringify([state, status.format, status.copied, status.skipped, status.failed, status.changed, status.archive, status.error, failures.length]);
+  if (host.dataset.key === key) return;
+  host.dataset.key = key;
+  host.textContent = "";
+  const line = text => {
+    const p = document.createElement("p");
+    p.className = "message";
+    p.textContent = text;
+    host.appendChild(p);
+  };
+  const ended = state === "finished" || state === "stopped" || state === "failed";
+  const archive = status.format === "7z";
+  if (ended || (state !== "idle" && !archive)) {
+    const count = (word, n) => word + " " + (Number(n) || 0).toLocaleString();
+    const counts = archive
+      ? [count("archived", status.copied), count("changed", status.changed), count("failed", status.failed)]
+      : [count("copied", status.copied), count("skipped", status.skipped), count("failed", status.failed)];
+    line(({finished: "Finished: ", stopped: "Stopped: ", failed: "Failed: "}[state] || "") + counts.join(" · "));
+  }
+  const where = archive ? status.archive : status.destination;
+  if (ended && where) line((archive ? "Archive: " : "Folder: ") + where);
+  if (status.error) line(status.error);
+  if (failures.length) {
+    const list = document.createElement("ul");
+    failures.forEach(item => {
+      const li = document.createElement("li");
+      li.textContent = (item.rel_path || "") + (item.error ? " — " + item.error : "");
+      list.appendChild(li);
+    });
+    host.appendChild(list);
+    if ((Number(status.failed) || 0) + (Number(status.changed) || 0) > failures.length) {
+      line("Only the first " + failures.length + " are listed; the CSV at the destination lists every file.");
+    }
+  }
+}
+async function refreshExport() {
+  // Every second while an export runs, and once when the page opens: an export outlives the page.
+  clearTimeout(exportTimer);
+  try {
+    const response = await fetch("/api/export/status");
+    if (response.ok) renderExport(await response.json());
+  } catch (err) {
+    setText("export-progress", "Lost contact with the local page.");
+  }
+  if (exportBusy()) exportTimer = setTimeout(refreshExport, 1000);
+}
+document.getElementById("export-start").addEventListener("click", async () => {
+  const choice = exportChoice();
+  const destination = document.getElementById("dest").value.trim();
+  if (!choice || !destination) return;
+  const format = document.getElementById("export-format").value;
+  const body = {select: choice, format: format, destination: destination};
+  if (choice === "paths") body.paths = Array.from(selected.keys());
+  if (format === "7z") {
+    body.level = document.getElementById("export-level").value;
+    body.volume_size = document.getElementById("export-volume").value.trim() || null;
+  }
+  remember();
+  document.getElementById("export-start").disabled = true;
+  setText("export-message", "Checking the files and the free space...");
+  let response;
+  try {
+    response = await fetch("/api/export/start", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+  } catch (err) {
+    setText("export-message", "The page could not reach the local server.");
+    exportReady();
+    return;
+  }
+  if (!response.ok) {
+    let text = "";
+    try { text = await response.text(); } catch (err) { text = ""; }
+    setText("export-message", text || "The export did not start (" + response.status + ").");
+    exportReady();
+    if (response.status === 409) refreshExport();  // an export started from another tab shows up here
+    return;
+  }
+  setText("export-message", "");
+  exportSample = null;
+  renderExport(await response.json());
+  refreshExport();
+});
+document.getElementById("export-stop").addEventListener("click", async () => {
+  const question = exportFormatSeen === "7z"
+    ? "Stop the export? The unfinished archive is deleted."
+    : "Stop the export after the file in progress? Starting it again skips the files already copied.";
+  if (!window.confirm(question)) return;
+  document.getElementById("export-stop").disabled = true;
+  try {
+    const response = await fetch("/api/export/stop", {method: "POST", headers: {"Content-Type": "application/json"}, body: "{}"});
+    if (response.ok) renderExport(await response.json());
+  } catch (err) {
+    setText("export-message", "The page could not reach the local server.");
+  }
+  refreshExport();
+});
+document.querySelectorAll('input[name="export-select"]').forEach(box => box.addEventListener("change", exportReady));
+document.getElementById("export-format").addEventListener("change", () => { exportReady(); remember(); });
+document.getElementById("export-level").addEventListener("change", remember);
+document.getElementById("export-volume").addEventListener("change", remember);
+document.getElementById("dest").addEventListener("input", exportReady);
+document.getElementById("browse").addEventListener("close", exportReady);
+refreshExport();
+loadExportSummary();
+
+document.getElementById("rebuild-reports").addEventListener("click", async (ev) => {
+  const status = document.getElementById("reports-status");
+  ev.target.disabled = true;
+  status.textContent = "Rebuilding...";
+  try {
+    const response = await fetch("/api/reports", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: "{}",
+    });
+    if (response.ok) {
+      status.textContent = "Reports rewritten with your marks.";
+    } else {
+      let message = "";
+      try { message = (await response.json()).error || ""; } catch (err) { message = ""; }
+      status.textContent = message || "The reports were not rebuilt (" + response.status + ").";
+    }
+  } catch (err) {
+    status.textContent = "The reports were not rebuilt.";
+  } finally {
+    ev.target.disabled = false;
+  }
+});
+
+// Folder view. underFolder is the folder both views show: the file table lists every file below it, and the
+// folder table totals each child folder under the same filters, so its rows add up to the listed total.
+const FOLDER_ROWS = 1000;
+let underFolder = "";
+let foldersOpen = false;
+let folderViewGen = 0;
+function setUnder(folder) {
+  underFolder = folder || "";
+  remember();
+  load(true);
+}
+function showFolderBar(payload) {
+  const crumbs = document.getElementById("under-crumbs");
+  crumbs.innerHTML = "";
+  const parts = underFolder ? underFolder.split("/") : [];
+  ["Root"].concat(parts).forEach((name, index) => {
+    if (index) crumbs.appendChild(document.createTextNode(" / "));
+    const crumb = document.createElement(index < parts.length ? "button" : "strong");
+    crumb.textContent = name;
+    if (index < parts.length) {
+      crumb.type = "button";
+      crumb.className = "link";
+      crumb.addEventListener("click", () => setUnder(parts.slice(0, index).join("/")));
+    }
+    crumbs.appendChild(crumb);
+  });
+  setText("under-total", fileCount(payload.total) + " · " + formatSize(payload.total_size));
+  if (foldersOpen) loadFolders();
+}
+function showFolders(open) {
+  foldersOpen = open;
+  document.getElementById("folders-view").hidden = !open;
+  document.querySelector("#panel-review .table-wrap").hidden = open;
+  const toggle = document.getElementById("folders-toggle");
+  toggle.textContent = open ? "Show files here" : "Folders";
+  toggle.title = open ? "List the files below this folder" : "Show the size of each folder here";
+  if (open) loadFolders();
+}
+async function loadFolders() {
+  const gen = ++folderViewGen;
+  const q = params();
+  q.set("parent", underFolder);
+  let view = null;
+  try {
+    const response = await fetch("/api/folders?" + q.toString());
+    if (response.ok) view = await response.json();
+  } catch (err) {
+    view = null;
+  }
+  if (gen === folderViewGen) renderFolders(view);
+}
+function folderCell(content) {
+  const td = document.createElement("td");
+  if (content instanceof Node) td.appendChild(content);
+  else td.textContent = content;
+  return td;
+}
+function renderFolders(view) {
+  const body = document.getElementById("folder-rows");
+  body.innerHTML = "";
+  const note = text => {
+    const td = folderCell(text);
+    td.colSpan = 8;
+    td.className = "empty";
+    const tr = document.createElement("tr");
+    tr.appendChild(td);
+    body.appendChild(tr);
+  };
+  if (!view) { note("Could not load the folders."); return; }
+  if (view.no_scan) { note("No scan in this folder yet."); return; }
+  const folders = view.folders || [];
+  const here = view.here || {files: 0, size: 0};
+  if (here.files) body.appendChild(folderRow({name: "(files directly here)", files: here.files, size: here.size}));
+  folders.slice(0, FOLDER_ROWS).forEach(row => body.appendChild(folderRow(row)));
+  if (folders.length > FOLDER_ROWS) note("Showing the " + FOLDER_ROWS.toLocaleString() + " largest of " + folders.length.toLocaleString() + " folders.");
+  if (!folders.length && !here.files) note("No files match these filters here.");
+}
+function folderRow(row) {
+  // The row without a path holds the files directly here: nothing to open, and a mark by folder would reach below.
+  const count = n => n ? Number(n).toLocaleString() : "";
+  const counts = row.counts || {};
+  const marks = row.owner_counts || {};
+  let name = row.name;
+  const actions = document.createElement("span");
+  if (row.path) {
+    name = document.createElement("button");
+    name.type = "button";
+    name.className = "link";
+    name.textContent = row.name;
+    name.title = "Open this folder";
+    name.addEventListener("click", () => setUnder(row.path));
+    [["Keep", "keep"], ["Not needed", "discard"], ["Clear", null]].forEach(([label, decision]) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = label;
+      btn.addEventListener("click", () => markFolder(row.path, decision, btn));
+      actions.appendChild(btn);
+    });
+  }
+  const marked = [marks.keep ? "keep " + count(marks.keep) : "", marks.discard ? "not needed " + count(marks.discard) : ""];
+  const tr = document.createElement("tr");
+  [name, count(row.files), formatSize(row.size), count(counts.KEEP), count(counts.REVIEW), count(counts.DELETE),
+    marked.filter(Boolean).join(" · "), actions].forEach(cell => tr.appendChild(folderCell(cell)));
+  return tr;
+}
+async function markFolder(folder, decision, button) {
+  // The files the row counts: the current filters below this folder, gathered across pages like "Select all filtered".
+  const label = decision === "keep" ? "keep" : decision === "discard" ? "not needed" : "";
+  button.disabled = true;
+  try {
+    const q = params();
+    q.set("under", folder);
+    q.set("paths_only", "1");
+    const response = await fetch("/api/files?" + q.toString());
+    const payload = await response.json();
+    const paths = (payload.files || []).map(file => file.path);
+    if (!paths.length) { setText("folder-note", "No listed files in " + folder + "."); return; }
+    const question = label
+      ? "Mark " + fileCount(paths.length) + " in " + folder + " as " + label + "? Any earlier mark is replaced."
+      : "Clear the marks on " + fileCount(paths.length) + " in " + folder + "?";
+    if (!window.confirm(question)) return;
+    const posted = await fetch("/api/decide", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({paths, decision})});
+    if (!posted.ok) { setText("folder-note", (await posted.text()) || "The marks were not saved."); return; }
+    const changed = fileCount((await posted.json()).changed);
+    setText("folder-note", (label ? "Marked " + changed + " as " + label : "Cleared the marks on " + changed) + " in " + folder + ".");
+    load(false);
+    loadExportSummary();
+  } catch (err) {
+    setText("folder-note", "The page could not reach the local server.");
+  } finally {
+    button.disabled = false;
+  }
+}
+document.getElementById("folders-toggle").addEventListener("click", () => showFolders(!foldersOpen));
+
+function scanSettings() {
+  const temperature = document.getElementById("scan-temperature").value;
+  const temperaturePass2 = document.getElementById("scan-temperature-pass2").value;
+  return {
+    source: document.getElementById("scan-source").value,
+    output: document.getElementById("scan-output").value,
+    sha256: document.getElementById("scan-sha256").value,
+    resume: document.getElementById("scan-resume").checked,
+    no_ai: document.getElementById("scan-no-ai").checked,
+    base_url: document.getElementById("scan-base-url").value,
+    model: document.getElementById("scan-model").value,
+    model_pass2: document.getElementById("scan-model-pass2").value,
+    api_key: document.getElementById("scan-api-key").value,
+    batch_size: Number(document.getElementById("scan-batch-size").value),
+    timeout: Number(document.getElementById("scan-timeout").value),
+    temperature: temperature === "" ? null : Number(temperature),
+    temperature_pass2: temperaturePass2 === "" ? null : Number(temperaturePass2),
+    parallel_requests: Number(document.getElementById("scan-parallel-requests").value || 1)
+  };
+}
+function applySettings(settings) {
+  // Sets only the keys present, so command-line values leave the other remembered fields alone.
+  if (!settings) return;
+  const fields = {source:"scan-source", sha256:"scan-sha256", base_url:"scan-base-url", model:"scan-model", model_pass2:"scan-model-pass2", batch_size:"scan-batch-size", timeout:"scan-timeout", temperature:"scan-temperature", temperature_pass2:"scan-temperature-pass2", parallel_requests:"scan-parallel-requests"};
+  Object.keys(fields).forEach(key => {
+    if (key in settings) document.getElementById(fields[key]).value = settings[key] == null ? "" : settings[key];
+  });
+  if ("resume" in settings) document.getElementById("scan-resume").checked = !!settings.resume;
+  if ("no_ai" in settings) document.getElementById("scan-no-ai").checked = !!settings.no_ai;
+}
+function setText(id, value) {
+  const el = document.getElementById(id);
+  const next = value == null ? "" : String(value);
+  if (el.textContent !== next) el.textContent = next;
+}
+function renderPhases(current) {
+  const host = document.getElementById("phases");
+  if (host.dataset.current === String(current || "")) return;
+  host.dataset.current = String(current || "");
+  host.innerHTML = "";
+  Object.keys(phaseNames).forEach(key => {
+    const span = document.createElement("span");
+    span.className = key === current ? "phase on" : "phase";
+    span.textContent = phaseNames[key];
+    host.appendChild(span);
+  });
+}
+function renderScanProgress(state, payload) {
+  const bar = document.getElementById("scan-bar");
+  const wrap = document.getElementById("scan-bar-wrap");
+  const active = state === "running" || state === "paused";
+  const total = Number(payload.phase_total || 0);
+  const done = Number(payload.phase_done || 0);
+  if (active && total > 0) {
+    const pct = Math.max(0, Math.min(100, Math.round((done / total) * 100)));
+    bar.classList.remove("busy");
+    bar.style.width = pct + "%";
+    wrap.setAttribute("aria-valuenow", String(pct));
+  } else if (active) {
+    bar.classList.add("busy");
+    bar.style.width = "";
+    wrap.removeAttribute("aria-valuenow");
+  } else if (state === "finished") {
+    bar.classList.remove("busy");
+    bar.style.width = "100%";
+    wrap.setAttribute("aria-valuenow", "100");
+  } else if (state === "idle" || state === "failed") {
+    bar.classList.remove("busy");
+    bar.style.width = "0";
+    wrap.removeAttribute("aria-valuenow");
+  } else {
+    bar.classList.remove("busy");
+    wrap.removeAttribute("aria-valuenow");
+  }
+}
+function syncLocked(active) {
+  document.getElementById("scan-start").disabled = active;
+  document.getElementById("scan-pause").disabled = document.getElementById("scan-state").textContent !== "running";
+  document.getElementById("scan-continue").disabled = document.getElementById("scan-state").textContent !== "paused";
+  document.getElementById("scan-stop").disabled = !active;
+  scanInputs.forEach(id => { document.getElementById(id).disabled = active; });
+  const aiOff = document.getElementById("scan-no-ai").checked;
+  ["scan-base-url","scan-model","scan-model-pass2","scan-api-key","scan-batch-size","scan-timeout","scan-temperature","scan-temperature-pass2","scan-parallel-requests","scan-load-models","scan-check"].forEach(id => {
+    document.getElementById(id).disabled = active || aiOff;
+  });
+  document.getElementById("ai-note").hidden = !aiOff;
+  document.querySelectorAll(".browse").forEach(btn => {
+    const target = document.getElementById(btn.dataset.target);
+    if (target) btn.disabled = target.disabled;
+  });
+}
+async function postScan(path, body) {
+  try {
+    const response = await fetch(path, {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body || {})});
+    let payload = {};
+    try { payload = await response.json(); } catch (err) { payload = {}; }
+    if (!response.ok) setText("scan-message", payload.error || "Request failed");
+    else {
+      setText("scan-message", "");
+      if (path.endsWith("/start")) document.getElementById("scan-api-key").value = "";
+    }
+  } catch (err) {
+    setText("scan-message", "The page could not reach the local server.");
+  }
+  await refreshScan();
+}
+let phaseSample = null;
+function etaClock(sec) {
+  const minutes = Math.floor(sec / 60);
+  return String(minutes).padStart(2, "0") + ":" + String(sec % 60).padStart(2, "0");
+}
+async function refreshScan() {
+  const response = await fetch("/api/scan");
+  const payload = await response.json();
+  const state = payload.state || "idle";
+  const pill = document.getElementById("scan-state");
+  if (pill.textContent !== state) pill.textContent = state;
+  pill.className = "pill " + state;
+  setText("scan-phase", phaseNames[payload.phase] || payload.phase || "—");
+  setText("scan-files", String(payload.files_processed ?? 0));
+  setText("scan-total", payload.files_total ? " / " + payload.files_total : "");
+  setText("scan-errors", String(payload.errors ?? 0));
+  renderScanProgress(state, payload);
+  setText("scan-current", payload.current_path ? ("Current file: " + payload.current_path) : "");
+  if (payload.error) setText("scan-message", payload.error);
+  const list = document.getElementById("scan-error-list");
+  const errKey = JSON.stringify(payload.error_samples || []);
+  if (list.dataset.key !== errKey) {
+    list.dataset.key = errKey;
+    list.innerHTML = "";
+    (payload.error_samples || []).forEach(item => {
+      const li = document.createElement("li");
+      li.textContent = (item.error || "") + " — " + (item.path || "");
+      list.appendChild(li);
+    });
+  }
+  renderPhases(payload.phase);
+  const now = Date.now();
+  if (state === "running" || state === "paused") { if (!runSince) runSince = now; }
+  else { runSince = 0; rateSample = null; phaseSample = null; }
+  let rate = 0;
+  if (state === "running") {
+    if (!rateSample) rateSample = {t: now, n: payload.files_processed || 0, rate: 0};
+    const dt = (now - rateSample.t) / 1000;
+    if (dt >= 2) {
+      rateSample.rate = Math.max(0, ((payload.files_processed || 0) - rateSample.n) / dt);
+      rateSample.t = now;
+      rateSample.n = payload.files_processed || 0;
+    }
+    rate = rateSample.rate;
+  }
+  // ETA: the phase's own count, sampled at least 10 s apart, so a phase change starts a new sample.
+  let eta = "";
+  const left = Number(payload.phase_total || 0) - Number(payload.phase_done || 0);
+  if (state === "running") {
+    if (!phaseSample || phaseSample.phase !== payload.phase) phaseSample = {phase: payload.phase, t: now, n: payload.phase_done || 0, rate: 0};
+    const pdt = (now - phaseSample.t) / 1000;
+    if (pdt >= 10) {
+      phaseSample.rate = Math.max(0, ((payload.phase_done || 0) - phaseSample.n) / pdt);
+      phaseSample.t = now;
+      phaseSample.n = payload.phase_done || 0;
+    }
+    if (phaseSample.rate > 0 && left > 0) eta = "ETA " + etaClock(Math.round(left / phaseSample.rate));
+  }
+  const elapsed = runSince ? Math.round((now - runSince) / 1000) : 0;
+  const pace = [];
+  if (state === "running" && rate > 0) pace.push(rate.toFixed(1) + " files/s");
+  if (eta) pace.push(eta);
+  if (elapsed) pace.push(formatElapsed(elapsed));
+  setText("scan-pace", pace.join(" · "));
+  const pctTotal = Number(payload.phase_total || 0);
+  const pctText = pctTotal > 0 ? Math.round(Math.min(1, Number(payload.phase_done || 0) / pctTotal) * 100) + "% " : "";
+  if (state === "running" || state === "paused") document.title = pctText + (phaseNames[payload.phase] || payload.phase || "Scan") + " — Partition Auditor";
+  else if (state === "finished") document.title = "Done — Partition Auditor";
+  else if (state === "stopped" || state === "failed") document.title = "Stopped — Partition Auditor";
+  else document.title = "Partition Auditor";
+  const active = state === "running" || state === "paused";
+  if (!scanFormReady) {
+    if (payload.output) document.getElementById("scan-output").value = payload.output;
+    if (payload.source) document.getElementById("scan-source").value = payload.source;
+    // A running scan shows its own settings; otherwise command-line values override the remembered ones.
+    applySettings(active ? payload.settings : payload.preset);
+    if (payload.preset_api_key) document.getElementById("scan-api-key").placeholder = "from the command line";
+    scanFormReady = true;
+    if (!tabChosen) showTab((state === "finished" || state === "stopped") ? "review" : "scan");
+  }
+  syncLocked(active);
+  document.getElementById("scan-done").hidden = !(state === "finished" || state === "stopped");
+  if ((scanSeen === "running" || scanSeen === "paused") && !active) { load(true); loadExportSummary(); }
+  scanSeen = state;
+}
+const modelCheckBody = () => {
+  const body = scanSettings();
+  return {base_url: body.base_url, model: body.model, model_pass2: body.model_pass2, api_key: body.api_key,
+    timeout: body.timeout, temperature: body.temperature, temperature_pass2: body.temperature_pass2};
+};
+async function modelRequest(path, button, working) {
+  button.disabled = true;
+  setText("model-check", working);
+  try {
+    const response = await fetch(path, {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(modelCheckBody())});
+    let payload = {};
+    try { payload = await response.json(); } catch (err) { payload = {}; }
+    return {ok: response.ok, payload};
+  } catch (err) {
+    return {ok: false, payload: {error: "The page could not reach the local server."}};
+  } finally {
+    button.disabled = document.getElementById("scan-start").disabled;
+  }
+}
+document.getElementById("scan-load-models").addEventListener("click", async ev => {
+  const result = await modelRequest("/api/models", ev.target, "Loading models...");
+  if (!result.ok) { setText("model-check", result.payload.error || "Could not load the models."); return; }
+  const list = document.getElementById("model-ids");
+  list.innerHTML = "";
+  (result.payload.models || []).forEach(id => {
+    const option = document.createElement("option");
+    option.value = id;
+    list.appendChild(option);
+  });
+  setText("model-check", (result.payload.models || []).length + " models loaded.");
+});
+document.getElementById("scan-check").addEventListener("click", async ev => {
+  const result = await modelRequest("/api/models/check", ev.target, "Checking...");
+  if (!result.ok) setText("model-check", result.payload.error || "The check failed.");
+  else setText("model-check", result.payload.ok ? "The models answered the test request." : (result.payload.error || "The check failed."));
+});
+document.getElementById("tab-scan").addEventListener("click", () => { tabChosen = true; showTab("scan"); });
+document.getElementById("tab-review").addEventListener("click", () => { tabChosen = true; showTab("review"); });
+document.getElementById("tab-help").addEventListener("click", () => { tabChosen = true; showTab("help"); });
+document.getElementById("goto-review").addEventListener("click", () => { tabChosen = true; showTab("review"); load(false); });
+document.getElementById("scan-start").addEventListener("click", () => {
+  document.getElementById("scan-start").disabled = true;
+  remember();
+  postScan("/api/scan/start", scanSettings());
+});
+document.getElementById("scan-pause").addEventListener("click", () => postScan("/api/scan/pause", {}));
+document.getElementById("scan-continue").addEventListener("click", () => postScan("/api/scan/continue", {}));
+document.getElementById("scan-stop").addEventListener("click", () => {
+  if (!window.confirm("Stop the scan? Files already saved stay consistent, and a later scan can resume.")) return;
+  postScan("/api/scan/stop", {});
+});
+document.getElementById("scan-no-ai").addEventListener("change", () => { syncLocked(document.getElementById("scan-start").disabled); remember(); });
+document.querySelectorAll(".browse").forEach(btn => {
+  btn.addEventListener("click", () => {
+    browseTarget = btn.dataset.target;
+    const current = document.getElementById(browseTarget).value.trim();
+    document.getElementById("browse-jump").value = current;
+    document.getElementById("browse").showModal();
+    loadBrowse(current);
+  });
+});
+async function loadBrowse(path) {
+  const q = new URLSearchParams();
+  if (path) q.set("path", path);
+  const response = await fetch("/api/browse?" + q.toString());
+  let payload = {};
+  try { payload = await response.json(); } catch (err) { payload = {}; }
+  const list = document.getElementById("browse-list");
+  list.innerHTML = "";
+  if (!response.ok) {
+    document.getElementById("browse-path").textContent = payload.error || "Cannot open that folder";
+    document.getElementById("browse-use").disabled = true;
+    return;
+  }
+  browsePath = payload.path || "";
+  browseParent = payload.parent;
+  document.getElementById("browse-path").textContent = browsePath || "This computer";
+  document.getElementById("browse-up").disabled = !browsePath;
+  document.getElementById("browse-use").disabled = !browsePath;
+  (payload.dirs || []).forEach(dir => {
+    const li = document.createElement("li");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = dir.name;
+    button.addEventListener("click", () => loadBrowse(dir.path));
+    li.appendChild(button);
+    list.appendChild(li);
+  });
+  if (!payload.dirs || !payload.dirs.length) {
+    const li = document.createElement("li");
+    li.textContent = payload.error || "No subfolders.";
+    list.appendChild(li);
+  }
+  if (payload.truncated) {
+    const li = document.createElement("li");
+    li.textContent = "Showing the first 400 folders.";
+    list.appendChild(li);
+  }
+}
+document.getElementById("browse-up").addEventListener("click", () => loadBrowse(browseParent || ""));
+document.getElementById("browse-drives").addEventListener("click", () => loadBrowse(""));
+document.getElementById("browse-use").addEventListener("click", () => {
+  if (browseTarget && browsePath) {
+    document.getElementById(browseTarget).value = browsePath;
+    remember();
+  }
+  document.getElementById("browse").close();
+});
+document.getElementById("browse-jump").addEventListener("keydown", ev => {
+  if (ev.key === "Enter") { ev.preventDefault(); loadBrowse(ev.target.value.trim()); }
+});
+let detailsPath = "";
+function detailsRows(pairs) {
+  const dl = document.createElement("dl");
+  pairs.forEach(([label, value]) => {
+    if (value === null || value === undefined || value === "") return;
+    const dt = document.createElement("dt");
+    dt.textContent = label;
+    const dd = document.createElement("dd");
+    dd.textContent = Array.isArray(value) ? value.join("; ") : typeof value === "object" ? JSON.stringify(value) : String(value);
+    dl.appendChild(dt);
+    dl.appendChild(dd);
+  });
+  return dl;
+}
+function detailsTime(seconds) {
+  return seconds == null ? "" : new Date(seconds * 1000).toLocaleString();
+}
+function detailsSection(parent, title, content) {
+  const head = document.createElement("h3");
+  head.textContent = title;
+  parent.appendChild(head);
+  parent.appendChild(content);
+}
+function fillDetails(data) {
+  const f = data.file;
+  const ev = f.evidence || {};
+  const body = document.getElementById("details-body");
+  body.innerHTML = "";
+  document.getElementById("details-title").textContent = f.name || f.path;
+  detailsSection(body, "Where", detailsRows([
+    ["Path", f.path], ["Size", f.size], ["Modified", detailsTime(f.mtime)], ["Created", detailsTime(f.ctime)],
+    ["Accessed", detailsTime(f.atime)], ["Owner", f.owner_name || f.owner_sid], ["Attributes", f.attributes],
+    ["Downloaded from", f.zone_host],
+  ]));
+  const what = document.createElement("div");
+  what.appendChild(detailsRows([
+    ["Content type", f.magic_type], ["Extension", f.ext], ["Extension mismatch", f.ext_mismatch ? "yes" : ""],
+    ["Extraction", f.extraction_status], ["Language", f.language], ["Summary", f.summary],
+  ]));
+  if (f.content_sample) {
+    const pre = document.createElement("pre");
+    pre.textContent = f.content_sample;
+    what.appendChild(pre);
+  }
+  detailsSection(body, "What", what);
+  detailsSection(body, "Why", detailsRows([
+    ["List", f.list_], ["Verdict", f.verdict], ["Category", f.category], ["Subcategory", f.subcategory],
+    ["Pool", f.pool], ["Confidence", f.confidence], ["Reasons", f.reasons],
+  ]));
+  const model = document.createElement("div");
+  const ai = f.ai || null;
+  const result = ai && ai.result ? ai.result : {};
+  model.appendChild(detailsRows([
+    ["Pass", ai && ai.pass], ["Model", ai && ai.model], ["Verdict", result.verdict],
+    ["Confidence", result.confidence], ["Category", result.category], ["Uncertainties", result.uncertainties],
+    ["Error", ai && ai.error], ["Overridden", ai && ai.overridden], ["Folder role", ev.folder_role],
+  ]));
+  detailsSection(body, "Model", model);
+  const copies = detailsRows([["Duplicate of", f.dup_of]].concat(
+    Object.keys(ev).filter(k => /^archive_(?!sizes|crcs)|kept|copy/i.test(k)).map(k => [k, typeof ev[k] === "object" ? JSON.stringify(ev[k]) : ev[k]])
+  ));
+  detailsSection(body, "Copies", copies);
+  const rest = Object.keys(ev).filter(k => !/^archive_|kept|copy|^folder_role$/i.test(k));
+  if (rest.length) {
+    const box = document.createElement("details");
+    const sum = document.createElement("summary");
+    sum.textContent = "Other evidence";
+    const pre = document.createElement("pre");
+    pre.textContent = JSON.stringify(Object.fromEntries(rest.map(k => [k, ev[k]])), null, 2);
+    box.appendChild(sum);
+    box.appendChild(pre);
+    body.appendChild(box);
+  }
+  const owner = document.getElementById("details-owner");
+  owner.innerHTML = "";
+  if (data.owner) {
+    owner.appendChild(detailsRows([["Decision", data.owner.decision], ["Note", data.owner.note]]));
+  } else {
+    owner.textContent = "No decision yet.";
+  }
+}
+async function openDetails(path) {
+  detailsPath = path;
+  const response = await fetch("/api/file?path=" + encodeURIComponent(path));
+  if (!response.ok) return;
+  fillDetails(await response.json());
+  fillOwnerActions(path);
+  const dialog = document.getElementById("details");
+  if (!dialog.open) dialog.showModal();
+}
+document.getElementById("details-copy").addEventListener("click", () => {
+  if (navigator.clipboard) navigator.clipboard.writeText(detailsPath);
+});
+function schedulePoll() {
+  const state = document.getElementById("scan-state").textContent;
+  const wait = (state === "running" || state === "paused") ? 500 : 2000;
+  setTimeout(async () => {
+    try { await refreshScan(); } catch (err) { setText("scan-message", "Lost contact with the local page."); }
+    schedulePoll();
+  }, wait);
+}
+restoreLocal();
+showTab("scan");
+syncLocked(false);
+load(true);
+refreshScan();
+schedulePoll();
