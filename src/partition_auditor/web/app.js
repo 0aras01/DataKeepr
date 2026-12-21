@@ -86,7 +86,8 @@ function remember() {
   data.exportFormat = document.getElementById("export-format").value;
   data.exportLevel = document.getElementById("export-level").value;
   data.exportVolume = document.getElementById("export-volume").value;
-  try { localStorage.setItem(STORE, JSON.stringify(data)); } catch (err) {}
+  // The same key also holds the theme and the panel states: merge, never replace.
+  try { localStorage.setItem(STORE, JSON.stringify(Object.assign(uiPrefs(), data))); } catch (err) {}
 }
 function restoreLocal() {
   let data = {};
@@ -264,8 +265,7 @@ function render() {
     const name = document.createElement("div");
     name.className = "name";
     name.textContent = file.name || file.rel_path || "";
-    name.classList.add("open-details");
-    name.addEventListener("click", () => openDetails(file.path));
+    tr.addEventListener("click", ev => { if (ev.target.tagName !== "INPUT") openDetails(file.path); });
     const where = document.createElement("div");
     where.className = "folder-name";
     where.textContent = folder;
@@ -785,7 +785,7 @@ function showFolderBar(payload) {
 function showFolders(open) {
   foldersOpen = open;
   document.getElementById("folders-view").hidden = !open;
-  document.querySelector("#panel-files .table-wrap").hidden = open;
+  document.getElementById("files-wrap").hidden = open;
   const toggle = document.getElementById("folders-toggle");
   toggle.textContent = open ? "Show files here" : "Folders";
   toggle.title = open ? "List the files below this folder" : "Show the size of each folder here";
@@ -1274,12 +1274,15 @@ function fillDetails(data) {
 }
 async function openDetails(path) {
   detailsPath = path;
-  const response = await fetch("/api/file?path=" + encodeURIComponent(path));
-  if (!response.ok) return;
-  fillDetails(await response.json());
+  let response;
+  try { response = await fetch("/api/file?path=" + encodeURIComponent(path)); } catch (err) { return; }
+  if (!response.ok || detailsPath !== path) return;
+  const data = await response.json();
+  if (detailsPath !== path) return;
+  fillDetails(data);
   fillOwnerActions(path);
-  const dialog = document.getElementById("details");
-  if (!dialog.open) dialog.showModal();
+  document.getElementById("details-empty").hidden = true;
+  document.getElementById("details-main").hidden = false;
 }
 document.getElementById("details-copy").addEventListener("click", () => {
   if (navigator.clipboard) navigator.clipboard.writeText(detailsPath);
@@ -1324,8 +1327,18 @@ document.getElementById("nav-toggle").addEventListener("click", () => {
   saveUiPref("navMin", min);
   applyNavMin(min);
 });
+function applyDetailsMin(min) {
+  document.getElementById("details").classList.toggle("min", min);
+  document.getElementById("details-toggle").textContent = min ? "«" : "»";
+}
+document.getElementById("details-toggle").addEventListener("click", () => {
+  const min = !document.getElementById("details").classList.contains("min");
+  saveUiPref("detailsMin", min);
+  applyDetailsMin(min);
+});
 applyTheme(THEMES.includes(uiPrefs().theme) ? uiPrefs().theme : "system");
 applyNavMin(uiPrefs().navMin === true);
+applyDetailsMin(uiPrefs().detailsMin === true);
 restoreLocal();
 showTab("scan");
 syncLocked(false);

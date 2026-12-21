@@ -177,6 +177,7 @@
       </table>
     </div>
   </div>
+  <div id="files-wrap">
   <div class="table-wrap">
     <table>
       <thead>
@@ -194,6 +195,21 @@
       </thead>
       <tbody id="rows"></tbody>
     </table>
+  </div>
+  <aside id="details" aria-label="File details">
+    <button type="button" id="details-toggle" title="Collapse or expand the details">»</button>
+    <div class="details-inner">
+      <p id="details-empty" class="empty">Click a file to see its details here.</p>
+      <div id="details-main" hidden>
+        <div id="details-title" class="name"></div>
+        <div id="details-body"></div>
+        <h3>Owner</h3>
+        <div id="details-owner"></div>
+        <div id="details-owner-actions"></div>
+        <div class="row"><button type="button" id="details-copy">Copy path</button></div>
+      </div>
+    </div>
+  </aside>
   </div>
 </section>
 <section id="panel-export" hidden>
@@ -285,17 +301,6 @@
   <form method="dialog">
     <img id="lightbox-img" alt="">
     <div class="row"><button value="close">Close</button></div>
-  </form>
-</dialog>
-<dialog id="details">
-  <div id="details-title" class="name"></div>
-  <div id="details-body"></div>
-  <h3>Owner</h3>
-  <div id="details-owner"></div>
-  <div id="details-owner-actions"></div>
-  <form method="dialog" class="row">
-    <button type="button" id="details-copy">Copy path</button>
-    <button value="close">Close</button>
   </form>
 </dialog>
 <!--APP_JS-->
