@@ -112,7 +112,7 @@ function restoreLocal() {
   if (typeof data.exportVolume === "string") document.getElementById("export-volume").value = data.exportVolume;
 }
 function showTab(name) {
-  ["scan", "review", "help"].forEach(id => {
+  ["scan", "files", "export", "help"].forEach(id => {
     document.getElementById("panel-" + id).hidden = name !== id;
     const tab = document.getElementById("tab-" + id);
     tab.classList.toggle("on", name === id);
@@ -785,7 +785,7 @@ function showFolderBar(payload) {
 function showFolders(open) {
   foldersOpen = open;
   document.getElementById("folders-view").hidden = !open;
-  document.querySelector("#panel-review .table-wrap").hidden = open;
+  document.querySelector("#panel-files .table-wrap").hidden = open;
   const toggle = document.getElementById("folders-toggle");
   toggle.textContent = open ? "Show files here" : "Folders";
   toggle.title = open ? "List the files below this folder" : "Show the size of each folder here";
@@ -1072,7 +1072,7 @@ async function refreshScan() {
     applySettings(active ? payload.settings : payload.preset);
     if (payload.preset_api_key) document.getElementById("scan-api-key").placeholder = "from the command line";
     scanFormReady = true;
-    if (!tabChosen) showTab((state === "finished" || state === "stopped") ? "review" : "scan");
+    if (!tabChosen) showTab((state === "finished" || state === "stopped") ? "files" : "scan");
   }
   syncLocked(active);
   document.getElementById("scan-done").hidden = !(state === "finished" || state === "stopped");
@@ -1116,9 +1116,10 @@ document.getElementById("scan-check").addEventListener("click", async ev => {
   else setText("model-check", result.payload.ok ? "The models answered the test request." : (result.payload.error || "The check failed."));
 });
 document.getElementById("tab-scan").addEventListener("click", () => { tabChosen = true; showTab("scan"); });
-document.getElementById("tab-review").addEventListener("click", () => { tabChosen = true; showTab("review"); });
+document.getElementById("tab-files").addEventListener("click", () => { tabChosen = true; showTab("files"); });
+document.getElementById("tab-export").addEventListener("click", () => { tabChosen = true; showTab("export"); });
 document.getElementById("tab-help").addEventListener("click", () => { tabChosen = true; showTab("help"); });
-document.getElementById("goto-review").addEventListener("click", () => { tabChosen = true; showTab("review"); load(false); });
+document.getElementById("goto-review").addEventListener("click", () => { tabChosen = true; showTab("files"); load(false); });
 document.getElementById("scan-start").addEventListener("click", () => {
   document.getElementById("scan-start").disabled = true;
   remember();

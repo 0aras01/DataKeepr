@@ -12,7 +12,7 @@ def test_the_page_is_one_document_made_from_the_three_files():
 
 def test_the_sidebar_holds_the_tabs_and_the_switches():
     nav = _PAGE[_PAGE.index('<nav id="sidebar"') : _PAGE.index("</nav>")]
-    for needle in ('id="tab-scan"', 'id="tab-review"', 'id="tab-help"', 'id="theme-toggle"', 'id="nav-toggle"'):
+    for needle in ('id="tab-scan"', 'id="tab-files"', 'id="tab-export"', 'id="tab-help"', 'id="theme-toggle"', 'id="nav-toggle"'):
         assert needle in nav, needle
 
 

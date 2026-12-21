@@ -10,7 +10,8 @@
 <nav id="sidebar" aria-label="Pages">
   <div class="brand">DataKeepr</div>
   <button type="button" id="tab-scan" class="tab on" aria-selected="true" title="Scan"><span class="ic">⟳</span><span class="lbl">Scan</span></button>
-  <button type="button" id="tab-review" class="tab" aria-selected="false" title="Review and export"><span class="ic">▤</span><span class="lbl">Review and export</span></button>
+  <button type="button" id="tab-files" class="tab" aria-selected="false" title="Review the files"><span class="ic">▤</span><span class="lbl">Files</span></button>
+  <button type="button" id="tab-export" class="tab" aria-selected="false" title="Export files to another disk"><span class="ic">⇪</span><span class="lbl">Export</span></button>
   <div class="grow"></div>
   <button type="button" id="tab-help" class="tab" aria-selected="false" title="How the scan, lists, review, and export work"><span class="ic">?</span><span class="lbl">Help</span></button>
   <button type="button" id="theme-toggle" title="Theme: system, light or dark"><span class="ic">◐</span><span class="lbl" id="theme-label">Theme: system</span></button>
@@ -87,7 +88,7 @@
     </details>
   </div>
 </section>
-<section id="panel-review" hidden>
+<section id="panel-files" hidden>
   <div class="card">
     <h2>Files worth keeping</h2>
     <p id="source" class="lede"></p>
@@ -158,7 +159,7 @@
       <button type="button" id="next">Next</button>
     </div>
     <p id="log" class="message" role="status"></p>
-    <p class="lede">Selection stays when you change page or filters. A folder checkbox selects that folder on every page. To save the selected files, choose “Selected files” under Export below the list.</p>
+    <p class="lede">Selection stays when you change page or filters. A folder checkbox selects that folder on every page. Export selected, in the bar below the list, opens the Export page with the selected files chosen.</p>
   </div>
   <div class="card" id="folders-card">
     <div class="folder-bar">
@@ -194,6 +195,8 @@
       <tbody id="rows"></tbody>
     </table>
   </div>
+</section>
+<section id="panel-export" hidden>
   <div class="card">
     <h2>Export</h2>
     <div class="fields">
