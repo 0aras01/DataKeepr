@@ -186,3 +186,5 @@ summary { cursor: pointer; color: var(--accent); }
 .table-wrap:focus-within #rows tr.act td:first-child { box-shadow: inset 4px 0 0 var(--accent), inset 0 2px 0 var(--accent), inset 0 -2px 0 var(--accent); }
 .action-bar button.link { background: transparent; border: 0; padding: 0; color: var(--accent); }
 .action-bar button.link:hover { text-decoration: underline; }
+label.inline { flex-direction: row; align-items: center; gap: 0.4rem; }
+label.inline select { width: auto; }

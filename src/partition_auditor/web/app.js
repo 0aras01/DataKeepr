@@ -1,4 +1,4 @@
-const PAGE = 80;
+let PAGE = 80;
 const STORE = "partition-auditor-ui";
 const phaseNames = {counting:"Counting", inventory:"Inventory", content:"Content", installation:"Installation", manual_review:"Manual review", classification:"Classification", decisions:"Decisions", reports:"Reports"};
 const listNames = {"1":"List 1 KEEP/REVIEW", near:"Near threshold", "2":"List 2", "3":"Register 3", all:"All files"};
@@ -42,6 +42,14 @@ function nextTheme(prefs) {
   return THEMES[(THEMES.indexOf(currentTheme(prefs)) + 1) % THEMES.length];
 }
 // </prefs-logic>
+// <list-logic> Pure functions, no DOM: tests/test_list_controls.py runs this block with node.
+const PAGE_SIZES = [25, 50, 80, 200, 500];
+const DEFAULT_PAGE = 80;
+function validPageSize(value) {
+  // Stored junk (a string, a number that is not offered, null) means the default.
+  return PAGE_SIZES.includes(value) ? value : DEFAULT_PAGE;
+}
+// </list-logic>
 // <selection-logic> Pure functions, no DOM: tests/test_selection.py runs this block with node.
 const MARK_KEYS = {k: "keep", n: "discard", u: null};
 function keyAction(key, mods) {
@@ -187,6 +195,8 @@ function restoreLocal() {
   if (data.exportFormat) document.getElementById("export-format").value = data.exportFormat;
   if (data.exportLevel) document.getElementById("export-level").value = data.exportLevel;
   if (typeof data.exportVolume === "string") document.getElementById("export-volume").value = data.exportVolume;
+  PAGE = validPageSize(data.pageSize);
+  document.getElementById("page-size").value = String(PAGE);
 }
 function showTab(name) {
   ["scan", "files", "export", "help"].forEach(id => {
@@ -648,6 +658,12 @@ document.getElementById("clear-filters").addEventListener("click", () => {
   document.getElementById(id).addEventListener("keydown", ev => {
     if (ev.key === "Enter") { ev.preventDefault(); document.getElementById("apply").click(); }
   });
+});
+document.getElementById("page-size").addEventListener("change", ev => {
+  PAGE = validPageSize(Number(ev.target.value));
+  ev.target.value = String(PAGE);
+  saveUiPref("pageSize", PAGE);
+  load(true);
 });
 document.getElementById("prev").addEventListener("click", () => { if (page > 0) { page -= 1; load(false); } });
 document.getElementById("next").addEventListener("click", () => { if ((page + 1) * PAGE < total) { page += 1; load(false); } });
