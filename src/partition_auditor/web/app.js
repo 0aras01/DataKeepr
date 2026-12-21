@@ -26,6 +26,22 @@ let browseTarget = null;
 let browsePath = "";
 let browseParent = null;
 
+// <prefs-logic> Pure functions, no DOM: tests/test_ui_prefs.py runs this block with node.
+const THEMES = ["system", "light", "dark"];
+function parsePrefs(raw) {
+  // Anything but a JSON object (null, an array, a string, broken text) means no settings.
+  try {
+    const data = JSON.parse(raw || "{}");
+    return data && typeof data === "object" && !Array.isArray(data) ? data : {};
+  } catch (err) { return {}; }
+}
+function currentTheme(prefs) {
+  return THEMES.includes(prefs.theme) ? prefs.theme : "system";
+}
+function nextTheme(prefs) {
+  return THEMES[(THEMES.indexOf(currentTheme(prefs)) + 1) % THEMES.length];
+}
+// </prefs-logic>
 // <selection-logic> Pure functions, no DOM: tests/test_selection.py runs this block with node.
 const MARK_KEYS = {k: "keep", n: "discard", u: null};
 function keyAction(key, mods) {
@@ -147,12 +163,11 @@ function remember() {
   data.exportFormat = document.getElementById("export-format").value;
   data.exportLevel = document.getElementById("export-level").value;
   data.exportVolume = document.getElementById("export-volume").value;
-  // The same key also holds the theme and the panel states: merge, never replace.
+  // The same key also holds the theme and the panel states (navMin, detailsMin, ...): merge, never replace.
   try { localStorage.setItem(STORE, JSON.stringify(Object.assign(uiPrefs(), data))); } catch (err) {}
 }
 function restoreLocal() {
-  let data = {};
-  try { data = JSON.parse(localStorage.getItem(STORE) || "{}"); } catch (err) { return; }
+  const data = uiPrefs();
   if (data.source) document.getElementById("scan-source").value = data.source;
   if (data.dest) document.getElementById("dest").value = data.dest;
   if (data.list) document.getElementById("list").value = data.list;
@@ -1441,12 +1456,10 @@ function schedulePoll() {
 }
 // Theme and sidebar state live under their own key; a value that is not one of the known ones means the default.
 const UI_KEY = "partition-auditor-ui";
-const THEMES = ["system", "light", "dark"];
 function uiPrefs() {
-  try {
-    const data = JSON.parse(localStorage.getItem(UI_KEY) || "{}");
-    return data && typeof data === "object" ? data : {};
-  } catch (err) { return {}; }
+  let raw = "";
+  try { raw = localStorage.getItem(UI_KEY); } catch (err) { raw = ""; }
+  return parsePrefs(raw);
 }
 function saveUiPref(key, value) {
   const data = uiPrefs();
@@ -1457,12 +1470,13 @@ function applyTheme(theme) {
   if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
   else delete document.documentElement.dataset.theme;
   setText("theme-label", "Theme: " + theme);
+  document.getElementById("theme-toggle").title = "Theme: " + theme + " (click to change)";
 }
 function applyNavMin(min) {
   document.body.classList.toggle("nav-min", min);
 }
 document.getElementById("theme-toggle").addEventListener("click", () => {
-  const next = THEMES[(THEMES.indexOf(uiPrefs().theme) + 1) % THEMES.length];
+  const next = nextTheme(uiPrefs());
   saveUiPref("theme", next);
   applyTheme(next);
 });
@@ -1480,7 +1494,7 @@ document.getElementById("details-toggle").addEventListener("click", () => {
   saveUiPref("detailsMin", min);
   applyDetailsMin(min);
 });
-applyTheme(THEMES.includes(uiPrefs().theme) ? uiPrefs().theme : "system");
+applyTheme(currentTheme(uiPrefs()));
 applyNavMin(uiPrefs().navMin === true);
 applyDetailsMin(uiPrefs().detailsMin === true);
 restoreLocal();

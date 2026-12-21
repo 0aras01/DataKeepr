@@ -8,7 +8,8 @@
   --accent: #2563eb;
   --danger: #b91c1c;
   --ok: #0a7d3c;
-  --warn: #b45309;
+  --warn: #92400e;
+  --on-accent: #fff;
   --soft: #eef0f2;
   --head: #f6f7f8;
   --sel: #eef4ff;
@@ -29,6 +30,7 @@
   --danger: #f28b8b;
   --ok: #5fd08a;
   --warn: #f0b35a;
+  --on-accent: #0b1220;
   --soft: #23272d;
   --head: #171a1e;
   --sel: #1f2b45;
@@ -50,6 +52,7 @@
     --danger: #f28b8b;
     --ok: #5fd08a;
     --warn: #f0b35a;
+  --on-accent: #0b1220;
     --soft: #23272d;
     --head: #171a1e;
     --sel: #1f2b45;
@@ -62,7 +65,7 @@
 }
 * { box-sizing: border-box; }
 body { margin: 0; display: flex; min-height: 100vh; color: var(--text); background: var(--bg); font: 13px/1.45 system-ui, "Segoe UI", sans-serif; }
-#sidebar { position: sticky; top: 0; align-self: flex-start; height: 100vh; width: 11rem; flex: none; display: flex; flex-direction: column; gap: 2px; padding: 0.75rem 0.5rem; background: var(--card); border-right: 1px solid var(--line); overflow: hidden; white-space: nowrap; transition: width 0.15s; }
+#sidebar { position: sticky; top: 0; align-self: flex-start; height: 100vh; width: 11rem; flex: none; display: flex; flex-direction: column; gap: 2px; padding: 0.75rem 0.5rem; background: var(--card); border-right: 1px solid var(--line); overflow-x: hidden; overflow-y: auto; white-space: nowrap; transition: width 0.15s; }
 #sidebar .brand { font-weight: 650; padding: 0.25rem 0.6rem 0.9rem; }
 #sidebar button { display: flex; align-items: center; gap: 0.55rem; width: 100%; text-align: left; background: transparent; border-color: transparent; color: var(--muted); padding: 0.45rem 0.6rem; }
 #sidebar button:hover:not(:disabled) { background: var(--soft); border-color: transparent; }
@@ -104,7 +107,7 @@ button { border: 1px solid var(--line); background: var(--card); border-radius: 
 button:hover:not(:disabled) { border-color: var(--muted); }
 button:disabled { opacity: 0.45; cursor: default; }
 button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
 .danger { color: var(--danger); border-color: var(--danger); }
 .row { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: end; margin-top: 0.6rem; }
 .with-btn, .with-unit { display: flex; gap: 0.35rem; }
