@@ -162,7 +162,6 @@ summary { cursor: pointer; color: var(--accent); }
 #details pre { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--head); border-radius: 6px; padding: 0.6rem; max-height: 14rem; overflow: auto; }
 #details .name-link { cursor: pointer; }
 #rows tr[data-path] { cursor: pointer; }
-#rows tr[data-path]:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
 .folder-bar { display: flex; flex-wrap: wrap; gap: 0.6rem; align-items: center; }
 #folders-card button.link { background: transparent; border: 0; padding: 0; color: var(--accent); }
 #folders-card button.link:hover { text-decoration: underline; }
@@ -176,3 +175,11 @@ summary { cursor: pointer; color: var(--accent); }
 #rows td.summary-cell { max-width: 18rem; }
 #rows td.num, th.num { text-align: right; }
 #rows .badge { padding-top: 0; padding-bottom: 0; }
+#rows tr.sel td { background: var(--sel); }
+#rows tr.act td { box-shadow: inset 0 1px 0 var(--accent), inset 0 -1px 0 var(--accent); }
+#rows tr.act td:first-child { box-shadow: inset 3px 0 0 var(--accent), inset 0 1px 0 var(--accent), inset 0 -1px 0 var(--accent); }
+.table-wrap:focus { outline: none; }
+.table-wrap:focus-within #rows tr.act td { box-shadow: inset 0 2px 0 var(--accent), inset 0 -2px 0 var(--accent); }
+.table-wrap:focus-within #rows tr.act td:first-child { box-shadow: inset 4px 0 0 var(--accent), inset 0 2px 0 var(--accent), inset 0 -2px 0 var(--accent); }
+.action-bar button.link { background: transparent; border: 0; padding: 0; color: var(--accent); }
+.action-bar button.link:hover { text-decoration: underline; }

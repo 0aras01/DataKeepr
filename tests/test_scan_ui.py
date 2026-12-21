@@ -201,7 +201,7 @@ def test_scan_page_stays_on_localhost_and_keeps_the_copy_controls(tmp_path: Path
         assert "scan-continue" in page
         assert "scan-stop" in page
         assert 'id="export-start"' in page
-        assert 'querySelectorAll(".file, .folder")' in page
+        assert "function paintRows()" in page
         assert 'querySelectorAll("input[type=checkbox]")' not in page
         code, payload = _request(server, "GET", "/api/scan")
         assert code == 200
@@ -698,7 +698,7 @@ def test_page_offers_folder_browse_and_file_paging(tmp_path: Path):
         assert "temperature_pass2:" in page
         assert 'id="scan-parallel-requests"' in page
         assert "parallel_requests:" in page
-        assert 'querySelectorAll(".file, .folder")' in page
+        assert "function paintRows()" in page
         assert 'querySelectorAll("input[type=checkbox]")' not in page
 
 

@@ -12,6 +12,9 @@ let loadGen = 0;
 let emptyMessage = "No files match these filters.";
 let groupFilter = "";
 const selected = new Map();
+let activePath = "";
+let anchorPath = "";
+let detailsTimer = 0;
 const fullFolders = new Set();
 const folderGen = new Map();
 let scanFormReady = false;
@@ -23,6 +26,64 @@ let browseTarget = null;
 let browsePath = "";
 let browseParent = null;
 
+// <selection-logic> Pure functions, no DOM: tests/test_selection.py runs this block with node.
+const MARK_KEYS = {k: "keep", n: "discard", u: null};
+function keyAction(key, mods) {
+  if (mods.meta || mods.alt) return null;
+  if (mods.ctrl) return (key === "a" || key === "A") && !mods.shift ? "selectAll" : null;
+  if (key === "ArrowDown") return mods.shift ? "extendDown" : "down";
+  if (key === "ArrowUp") return mods.shift ? "extendUp" : "up";
+  if (key === "j") return "down";
+  if (key === " ") return "toggle";
+  if (key === "Enter") return "open";
+  if (Object.prototype.hasOwnProperty.call(MARK_KEYS, key)) return "mark";
+  return null;
+}
+function stepIndex(index, delta, count) {
+  if (count <= 0) return -1;
+  if (index < 0) return 0;
+  return Math.max(0, Math.min(count - 1, index + delta));
+}
+function rangePaths(paths, from, to) {
+  const b = paths.indexOf(to);
+  if (b < 0) return [];
+  const a = paths.indexOf(from);
+  if (a < 0) return [paths[b]];
+  return paths.slice(Math.min(a, b), Math.max(a, b) + 1);
+}
+function rangeSelection(selectedKeys, pagePaths, anchor, to) {
+  // The rows of this page become the range from the anchor to the target; other pages are left alone.
+  const out = new Set(selectedKeys);
+  pagePaths.forEach(path => out.delete(path));
+  rangePaths(pagePaths, anchor, to).forEach(path => out.add(path));
+  return out;
+}
+function toggled(selectedKeys, path) {
+  const out = new Set(selectedKeys);
+  if (out.has(path)) out.delete(path); else out.add(path);
+  return out;
+}
+function pageToggle(selectedKeys, pagePaths, on) {
+  const out = new Set(selectedKeys);
+  pagePaths.forEach(path => { if (on) out.add(path); else out.delete(path); });
+  return out;
+}
+function pageSelectionState(selectedKeys, pagePaths) {
+  const have = new Set(selectedKeys);
+  const n = pagePaths.filter(path => have.has(path)).length;
+  if (!n) return "none";
+  return n === pagePaths.length ? "all" : "some";
+}
+function markTargets(selectedKeys, activeRow) {
+  // The selection when there is one, else the active row.
+  const picked = Array.from(selectedKeys);
+  if (picked.length) return picked;
+  return activeRow ? [activeRow] : [];
+}
+function offerSelectFiltered(state, total, selectedCount) {
+  return state === "all" && total > selectedCount;
+}
+// </selection-logic>
 function folderOf(file) {
   const rel = String(file.rel_path || file.name || "");
   let slash = rel.lastIndexOf("/");
@@ -182,10 +243,96 @@ function updateCount() {
   document.getElementById("count").textContent = selected.size + " selected · " + formatSize(bytes) + " · " + shown;
   const pages = Math.max(1, Math.ceil(total / PAGE));
   document.getElementById("page-label").textContent = total ? ("Page " + (page + 1) + " of " + pages) : "";
-  ["mark-keep", "mark-discard", "mark-clear", "export-selected"].forEach(id => { document.getElementById(id).disabled = !selected.size; });
+  const canMark = selected.size > 0 || currentActive() !== "";
+  ["mark-keep", "mark-discard", "mark-clear"].forEach(id => { document.getElementById(id).disabled = !canMark; });
+  document.getElementById("export-selected").disabled = !selected.size;
+  document.getElementById("select-filtered").hidden = !offerSelectFiltered(pageSelectionState(Array.from(selected.keys()), pagePaths()), total, selected.size);
+  setText("select-filtered-n", total.toLocaleString());
   document.getElementById("prev").disabled = page <= 0;
   document.getElementById("next").disabled = !total || (page + 1) * PAGE >= total;
   exportReady();
+}
+function pagePaths() {
+  return files.map(file => file.path);
+}
+function currentActive() {
+  return files.some(file => file.path === activePath) ? activePath : "";
+}
+function focusTable() {
+  document.getElementById("table-wrap").focus({preventScroll: true});
+}
+function flashNote(text) {
+  setText("flash", text);
+  clearTimeout(flashNote.timer);
+  flashNote.timer = setTimeout(() => setText("flash", ""), 3000);
+}
+function paintRows() {
+  document.querySelectorAll("#rows tr[data-path]").forEach(tr => {
+    const on = selected.has(tr.dataset.path);
+    tr.classList.toggle("sel", on);
+    tr.classList.toggle("act", tr.dataset.path === activePath);
+    const box = tr.querySelector("input.file");
+    if (box) box.checked = on;
+  });
+  document.querySelectorAll("#rows input.folder").forEach(box => {
+    const folder = box.dataset.folder;
+    const here = files.filter(file => folderOf(file) === folder);
+    const n = here.filter(file => selected.has(file.path)).length;
+    if (fullFolders.has(folder) && n < here.length) fullFolders.delete(folder);
+    box.checked = fullFolders.has(folder) || (here.length > 0 && n === here.length);
+    box.indeterminate = !box.checked && n > 0;
+  });
+  const state = pageSelectionState(Array.from(selected.keys()), pagePaths());
+  const head = document.getElementById("page-all");
+  head.checked = state === "all";
+  head.indeterminate = state === "some";
+  updateCount();
+}
+function applySelection(next) {
+  Array.from(selected.keys()).forEach(path => { if (!next.has(path)) selected.delete(path); });
+  files.forEach(file => { if (next.has(file.path) && !selected.has(file.path)) selected.set(file.path, Number(file.size) || 0); });
+  paintRows();
+}
+function setActive(path, delay) {
+  activePath = path;
+  paintRows();
+  const row = Array.from(document.querySelectorAll("#rows tr[data-path]")).find(tr => tr.dataset.path === path);
+  if (row) row.scrollIntoView({block: "nearest"});
+  clearTimeout(detailsTimer);
+  detailsTimer = setTimeout(() => openDetails(path), delay);
+}
+function clickRow(path, ev) {
+  // A plain click moves the active row only; Ctrl toggles the row, Shift selects the range from the anchor.
+  if (ev.shiftKey) {
+    applySelection(rangeSelection(selected.keys(), pagePaths(), anchorPath || path, path));
+    if (!anchorPath) anchorPath = path;
+  } else {
+    if (ev.ctrlKey || ev.metaKey) applySelection(toggled(selected.keys(), path));
+    anchorPath = path;
+  }
+  setActive(path, 0);
+  focusTable();
+}
+function clickBox(path, on, shift) {
+  if (shift) applySelection(rangeSelection(selected.keys(), pagePaths(), anchorPath || path, path));
+  else applySelection(pageToggle(selected.keys(), [path], on));
+  if (!shift || !anchorPath) anchorPath = path;
+  setActive(path, 0);
+  focusTable();
+}
+function moveActive(delta, extend) {
+  const paths = pagePaths();
+  const from = paths.indexOf(activePath);
+  const index = stepIndex(from, delta, paths.length);
+  if (index < 0) return;
+  const path = paths[index];
+  if (extend) {
+    if (paths.indexOf(anchorPath) < 0) anchorPath = from >= 0 ? activePath : path;
+    applySelection(rangeSelection(selected.keys(), paths, anchorPath, path));
+  } else {
+    anchorPath = path;
+  }
+  setActive(path, 120);
 }
 function render() {
   const body = document.getElementById("rows");
@@ -198,7 +345,7 @@ function render() {
     td.textContent = emptyMessage;
     tr.appendChild(td);
     body.appendChild(tr);
-    updateCount();
+    paintRows();
     return;
   }
   let lastFolder = null;
@@ -228,7 +375,6 @@ function render() {
       body.appendChild(head);
     }
     const tr = document.createElement("tr");
-    tr.tabIndex = 0;
     tr.dataset.path = file.path;
     const pick = document.createElement("td");
     const fileBox = document.createElement("input");
@@ -237,17 +383,9 @@ function render() {
     fileBox.dataset.path = file.path;
     fileBox.dataset.folder = folder;
     fileBox.checked = selected.has(file.path);
-    fileBox.addEventListener("change", () => {
-      if (fileBox.checked) selected.set(file.path, Number(file.size) || 0);
-      else { selected.delete(file.path); fullFolders.delete(folder); }
-      updateCount();
-      document.querySelectorAll(".folder").forEach(headBox => {
-        if (headBox.dataset.folder !== folder) return;
-        const mates = Array.from(document.querySelectorAll(".file")).filter(item => item.dataset.folder === folder);
-        const n = mates.filter(item => item.checked).length;
-        headBox.checked = mates.length > 0 && n === mates.length;
-        headBox.indeterminate = n > 0 && n < mates.length;
-      });
+    fileBox.addEventListener("click", ev => {
+      ev.stopPropagation();
+      clickBox(file.path, fileBox.checked, ev.shiftKey);
     });
     pick.appendChild(fileBox);
     const preview = document.createElement("td");
@@ -266,7 +404,7 @@ function render() {
     const name = document.createElement("span");
     name.className = "name";
     name.textContent = file.name || file.rel_path || "";
-    tr.addEventListener("click", ev => { if (ev.target.tagName !== "INPUT") openDetails(file.path); });
+    tr.addEventListener("click", ev => { if (ev.target.tagName !== "INPUT") clickRow(file.path, ev); });
     const where = document.createElement("span");
     where.className = "folder-name";
     where.textContent = folder;
@@ -312,7 +450,7 @@ function render() {
     [pick, preview, pathCell, verdict, ownerCell, category, pool, size, summary].forEach(cell => tr.appendChild(cell));
     body.appendChild(tr);
   });
-  updateCount();
+  paintRows();
 }
 const OWNER_WORDS = {keep: "keep", discard: "not needed"};
 function ownerText(file) {
@@ -362,16 +500,15 @@ async function markPaths(paths, decision) {
     return false;
   }
   document.getElementById("log").textContent = "";
+  const word = decision === "keep" ? "marked keep" : decision === "discard" ? "marked not needed" : "mark cleared";
+  flashNote(fileCount(paths.length) + " " + word);
   await load(false);
   loadExportSummary();
+  if (activePath) openDetails(activePath);
   return true;
 }
-function focusRow(path) {
-  const row = Array.from(document.querySelectorAll("#rows tr[data-path]")).find(item => item.dataset.path === path);
-  if (row) row.focus();
-}
 function markSelected(decision) {
-  return markPaths(Array.from(selected.keys()), decision);
+  return markPaths(markTargets(selected.keys(), currentActive()), decision);
 }
 function fillOwnerActions(path) {
   const host = document.getElementById("details-owner-actions");
@@ -397,30 +534,28 @@ document.getElementById("mark-keep").addEventListener("click", () => markSelecte
 document.getElementById("mark-discard").addEventListener("click", () => markSelected("discard"));
 document.getElementById("mark-clear").addEventListener("click", () => markSelected(null));
 document.addEventListener("keydown", async ev => {
-  if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
-  const row = ev.target && ev.target.closest ? ev.target.closest("#rows tr[data-path]") : null;
-  if (!row) return;
-  const tag = ev.target.tagName;
+  if (document.getElementById("panel-files").hidden || document.querySelector("dialog[open]")) return;
+  const tag = ev.target && ev.target.tagName;
   if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA" || tag === "BUTTON") return;
-  const path = row.dataset.path;
-  const marks = {k: "keep", n: "discard", u: null};
-  if (Object.prototype.hasOwnProperty.call(marks, ev.key)) {
-    ev.preventDefault();
-    if (await markPaths([path], marks[ev.key])) focusRow(path);
-  } else if (ev.key === "j" || ev.key === "ArrowDown" || ev.key === "ArrowUp") {
-    ev.preventDefault();
-    const rows = Array.from(document.querySelectorAll("#rows tr[data-path]"));
-    const next = rows[rows.indexOf(row) + (ev.key === "ArrowUp" ? -1 : 1)];
-    if (next) next.focus();
-  } else if (ev.key === " ") {
-    ev.preventDefault();
-    const box = row.querySelector("input.file");
-    if (box) box.click();
-  } else if (ev.key === "Enter") {
-    ev.preventDefault();
-    openDetails(path);
-  }
+  const action = keyAction(ev.key, {ctrl: ev.ctrlKey, shift: ev.shiftKey, alt: ev.altKey, meta: ev.metaKey});
+  if (!action) return;
+  ev.preventDefault();
+  const active = currentActive();
+  if (action === "down" || action === "up") moveActive(action === "down" ? 1 : -1, false);
+  else if (action === "extendDown" || action === "extendUp") moveActive(action === "extendDown" ? 1 : -1, true);
+  else if (action === "selectAll") applySelection(pageToggle(selected.keys(), pagePaths(), true));
+  else if (action === "toggle" && active) { applySelection(toggled(selected.keys(), active)); anchorPath = active; }
+  else if (action === "open" && active) {
+    if (document.getElementById("details").classList.contains("min")) { saveUiPref("detailsMin", false); applyDetailsMin(false); }
+    openDetails(active);
+  } else if (action === "mark") markSelected(MARK_KEYS[ev.key]);
 });
+document.getElementById("page-all").addEventListener("change", ev => {
+  applySelection(pageToggle(selected.keys(), pagePaths(), ev.target.checked));
+  focusTable();
+});
+document.getElementById("select-filtered").addEventListener("click", () => document.getElementById("all").click());
+document.getElementById("table-wrap").tabIndex = 0;
 async function setFolderSelected(folder, on) {
   const gen = (folderGen.get(folder) || 0) + 1;
   folderGen.set(folder, gen);
@@ -522,16 +657,15 @@ document.getElementById("all").addEventListener("click", async () => {
       return;
     }
     (payload.files || []).forEach(file => selected.set(file.path, Number(file.size) || 0));
-    render();
+    paintRows();
   } finally {
     button.disabled = false;
   }
 });
 document.getElementById("none").addEventListener("click", () => {
-  document.querySelectorAll(".file, .folder").forEach(box => { box.checked = false; box.indeterminate = false; });
   selected.clear();
   fullFolders.clear();
-  updateCount();
+  paintRows();
 });
 // The export card. Nothing is chosen for the owner: no option is checked when the page opens,
 // and the choice is never remembered.
