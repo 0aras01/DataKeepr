@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Partition Auditor</title>
+<!--APP_CSS-->
+</head>
+<body>
+<nav id="sidebar" aria-label="Pages">
+  <div class="brand">DataKeepr</div>
+  <button type="button" id="tab-scan" class="tab on" aria-selected="true" title="Scan"><span class="ic">⟳</span><span class="lbl">Scan</span></button>
+  <button type="button" id="tab-files" class="tab" aria-selected="false" title="Review the files"><span class="ic">▤</span><span class="lbl">Files</span></button>
+  <button type="button" id="tab-export" class="tab" aria-selected="false" title="Export files to another disk"><span class="ic">⇪</span><span class="lbl">Export</span></button>
+  <div class="grow"></div>
+  <button type="button" id="tab-help" class="tab" aria-selected="false" title="How the scan, lists, review, and export work"><span class="ic">?</span><span class="lbl">Help</span></button>
+  <button type="button" id="theme-toggle" title="Theme: system, light or dark"><span class="ic">◐</span><span class="lbl" id="theme-label">Theme: system</span></button>
+  <button type="button" id="nav-toggle" title="Collapse or expand this bar"><span class="ic">☰</span><span class="lbl">Collapse</span></button>
+</nav>
+<div class="shell">
+<header>
+  <h1>Partition Auditor</h1>
+  <p class="lede">Reads the scanned disk only. Nothing there is deleted, moved, or renamed.</p>
+  <div class="status" aria-live="polite">
+    <strong id="scan-state" class="pill idle">idle</strong>
+    <span>Phase <strong id="scan-phase">—</strong></span>
+    <span>Files <strong id="scan-files">0</strong><span id="scan-total"></span></span>
+    <span>Errors <strong id="scan-errors">0</strong></span>
+    <span id="scan-pace"></span>
+  </div>
+  <div class="bar-wrap" role="progressbar" aria-label="Scan progress" aria-valuemin="0" aria-valuemax="100" id="scan-bar-wrap"><div id="scan-bar" class="bar"></div></div>
+  <p id="scan-current" class="pathline"></p>
+  <p id="scan-message" class="message"></p>
+</header>
+<main>
+<section id="panel-scan">
+  <div class="card">
+    <h2>Scan</h2>
+    <div class="fields">
+      <label>Source
+        <span class="with-btn"><input id="scan-source" spellcheck="false" placeholder="D:/"><button type="button" class="browse" data-target="scan-source">Browse</button></span>
+      </label>
+      <label>Output
+        <span class="with-btn"><input id="scan-output" spellcheck="false" placeholder="E:/audit"><button type="button" class="browse" data-target="scan-output">Browse</button></span>
+      </label>
+      <label>SHA-256
+        <select id="scan-sha256"><option value="lists" selected>lists</option><option value="all">all</option></select>
+      </label>
+      <label><span>Resume</span><input id="scan-resume" type="checkbox" checked></label>
+    </div>
+    <div class="row">
+      <button id="scan-start" class="primary" type="button" title="Start a scan. The scanned disk is only read.">Start</button>
+      <button id="scan-pause" type="button" disabled title="Hold after the current file is saved.">Pause</button>
+      <button id="scan-continue" type="button" disabled title="Continue from the next file.">Continue</button>
+      <button id="scan-stop" class="danger" type="button" disabled title="End the scan. A later scan can resume.">Stop</button>
+      <span id="scan-done" hidden><button type="button" id="goto-review">Review files</button></span>
+    </div>
+    <details>
+      <summary>Model and extra settings</summary>
+      <div class="fields">
+        <label><span>Disable AI</span><input id="scan-no-ai" type="checkbox"></label>
+        <label>Base URL <input id="scan-base-url" value="http://127.0.0.1:8888/v1" spellcheck="false"></label>
+        <label>Model <input id="scan-model" list="model-ids" placeholder="qwen3-4b" spellcheck="false"></label>
+        <label>Pass 2 <input id="scan-model-pass2" list="model-ids" placeholder="qwen3-8b" spellcheck="false"></label>
+        <label>API key <input id="scan-api-key" type="password" autocomplete="off"></label>
+        <label>Batch <input id="scan-batch-size" type="number" min="1" max="50" value="10"></label>
+        <label>Timeout <input id="scan-timeout" type="number" min="1" step="any" value="60"></label>
+        <label>Temperature <input id="scan-temperature" type="number" min="0" max="2" step="any" placeholder="0"></label>
+        <label title="Pass 2 and the folder pass. Empty = Temperature.">Pass 2 temperature <input id="scan-temperature-pass2" type="number" min="0" max="2" step="any" placeholder="same"></label>
+        <label title="Model requests sent at once. 1 = one after another. A remote gateway may take 4.">Parallel requests <input id="scan-parallel-requests" type="number" min="1" max="8" value="1"></label>
+      </div>
+      <datalist id="model-ids"></datalist>
+      <div class="row">
+        <button id="scan-load-models" type="button" title="Ask the endpoint which models it serves.">Load models</button>
+        <button id="scan-check" type="button" title="Send the short test request the scan sends at its start. No file data is sent.">Check</button>
+      </div>
+      <p id="model-check" class="message" role="status"></p>
+      <p id="ai-note" class="lede" hidden>AI is off. The model settings are ignored.</p>
+    </details>
+  </div>
+  <div class="card">
+    <h2>Progress</h2>
+    <div id="phases" class="phases"></div>
+    <ul id="scan-error-list"></ul>
+    <details>
+      <summary>What the controls do</summary>
+      <p>Same settings as <code>partition-auditor scan</code>. Pause waits until the current file is saved, then holds the scan. Stop ends it the way Ctrl+C does: what was already written stays consistent, and a later scan can resume. The database and reports go under the output directory.</p>
+    </details>
+  </div>
+</section>
+<section id="panel-files" hidden>
+  <div class="card">
+    <h2>Files worth keeping</h2>
+    <p id="source" class="lede"></p>
+    <div class="fields">
+      <label>List
+        <select id="list">
+          <option value="1" selected>List 1 KEEP/REVIEW</option>
+          <option value="near">Near threshold</option>
+          <option value="2">List 2</option>
+          <option value="3">Register 3</option>
+          <option value="all">All files</option>
+        </select>
+      </label>
+      <label>Verdict
+        <select id="verdict">
+          <option value="">Any</option>
+          <option value="KEEP">KEEP</option>
+          <option value="REVIEW">REVIEW</option>
+          <option value="DELETE">DELETE</option>
+        </select>
+      </label>
+      <label>Owner
+        <select id="owner">
+          <option value="">Any</option>
+          <option value="keep">Marked keep</option>
+          <option value="discard">Marked not needed</option>
+          <option value="none">Not marked</option>
+        </select>
+      </label>
+      <label>Category <input id="category"></label>
+      <label>Pool
+        <select id="pool">
+          <option value="">Any</option>
+          <option value="A">A</option>
+          <option value="B">B</option>
+          <option value="C">C</option>
+        </select>
+      </label>
+      <label>Path contains <input id="path" spellcheck="false"></label>
+      <label>Extension
+        <select id="ext"><option value="">Any</option></select>
+      </label>
+      <label>Min size
+        <span class="with-unit"><input id="min" type="number" min="0" placeholder="0"><select id="min-unit"><option value="1">B</option><option value="1024">KB</option><option value="1048576" selected>MB</option><option value="1073741824">GB</option></select></span>
+      </label>
+      <label>Max size
+        <span class="with-unit"><input id="max" type="number" min="0" placeholder="any"><select id="max-unit"><option value="1">B</option><option value="1024">KB</option><option value="1048576" selected>MB</option><option value="1073741824">GB</option></select></span>
+      </label>
+      <label>Search <input id="q" placeholder="name, path, or text"></label>
+    </div>
+    <div class="row">
+      <button id="apply" type="button">Apply</button>
+      <button id="clear-filters" type="button">Clear filters</button>
+      <button id="refresh" type="button">Refresh</button>
+      <button id="rebuild-reports" type="button">Rebuild reports</button>
+      <span id="reports-status"></span>
+    </div>
+    <div class="counts">
+      <label class="chip group toggle"><input type="checkbox" id="hide-reviewed" checked> Hide reviewed</label>
+      <button type="button" id="show-hidden" class="link" hidden></button>
+    </div>
+    <div id="owner-counts" class="counts"></div>
+    <div id="verdict-counts" class="counts"></div>
+    <div id="group-counts" class="counts" title="Why these REVIEW files need a person"></div>
+    <div class="row">
+      <button id="all" type="button">Select all filtered</button>
+      <button id="none" type="button">Clear selection</button>
+      <button type="button" id="prev">Previous</button>
+      <span id="page-label"></span>
+      <button type="button" id="next">Next</button>
+      <label class="inline">Items on page
+        <select id="page-size"><option value="25">25</option><option value="50">50</option><option value="80" selected>80</option><option value="200">200</option><option value="500">500</option></select>
+      </label>
+    </div>
+    <p id="log" class="message" role="status"></p>
+    <p class="lede">Selection stays when you change page or filters. A folder checkbox selects that folder on every page. Export selected, in the bar below the list, opens the Export page with the selected files chosen.</p>
+  </div>
+  <div class="card" id="folders-card">
+    <div class="folder-bar">
+      <button type="button" id="folders-toggle" title="Show the size of each folder here">Folders</button>
+      <span id="under-crumbs" title="The list shows the files below this folder"></span>
+      <span id="under-total" class="lede"></span>
+    </div>
+    <p id="folder-note" class="message" role="status"></p>
+    <div id="folders-view" hidden>
+      <table>
+        <thead>
+          <tr><th>Folder</th><th>Files</th><th>Size</th><th>KEEP</th><th>REVIEW</th><th>DELETE</th><th>Marks</th><th>Mark the listed files</th></tr>
+        </thead>
+        <tbody id="folder-rows"></tbody>
+      </table>
+    </div>
+  </div>
+  <div id="files-wrap">
+  <div class="table-wrap" id="table-wrap">
+    <table id="files-table">
+      <colgroup id="cols"></colgroup>
+      <thead>
+        <tr>
+          <th><input type="checkbox" id="page-all" title="Select or clear every file on this page"></th>
+          <th>Preview</th>
+          <th><button type="button" data-sort="rel_path">File</button></th>
+          <th><button type="button" data-sort="verdict">Verdict</button></th>
+          <th>Owner</th>
+          <th><button type="button" data-sort="category">Category</button></th>
+          <th><button type="button" data-sort="pool">Pool</button></th>
+          <th><button type="button" data-sort="size">Size</button></th>
+          <th>Summary</th>
+        </tr>
+      </thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </div>
+  <aside id="details" aria-label="File details">
+    <button type="button" id="details-toggle" title="Collapse or expand the details">»</button>
+    <div class="details-inner">
+      <p id="details-empty" class="empty">Click a file to see its details here.</p>
+      <div id="details-main" hidden>
+        <div id="details-title" class="name"></div>
+        <div id="details-body"></div>
+        <h3>Owner</h3>
+        <div id="details-owner"></div>
+        <div id="details-owner-actions"></div>
+        <div class="row"><button type="button" id="details-copy">Copy path</button></div>
+      </div>
+    </div>
+  </aside>
+  </div>
+  <div id="action-bar" class="action-bar">
+    <span id="count"></span>
+    <button id="select-filtered" type="button" class="link" hidden>Select all <span id="select-filtered-n"></span> filtered</button>
+    <button id="mark-keep" type="button" title="Mark the selected files keep (key k)">Mark keep</button>
+    <button id="mark-discard" type="button" title="Mark the selected files not needed (key n)">Mark not needed</button>
+    <button id="mark-clear" type="button" title="Remove the mark from the selected files (key u)">Clear mark</button>
+    <span id="flash" role="status"></span>
+    <span class="grow"></span>
+    <button id="export-selected" type="button" class="primary" title="Open the Export page with the selected files chosen">Export selected</button>
+  </div>
+</section>
+<section id="panel-export" hidden>
+  <div class="card">
+    <h2>Export</h2>
+    <div class="fields">
+      <fieldset id="export-select" class="choices">
+        <legend>Files to export</legend>
+        <label><input type="radio" name="export-select" value="list1">List 1 without “not needed” <span class="size-note" data-export-size="list1"></span></label>
+        <label><input type="radio" name="export-select" value="keep">KEEP only <span class="size-note" data-export-size="keep"></span></label>
+        <label><input type="radio" name="export-select" value="paths">Selected files <span class="size-note" data-export-size="paths"></span></label>
+      </fieldset>
+      <label>Format
+        <select id="export-format"><option value="folder" selected>Folder</option><option value="7z">7z archive</option></select>
+      </label>
+      <label>Destination folder
+        <span class="with-btn"><input id="dest" spellcheck="false" placeholder="E:/rescue"><button type="button" class="browse" data-target="dest">Browse</button></span>
+      </label>
+      <label title="7z only. Photos and videos barely compress; fast is several times quicker than normal.">Compression
+        <select id="export-level" disabled><option value="fast" selected>fast</option><option value="normal">normal</option><option value="store">store</option></select>
+      </label>
+      <label title="7z only. Empty: one archive file. 4g fits a FAT32 stick.">Split into
+        <input id="export-volume" spellcheck="false" placeholder="e.g. 4g" disabled>
+      </label>
+    </div>
+    <div class="row">
+      <button id="export-start" class="primary" type="button" disabled title="Export in the background. The scanned disk is only read.">Start export</button>
+      <button id="export-stop" class="danger" type="button" disabled title="A folder export ends after the file in progress and resumes when started again. A stopped archive is deleted.">Stop</button>
+    </div>
+    <div class="meter" id="export-bar" role="progressbar" aria-label="Export progress" aria-valuemin="0" aria-valuemax="100" hidden><span></span></div>
+    <p id="export-progress" class="message"></p>
+    <p id="export-current" class="pathline"></p>
+    <p id="export-message" class="message" role="status"></p>
+    <div id="export-result" aria-live="polite"></div>
+    <p class="lede">The export keeps running when this page is closed. A folder export skips files already identical at the destination; a 7z export writes a new archive and tests it.</p>
+  </div>
+</section>
+<section id="panel-help" class="help" hidden>
+  <div class="card">
+    <h2>Help</h2>
+    <p>This page listens only on this computer. It can start a scan, record which files you want to keep, and export files to another disk. It cannot delete, move, or rename anything on the scanned disk.</p>
+    <h3>Scan</h3>
+    <ul>
+      <li><strong>Source</strong> is the drive or folder to audit. It is only read.</li>
+      <li><strong>Output</strong> is a folder on another disk for the database and reports. Output must not be inside the source.</li>
+      <li><strong>SHA-256</strong> <code>lists</code> hashes files that land on a report. <code>all</code> hashes every file and is much slower.</li>
+      <li><strong>Resume</strong>, when checked, skips files already stored. Uncheck it to re-read every file.</li>
+      <li><strong>Start</strong> begins the scan. <strong>Pause</strong> holds after the current file is saved. <strong>Continue</strong> goes on from the next file. <strong>Stop</strong> ends it the way Ctrl+C does: what was already written stays consistent, and a later scan can resume.</li>
+    </ul>
+    <h3>Model</h3>
+    <p>These are the extra settings from <code>partition-auditor scan</code>. Disable AI skips the model; rules still run, and files that need a person stay for review. Pass 1 is the bulk model. Pass 2 is only for files that are still uncertain. Leave a model field empty to use the default from the rules file. Temperature is sent with every model request; empty means 0, and some models accept only 1. The API key is not shown in the scan status. Load models asks the endpoint which models it serves; Check sends each model the short test request the scan sends at its start. While a scan runs the page shows an estimate of the time left, and the browser tab title shows the progress.</p>
+    <p>Options given to <code>partition-auditor ui</code> on the command line fill this form each time the page opens; the others keep the values the page remembers. An API key given there stays in the program: leave the field empty to use it.</p>
+    <h3>Lists</h3>
+    <ul>
+      <li><strong>List 1 KEEP/REVIEW</strong> — files that may be worth rescuing.</li>
+      <li><strong>Near threshold</strong> — confidence from 70% to 90%.</li>
+      <li><strong>List 2</strong> — delete candidates only when every safety rule holds and confidence is at least 90%. Nothing on the scanned disk is deleted.</li>
+      <li><strong>Register 3</strong> — files that could not be read or classified.</li>
+    </ul>
+    <p>A model DELETE is only a proposal until the decision step. Formats the scan does not open, including doc, xls, ppt, pst, 7z and rar, stay REVIEW and are never deletion candidates.</p>
+    <h3>Files</h3>
+    <p>The Files page lists the files of the chosen list. Filter by verdict, owner mark, category, pool, path, extension, size or search text, then press Apply. The Extension filter offers the extensions found in the current list, each with its number of files. Under the verdict counts, REVIEW files are grouped by why they need a person, for example a safety rule that blocked a delete proposal or a model that was unsure. Click a group to show only it; Select all filtered then selects the whole group. Each row ends with the reasons the scan recorded. A REVIEW that a safety rule moved off List 2 shows no percentage: that number belonged to the blocked delete proposal. A size is shown next to every count.</p>
+    <p>Sort with the column headers. Drag the edge of a column header to resize it, and double-click the edge to reset that column; the widths are remembered. Items on page sets how many rows one page shows: 25, 50, 80, 200 or 500 (80 at first).</p>
+    <h3>Layout</h3>
+    <p>The sidebar on the left has Scan, Files, Export and Help. The Collapse button at its bottom shrinks it to icons, and it expands again the same way. The Theme button switches between system, light and dark. The details panel on the right of the file table has an arrow button that collapses it, so the table can use the full width. Both panels stay as you left them.</p>
+    <h3>Selection and marks</h3>
+    <p>The active row (framed) is the file shown in the details panel; it is not the same as the selection (the checkboxes). A click or the arrow keys move the active row and leave the selection alone. Select files with their checkbox, Ctrl+click, Space, Shift+click (the range from the last clicked row) or Shift with the arrow keys; Ctrl+A and the checkbox in the header select the rows of this page, and "Select all N filtered" in the bar below the list then selects every match. Changing page or filters does not clear the selection. A folder checkbox selects that folder on every page.</p>
+    <p>Marks are your own decision per file: keep or not needed. Mark keep, Mark not needed and Clear mark act on the selected files, or on the active row when nothing is selected. The Owner filter shows the marked or the unmarked files. The chips read "Marked keep N · not needed M · REVIEW not marked K"; the last one counts the REVIEW files nobody has marked yet. Marks are stored in the audit database and kept when the folder is scanned again; a file that changed since you marked it shows "(file changed)". A mark does not change the verdict.</p>
+    <p>Hide reviewed, on at first, leaves out the files you already marked, so the list shows the work left. When it hides some, "Show N hidden" shows them again. While reviewed files are hidden (or the Owner filter leaves them out), a file you mark leaves the list at once and the active row moves to the next one; a mark that changes nothing there, such as Clear mark, keeps the file in place. Marking a selection that reaches other pages asks first. The mark keys do nothing in the Folders view, and holding one down marks only once. Choosing a value in the Owner filter overrides Hide reviewed. A marked row that is listed has a Restore button in the Owner column, which clears its mark.</p>
+    <p>Keys, when the table is in use (they do nothing while a text field, list or button has the focus): the down arrow or <kbd>j</kbd> moves the active row to the next row and the up arrow to the previous one; Shift with an arrow also selects the rows passed over; Space selects or unselects the active row; Ctrl+A selects the rows of this page; Enter opens the details, and opens the panel again if it was collapsed; <kbd>k</kbd> marks keep, <kbd>n</kbd> marks not needed and <kbd>u</kbd> clears the mark.</p>
+    <p>The details panel shows every field of the active file's record, its mark with the same three buttons, and a button that copies the path.</p>
+    <p>The bar pinned at the bottom of the Files page shows how many files are selected and their size, with Mark keep, Mark not needed and Clear mark. Export selected opens the Export page with Selected files chosen.</p>
+    <p>Folders switches the list to a folder view: the folders below the current one with their number of files and size under the current filters. Click a folder to go into it; the breadcrumbs lead back. At most the 1,000 largest folders are listed. Keep, Not needed and Clear on a folder row mark the listed files below it; the page asks first, and an earlier mark on those files is replaced.</p>
+    <h3>Remembered settings</h3>
+    <p>The browser remembers, under one entry named <code>partition-auditor-ui</code>: the theme, the collapsed sidebar and details panel, Items on page, Hide reviewed, the column widths, the list, the Owner filter and the folder you are in, and the scan form (source, SHA-256, resume, Disable AI, base URL, models, batch, timeout, temperatures, parallel requests), the export destination and the export format, compression and split size. The output folder and the API key are not remembered. They stay in this browser, on this computer; the program does not receive them. Clearing the site data of this page forgets them.</p>
+    <p>Export copies files to another disk; nothing is preselected. Choose the files: List 1 without “not needed” (List 1 minus the files marked not needed, plus the files marked keep), KEEP only (the KEEP verdict plus the files marked keep, minus those marked not needed), or the files you selected. Then choose a destination, and Start export. The destination must not be inside the scanned partition and its drive needs enough free space. An export is refused while a scan runs, and a scan while an export runs. Stop ends the export; it keeps running when this page is closed.</p>
+    <p>Format Folder keeps the relative path and timestamps and checks each file with SHA-256. Run it again to skip files that are already identical. <code>_partition_auditor_export.csv</code> at the destination lists every file with its status; <code>copy_log.csv</code> under the output folder logs the copies. Stop ends after the file in progress. Format 7z writes one new archive <code>partition-audit-YYYYMMDD-HHMMSS.7z</code> at the destination (compression fast, normal or store; Split into, for example 4g, makes volumes), tests it with 7-Zip and compares its listing with the audit: a missing file is failed, a file of another size changed since the scan. The manifest is inside the archive and <code>partition-audit-YYYYMMDD-HHMMSS.csv</code> next to it lists the status of each file. Stop deletes the unfinished archive. There is no password, and 7-Zip never writes to the scanned disk. The same from the command line: <code>partition-auditor export --out AUDIT --to DEST --select list1|keep</code>.</p>
+    <h3>Reports</h3>
+    <p>Under the output folder: <code>database/file_audit.sqlite</code>, <code>keep_review.md</code>, <code>delete_candidates_over_90.md</code>, <code>unscanned_and_errors.md</code>, <code>files.csv</code>, <code>report.html</code> and <code>logs/scan.log</code>. Rebuild reports (or <code>partition-auditor report --out AUDIT</code>) rewrites them from the database with your marks: an <code>owner_decision</code> column in <code>files.csv</code>, "Owner: keep" or "Owner: not needed" in <code>keep_review.md</code>, and "Marked by the owner" in <code>report.md</code>. It is refused while a scan runs.</p>
+  </div>
+</section>
+</main>
+</div>
+<dialog id="browse">
+  <form method="dialog">
+    <p id="browse-path"></p>
+    <div class="row">
+      <button type="button" id="browse-up">Up</button>
+      <button type="button" id="browse-drives">Drives</button>
+      <button type="button" id="browse-use" class="primary">Use this folder</button>
+      <button value="cancel">Cancel</button>
+    </div>
+    <label>Go to <input id="browse-jump" spellcheck="false"></label>
+    <ul id="browse-list"></ul>
+  </form>
+</dialog>
+<dialog id="lightbox">
+  <form method="dialog">
+    <img id="lightbox-img" alt="">
+    <div class="row"><button value="close">Close</button></div>
+  </form>
+</dialog>
+<!--APP_JS-->
+</body>
+</html>
