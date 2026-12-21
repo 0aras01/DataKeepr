@@ -1291,6 +1291,40 @@ function schedulePoll() {
     schedulePoll();
   }, wait);
 }
+// Theme and sidebar state live under their own key; a value that is not one of the known ones means the default.
+const UI_KEY = "partition-auditor-ui";
+const THEMES = ["system", "light", "dark"];
+function uiPrefs() {
+  try {
+    const data = JSON.parse(localStorage.getItem(UI_KEY) || "{}");
+    return data && typeof data === "object" ? data : {};
+  } catch (err) { return {}; }
+}
+function saveUiPref(key, value) {
+  const data = uiPrefs();
+  data[key] = value;
+  try { localStorage.setItem(UI_KEY, JSON.stringify(data)); } catch (err) {}
+}
+function applyTheme(theme) {
+  if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
+  else delete document.documentElement.dataset.theme;
+  setText("theme-label", "Theme: " + theme);
+}
+function applyNavMin(min) {
+  document.body.classList.toggle("nav-min", min);
+}
+document.getElementById("theme-toggle").addEventListener("click", () => {
+  const next = THEMES[(THEMES.indexOf(uiPrefs().theme) + 1) % THEMES.length];
+  saveUiPref("theme", next);
+  applyTheme(next);
+});
+document.getElementById("nav-toggle").addEventListener("click", () => {
+  const min = !document.body.classList.contains("nav-min");
+  saveUiPref("navMin", min);
+  applyNavMin(min);
+});
+applyTheme(THEMES.includes(uiPrefs().theme) ? uiPrefs().theme : "system");
+applyNavMin(uiPrefs().navMin === true);
 restoreLocal();
 showTab("scan");
 syncLocked(false);

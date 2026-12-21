@@ -7,14 +7,19 @@
 <!--APP_CSS-->
 </head>
 <body>
+<nav id="sidebar" aria-label="Pages">
+  <div class="brand">DataKeepr</div>
+  <button type="button" id="tab-scan" class="tab on" aria-selected="true" title="Scan"><span class="ic">⟳</span><span class="lbl">Scan</span></button>
+  <button type="button" id="tab-review" class="tab" aria-selected="false" title="Review and export"><span class="ic">▤</span><span class="lbl">Review and export</span></button>
+  <div class="grow"></div>
+  <button type="button" id="tab-help" class="tab" aria-selected="false" title="How the scan, lists, review, and export work"><span class="ic">?</span><span class="lbl">Help</span></button>
+  <button type="button" id="theme-toggle" title="Theme: system, light or dark"><span class="ic">◐</span><span class="lbl" id="theme-label">Theme: system</span></button>
+  <button type="button" id="nav-toggle" title="Collapse or expand this bar"><span class="ic">☰</span><span class="lbl">Collapse</span></button>
+</nav>
+<div class="shell">
 <header>
   <h1>Partition Auditor</h1>
   <p class="lede">Reads the scanned disk only. Nothing there is deleted, moved, or renamed.</p>
-  <nav class="tabs">
-    <button type="button" id="tab-scan" class="tab on" aria-selected="true">Scan</button>
-    <button type="button" id="tab-review" class="tab" aria-selected="false">Review and export</button>
-    <button type="button" id="tab-help" class="tab" aria-selected="false" title="How the scan, lists, review, and export work">Help</button>
-  </nav>
   <div class="status" aria-live="polite">
     <strong id="scan-state" class="pill idle">idle</strong>
     <span>Phase <strong id="scan-phase">—</strong></span>
@@ -259,6 +264,7 @@
   </div>
 </section>
 </main>
+</div>
 <dialog id="browse">
   <form method="dialog">
     <p id="browse-path"></p>
