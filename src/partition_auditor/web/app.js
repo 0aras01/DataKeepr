@@ -75,7 +75,7 @@ function neighbourActive(paths, active, gone) {
   for (let i = at - 1; i >= 0; i--) if (!goneSet.has(paths[i])) return paths[i];
   return "";
 }
-const COLUMN_DEFAULTS = [40, 64, 320, 110, 150, 120, 56, 80, 360];
+const COLUMN_DEFAULTS = [40, 76, 320, 110, 150, 120, 56, 80, 360];
 const MIN_COLUMN = 40;
 function validColumns(value) {
   // Stored widths count only when every column has a finite width of at least the minimum.
