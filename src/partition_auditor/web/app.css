@@ -168,3 +168,6 @@ summary { cursor: pointer; color: var(--accent); }
 #folders-card button.link:hover { text-decoration: underline; }
 #folders-view { overflow: auto; max-height: calc(100vh - 15rem); margin-top: 0.6rem; }
 #folder-rows button:not(.link) { padding: 0.1rem 0.45rem; margin-right: 0.25rem; font-size: 0.85rem; }
+.action-bar { position: sticky; bottom: 0; z-index: 2; display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin-top: 0.65rem; padding: 0.5rem 0.8rem; background: var(--card); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 -2px 6px var(--shade); }
+.action-bar .grow { flex: 1; }
+#flash { color: var(--ok); }

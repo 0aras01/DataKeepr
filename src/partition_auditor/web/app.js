@@ -182,6 +182,7 @@ function updateCount() {
   document.getElementById("count").textContent = selected.size + " selected · " + formatSize(bytes) + " · " + shown;
   const pages = Math.max(1, Math.ceil(total / PAGE));
   document.getElementById("page-label").textContent = total ? ("Page " + (page + 1) + " of " + pages) : "";
+  ["mark-keep", "mark-discard", "mark-clear", "export-selected"].forEach(id => { document.getElementById(id).disabled = !selected.size; });
   document.getElementById("prev").disabled = page <= 0;
   document.getElementById("next").disabled = !total || (page + 1) * PAGE >= total;
   exportReady();
@@ -383,6 +384,13 @@ function fillOwnerActions(path) {
     host.appendChild(btn);
   });
 }
+document.getElementById("export-selected").addEventListener("click", () => {
+  const box = document.querySelector('input[name="export-select"][value="paths"]');
+  if (box && !box.disabled) box.checked = true;
+  tabChosen = true;
+  showTab("export");
+  exportReady();
+});
 document.getElementById("mark-keep").addEventListener("click", () => markSelected("keep"));
 document.getElementById("mark-discard").addEventListener("click", () => markSelected("discard"));
 document.getElementById("mark-clear").addEventListener("click", () => markSelected(null));

@@ -150,10 +150,6 @@
     <div class="row">
       <button id="all" type="button">Select all filtered</button>
       <button id="none" type="button">Clear selection</button>
-      <button id="mark-keep" type="button" title="Mark the selected files keep (key k on a row)">Mark keep</button>
-      <button id="mark-discard" type="button" title="Mark the selected files not needed (key n on a row)">Mark not needed</button>
-      <button id="mark-clear" type="button" title="Remove the mark from the selected files (key u on a row)">Clear mark</button>
-      <span id="count"></span>
       <button type="button" id="prev">Previous</button>
       <span id="page-label"></span>
       <button type="button" id="next">Next</button>
@@ -210,6 +206,15 @@
       </div>
     </div>
   </aside>
+  </div>
+  <div id="action-bar" class="action-bar">
+    <span id="count"></span>
+    <button id="mark-keep" type="button" title="Mark the selected files keep (key k)">Mark keep</button>
+    <button id="mark-discard" type="button" title="Mark the selected files not needed (key n)">Mark not needed</button>
+    <button id="mark-clear" type="button" title="Remove the mark from the selected files (key u)">Clear mark</button>
+    <span id="flash" role="status"></span>
+    <span class="grow"></span>
+    <button id="export-selected" type="button" class="primary" title="Open the Export page with the selected files chosen">Export selected</button>
   </div>
 </section>
 <section id="panel-export" hidden>
