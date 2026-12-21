@@ -59,3 +59,21 @@ def test_limit_is_capped_at_500_and_never_raises(tmp_path: Path):
     assert query_files(output, {"list": ["1"], "limit": ["100000"]})["limit"] == 500
     assert len(query_files(output, {"list": ["1"], "limit": ["abc"]})["files"]) > 500  # old default: no limit
     assert query_files(output, {"list": ["1"], "limit": ["-5"]})["files"] == []
+
+
+def test_the_ext_filter_matches_the_same_names_the_extension_list_counts(tmp_path: Path):
+    output = _audit(tmp_path)
+    names = sorted(f["name"] for f in query_files(output, {"list": ["1"], "ext": ["pdf"]})["files"])
+    assert names == ["one.pdf", "three.pdf", "two.PDF"]
+    assert len(query_files(output, {"list": ["1"], "ext": [".PDF"]})["files"]) == 3
+
+
+def test_marked_count_ignores_the_owner_filter_but_follows_the_others(tmp_path: Path):
+    output = _audit(tmp_path)
+    paths = {f["name"]: f["path"] for f in query_files(output, {"list": ["all"]})["files"]}
+    with Database(output / "database" / "file_audit.sqlite") as db:
+        db.set_owner_decisions([paths["one.pdf"], paths["x.txt"], paths["z.tmp"]], "keep")
+    page = query_files(output, {"list": ["1"], "owner": ["none"]})
+    assert page["marked_count"] == 2
+    assert query_files(output, {"list": ["1"], "verdict": ["KEEP"]})["marked_count"] == 1
+    assert query_files(output, {"list": ["1"], "ext": ["txt"]})["marked_count"] == 1

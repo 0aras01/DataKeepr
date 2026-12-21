@@ -384,6 +384,7 @@ def query_files(out: Path | str, query: dict[str, list[str]]) -> dict:
         "list_sizes": {"1": 0, "2": 0, "3": 0, "near": 0, "all": 0},
         "owner_counts": {"keep": 0, "discard": 0, "review_unmarked": 0},
         "extensions": [],
+        "marked_count": 0,
         "no_scan": not path.is_file(),
     }
     if result["no_scan"]:
@@ -441,6 +442,11 @@ def _fill_page(conn, out: Path | str, query: dict[str, list[str]], result: dict)
         params,
     ).fetchone()
     result["owner_counts"] = {"keep": marks[0] or 0, "discard": marks[1] or 0, "review_unmarked": marks[2] or 0}
+    # What turning "hide reviewed" off would reveal: the marked files under every filter but the owner.
+    where, params = _filters(query, skip=("owner",))
+    result["marked_count"] = conn.execute(
+        f"SELECT count(*) {_OWNED} WHERE {' AND '.join(where)} AND decision IS NOT NULL", params
+    ).fetchone()[0]
     where, params = _filters(query, skip=("verdict", "group"))
     verdict = _one(query, "verdict").casefold()
     group_filter = _one(query, "group")
@@ -514,7 +520,7 @@ def _filters(query: dict[str, list[str]], skip: tuple[str, ...] = ()) -> tuple[l
         # Compared as text: LIKE would read the % and _ in a folder such as 50%_off as wildcards.
         keep("substr(rel_path, 1, ?) = ?", len(under) + 1, under + "/")
     if ext := _one(query, "ext").casefold().lstrip("."):
-        keep("ext = ?", ext)
+        keep("lower(ltrim(ext, '.')) = ?", ext)
     if (minimum := _int(_one(query, "min"))) is not None:
         keep("size >= ?", minimum)
     if (maximum := _int(_one(query, "max"))) is not None:
