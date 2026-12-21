@@ -8,8 +8,14 @@
 
 **Tech Stack:** Python 3.12 stdlib (`concurrent.futures`, `threading`, `ctypes`), pdfminer.six (installed), pytest, ruff.
 
-**Status:** proposal, 2026-12-20. The tasks are numbered so the owner can pick; nothing is implemented. Tests are given in full; implementation code is given where the change is short and fixed, otherwise as signatures plus the exact behaviour the tests pin down.
-
+**Status:** done, checked against the code on 2026-12-21.
+- Task 1, PDF text without text-box grouping: `0e32384`. `LAParams(boxes_flow=None)` is in `content.py`; `test_pdf_text_skips_the_slow_text_box_grouping` passes.
+- Task 2, request counters: `31e7949`. `RequestStats` and `MeasuredClient` are in `classifier.py`; `model_requests` is written to `summary.json` and `logs/scan.log` by `controller.py`; `test_every_request_is_counted_with_its_failure_and_phase` and `test_the_summary_counts_the_model_requests` pass.
+- Task 3, several requests in flight: `13e9c89`, measured in `b2ad9d1`. `_in_order`, `parallel_requests` (clamped 1-8) and `Retry-After` (`LLMUnreachable.retry_after`, at most 60 s) are used by both file passes and by `folders.run_folder_pass`. `UrllibChatClient._send` takes `json_mode` as an argument and `_json_mode` changes only after the retry returned (the two JSON-mode fallback tests pass). The setting is in the CLI (`scan` and `ui`), `scan_session.py` (validated 1-8) and the web form (`scan-parallel-requests`). Measured: 198 s with one request and 60 s with 4 on a synthetic 102-file tree (FINAL_PLAN section 16, Stage 5).
+- Task 4, peak memory: `bb6736c`. `peak_memory_mb` is in `benchmark.py`; 774.1 MB at 100,000 files was measured again on 2026-12-21.
+- Task 5, documentation: `9add4be` (README and FINAL_PLAN sections 8 and 16).
+- The full test suite passes. The "see it fail first" steps were not re-run; the tests exist and pass.
+- Follow-up measurements are in the pull request `performance-followup`; none of the "Later" items was started, see the table.
 ---
 
 ## Baseline (measured 2026-12-20)
@@ -68,7 +74,7 @@ F:\D, 326 files in 51 folders, phase timings from `summary.json`:
 - Modify: `src/partition_auditor/content.py` (`_pdf`, the `extract_text` call)
 - Test: `tests/test_content.py`
 
-- [ ] **Step 1: Write the failing test** at the end of `tests/test_content.py` (the module already has the `_pdf(text)` PDF builder):
+- [x] **Step 1: Write the failing test** at the end of `tests/test_content.py` (the module already has the `_pdf(text)` PDF builder):
 
 ```python
 def test_pdf_text_skips_the_slow_text_box_grouping(monkeypatch):
@@ -86,11 +92,11 @@ def test_pdf_text_skips_the_slow_text_box_grouping(monkeypatch):
     assert "Umowa najmu lokalu" in result.sample
 ```
 
-- [ ] **Step 2: Run it and see it fail.**
+- [x] **Step 2: Run it and see it fail.**
   Run: `.venv/Scripts/python -m pytest -q -p no:cacheprovider tests/test_content.py -k slow_text_box`
   Expected: FAIL with `AssertionError: group_textboxes ran`. This was checked on today's code on 2026-12-20.
 
-- [ ] **Step 3: Implement.** In `_pdf`, import `LAParams` next to `extract_text` and pass it:
+- [x] **Step 3: Implement.** In `_pdf`, import `LAParams` next to `extract_text` and pass it:
 
 ```python
     from pdfminer.high_level import extract_text
@@ -102,9 +108,9 @@ def test_pdf_text_skips_the_slow_text_box_grouping(monkeypatch):
     text = (extract_text(stream, maxpages=MAX_PDF_PAGES, laparams=layout) or "").replace("\x0c", "\n").strip()
 ```
 
-- [ ] **Step 4: Run `tests/test_content.py`, then the whole suite.** Expected: PASS.
+- [x] **Step 4: Run `tests/test_content.py`, then the whole suite.** Expected: PASS.
 
-- [ ] **Step 5: Measure.** Scan F:\D without the model into a temporary folder, then delete the folder:
+- [x] **Step 5: Measure.** Scan F:\D without the model into a temporary folder, then delete the folder:
 
 ```bash
 OUT=$(mktemp -d -t dkperf.XXXXXX) && .venv/Scripts/partition-auditor.exe scan F:/D --out "$OUT/scan" --no-ai --no-resume | tail -2; rm -rf "$OUT"
@@ -112,7 +118,7 @@ OUT=$(mktemp -d -t dkperf.XXXXXX) && .venv/Scripts/partition-auditor.exe scan F:
 
   Expected: `enrich=` about 7 s (it was 44 s). Put both numbers in the commit body.
 
-- [ ] **Step 6: Commit** with the message `Read PDF text without the slow text-box grouping`.
+- [x] **Step 6: Commit** with the message `Read PDF text without the slow text-box grouping`.
   The body says that some PDFs now give their paragraphs in another order, so the model is asked about those files again on the next scan, because the cache key includes the sample.
 
 ---
@@ -129,7 +135,7 @@ OUT=$(mktemp -d -t dkperf.XXXXXX) && .venv/Scripts/partition-auditor.exe scan F:
   - write the totals next to the phase timings (`_append_timing_log`, `_merge_summary_timings`).
 - Test: `tests/test_classifier.py`, `tests/test_scan_control.py`
 
-- [ ] **Step 1: Write the failing unit test** in `tests/test_classifier.py`, and import `LLMTimeout`, `MeasuredClient` and `RequestStats` from `partition_auditor.classifier`:
+- [x] **Step 1: Write the failing unit test** in `tests/test_classifier.py`, and import `LLMTimeout`, `MeasuredClient` and `RequestStats` from `partition_auditor.classifier`:
 
 ```python
 def test_every_request_is_counted_with_its_failure_and_phase():
@@ -157,7 +163,7 @@ def test_every_request_is_counted_with_its_failure_and_phase():
     assert public["seconds"] >= 0 and public["slowest_s"] >= 0
 ```
 
-- [ ] **Step 2: Write the failing end-to-end test** in `tests/test_scan_control.py`. It reuses that module's `_files(tmp_path)` helper; also import `ClassifierConfig` from `partition_auditor.classifier`:
+- [x] **Step 2: Write the failing end-to-end test** in `tests/test_scan_control.py`. It reuses that module's `_files(tmp_path)` helper; also import `ClassifierConfig` from `partition_auditor.classifier`:
 
 ```python
 def test_the_summary_counts_the_model_requests(tmp_path: Path):
@@ -182,9 +188,9 @@ def test_the_summary_counts_the_model_requests(tmp_path: Path):
     assert f"model requests={len(seen)}" in log
 ```
 
-- [ ] **Step 3: Run both tests and see them fail.** Expected: ImportError for `MeasuredClient`, then a `KeyError: 'model_requests'`.
+- [x] **Step 3: Run both tests and see them fail.** Expected: ImportError for `MeasuredClient`, then a `KeyError: 'model_requests'`.
 
-- [ ] **Step 4: Implement** in `classifier.py`:
+- [x] **Step 4: Implement** in `classifier.py`:
 
 ```python
 @dataclass
@@ -247,9 +253,9 @@ class MeasuredClient:
   - Append `model requests={n} failed={dict} seconds={s} slowest={s}` to `logs/scan.log`.
   - Add `"model_requests": stats.public()` in `_merge_summary_timings` whenever the model was enabled.
 
-- [ ] **Step 5: Run both tests, then the whole suite.** Expected: PASS.
+- [x] **Step 5: Run both tests, then the whole suite.** Expected: PASS.
 
-- [ ] **Step 6: Commit** with the message `Count model requests and their time in the log and summary`.
+- [x] **Step 6: Commit** with the message `Count model requests and their time in the log and summary`.
 
 ---
 
@@ -279,7 +285,7 @@ class MeasuredClient:
 - Modify: `src/partition_auditor/cli.py`, `scan_session.py`, `ui.py`, `README.md` (the setting)
 - Test: `tests/test_classifier.py`, `tests/test_scan_ui.py`
 
-- [ ] **Step 1: Write the failing tests** in `tests/test_classifier.py`. Add `import threading` and import `_in_order` and `LLMUnreachable`:
+- [x] **Step 1: Write the failing tests** in `tests/test_classifier.py`. Add `import threading` and import `_in_order` and `LLMUnreachable`:
 
 ```python
 def test_answers_come_back_in_batch_order():
@@ -352,9 +358,9 @@ def test_a_busy_server_is_given_the_time_it_asks_for(tmp_path: Path, monkeypatch
 
   Extend the page test so the page has `id="scan-parallel-requests"`.
 
-- [ ] **Step 2: Run them and see them fail.** Expected: ImportError for `_in_order`, then `TypeError` for the `parallel_requests` and `retry_after` keywords.
+- [x] **Step 2: Run them and see them fail.** Expected: ImportError for `_in_order`, then `TypeError` for the `parallel_requests` and `retry_after` keywords.
 
-- [ ] **Step 3: Implement `_in_order`** in `classifier.py` (import `ThreadPoolExecutor` from `concurrent.futures`, `deque` from `collections`, `islice` from `itertools`):
+- [x] **Step 3: Implement `_in_order`** in `classifier.py` (import `ThreadPoolExecutor` from `concurrent.futures`, `deque` from `collections`, `islice` from `itertools`):
 
 ```python
 def _in_order(ask, batches, workers: int):
@@ -380,7 +386,7 @@ def _in_order(ask, batches, workers: int):
         pool.shutdown(wait=False, cancel_futures=True)
 ```
 
-- [ ] **Step 4: Use it in `_run_pass`.** Replace the `for batch in batches:` loop header and the `_ask` call. The loop body stays as it is, from `if parsed is None:` on:
+- [x] **Step 4: Use it in `_run_pass`.** Replace the `for batch in batches:` loop header and the `_ask` call. The loop body stays as it is, from `if parsed is None:` on:
 
 ```python
     ask = functools.partial(_ask, model=model, pass_no=pass_no, config=config, client=client, siblings=siblings)
@@ -398,7 +404,7 @@ def _in_order(ask, batches, workers: int):
   - use `ask = lambda chunk: _ask([item for _, item, _ in chunk], model, config, client)`;
   - keep the loop body.
 
-- [ ] **Step 5: `Retry-After`.**
+- [x] **Step 5: `Retry-After`.**
   - `LLMUnreachable.__init__(self, message: str = "", *, retry_after: float | None = None)` stores `self.retry_after`. The two subclasses inherit it.
   - In `UrllibChatClient.complete`, for `exc.code in (429, 503)`, read `exc.headers.get("Retry-After")`. A plain number of seconds becomes `retry_after`; an HTTP date is ignored. Raise `LLMUnreachable(detail, retry_after=...)`.
   - In `_ask_attempts` and in `folders._ask`, the sleep becomes:
@@ -411,14 +417,14 @@ def _in_order(ask, batches, workers: int):
                 time.sleep(wait)
 ```
 
-- [ ] **Step 6: Make the JSON-mode fallback thread-safe.** Today `complete` sets `self._json_mode = False` before the retry and back to `True` if the retry is refused too. Two threads can flip it under each other.
+- [x] **Step 6: Make the JSON-mode fallback thread-safe.** Today `complete` sets `self._json_mode = False` before the retry and back to `True` if the retry is refused too. Two threads can flip it under each other.
   - Move the request code into `_send(self, model, messages, timeout, *, json_mode: bool) -> str`.
   - On HTTP 400/404/422/501 while `json_mode` is on, call `_send(..., json_mode=False)` once.
   - Set `self._json_mode = False` only after that retry returned.
   - A refused retry propagates and leaves the attribute untouched.
   - The existing fallback tests must pass unchanged.
 
-- [ ] **Step 7: The setting.**
+- [x] **Step 7: The setting.**
   - `ClassifierConfig.parallel_requests: int = 1`, clamped to 1–8 in `__post_init__`.
   - `cli.py`: add `parser.add_argument("--parallel-requests", type=int, default=None, help="Model requests sent at once (1-8, default 1). A remote gateway may take 4; a local GPU server gains nothing.")` in `_add_scan_settings`. Add it to `_form_preset`, and pass `parallel_requests=args.parallel_requests` to `config_from_rules`.
   - `scan_session.py`:
@@ -431,13 +437,13 @@ def _in_order(ask, batches, workers: int):
     - add the field to `scanInputs`, saveLocal/restoreLocal (`parallelRequests`), `scanSettings()` (`parallel_requests`), the `applySettings` fields, and the AI-off disable list.
   - README: add `[--parallel-requests 4]` to both usage lines, and one paragraph.
 
-- [ ] **Step 8: Run the new tests, then the whole suite.** Expected: PASS.
+- [x] **Step 8: Run the new tests, then the whole suite.** Expected: PASS.
 
-- [ ] **Step 9: Measure, with the owner's OK** because this sends file names and samples to the gateway again. Run a fresh scan of F:\D into a new output folder with the GNAI models of the last scan and `--parallel-requests 4`.
+- [x] **Step 9: Measure, with the owner's OK** because this sends file names and samples to the gateway again. Run a fresh scan of F:\D into a new output folder with the GNAI models of the last scan and `--parallel-requests 4`.
   Expected: folders plus classify well under the 458 s of F:\D_OUT. `model_requests.failed` shows whether the gateway answered 429.
   Write the numbers into the commit body or the PR.
 
-- [ ] **Step 10: Commit** with the message `Keep several model requests in flight`.
+- [x] **Step 10: Commit** with the message `Keep several model requests in flight`.
 
 ---
 
@@ -449,7 +455,7 @@ def _in_order(ask, batches, workers: int):
 - Modify: `src/partition_auditor/benchmark.py` (`_peak_memory_mb`, a `peak_memory_mb` key in the result, a line in `format_benchmark`)
 - Test: `tests/test_benchmark.py`
 
-- [ ] **Step 1: Write the failing test** in `tests/test_benchmark.py`:
+- [x] **Step 1: Write the failing test** in `tests/test_benchmark.py`:
 
 ```python
 def test_the_benchmark_reports_peak_memory(tmp_path: Path):
@@ -458,9 +464,9 @@ def test_the_benchmark_reports_peak_memory(tmp_path: Path):
     assert "peak_memory_mb" in json.loads((tmp_path / "bench" / "benchmark.json").read_text(encoding="utf-8"))
 ```
 
-- [ ] **Step 2: Run it and see it fail** with `KeyError: 'peak_memory_mb'`.
+- [x] **Step 2: Run it and see it fail** with `KeyError: 'peak_memory_mb'`.
 
-- [ ] **Step 3: Implement:**
+- [x] **Step 3: Implement:**
 
 ```python
 def _peak_memory_mb() -> float | None:
@@ -492,21 +498,21 @@ def _peak_memory_mb() -> float | None:
     return round(peak / (2**20 if sys.platform == "darwin" else 2**10), 1)
 ```
 
-- [ ] **Step 4: Run the test, then the whole suite.** Expected: PASS.
+- [x] **Step 4: Run the test, then the whole suite.** Expected: PASS.
 
-- [ ] **Step 5: Measure** with `OUT=$(mktemp -d -t dkbench.XXXXXX) && .venv/Scripts/partition-auditor.exe benchmark --out "$OUT/b" --files 100000 --full; rm -rf "$OUT"`.
+- [x] **Step 5: Measure** with `OUT=$(mktemp -d -t dkbench.XXXXXX) && .venv/Scripts/partition-auditor.exe benchmark --out "$OUT/b" --files 100000 --full; rm -rf "$OUT"`.
   Record the files per second, phase times and peak memory in FINAL_PLAN §16 Stage 5.
   If the peak at 100,000 files is above about 1 GB, the "stream records" item under Later becomes the next task.
 
-- [ ] **Step 6: Commit** with the message `Report peak memory in the benchmark`.
+- [x] **Step 6: Commit** with the message `Report peak memory in the benchmark`.
 
 ---
 
 ### Task 5: Documentation
 
-- [ ] **Step 1:** README: the PDF note ("text order may differ from the page layout; the sample is for classification"), `--parallel-requests`, and where `model_requests` appears.
-- [ ] **Step 2:** FINAL_PLAN §8 (model concurrency and the request counters) and §16 Stage 5 (the numbers from Tasks 1, 3 and 4).
-- [ ] **Step 3:** Commit with the message `Describe the scan speed options and measurements`.
+- [x] **Step 1:** README: the PDF note ("text order may differ from the page layout; the sample is for classification"), `--parallel-requests`, and where `model_requests` appears.
+- [x] **Step 2:** FINAL_PLAN §8 (model concurrency and the request counters) and §16 Stage 5 (the numbers from Tasks 1, 3 and 4).
+- [x] **Step 3:** Commit with the message `Describe the scan speed options and measurements`.
 
 ---
 
@@ -514,16 +520,16 @@ def _peak_memory_mb() -> float | None:
 
 | Idea | Trigger |
 |---|---|
-| Start pass-2 requests while pass 1 still runs | After Task 3, if Task 2 shows an idle tail at the end of pass 1 |
-| Stream records instead of `list(db.iter_files())` in classify, the folder pass and the decisions | Peak memory from Task 4 too high at 100,000 files (scale the number to 1,000,000) |
-| Content extraction in worker processes for PDF, DOCX and OCR | After Task 1, the content pass on a real disk is still long; threads do not help, the work is CPU-bound under the GIL |
-| Store the REVIEW group at decide time | List requests with more than 100,000 REVIEW files feel slow: about 1 s per 100,000 REVIEW files today (the `ponytail:` note in `ui.py`) |
-| `report --out`, `--reports minimal\|full`, `--paths-from`, per-file extraction time limits | Items of the older `Docs/scan-optimization-plan.md` that are not built yet |
+| Start pass-2 requests while pass 1 still runs | Not started. After Task 3, if Task 2 shows an idle tail at the end of pass 1 |
+| Stream records instead of `list(db.iter_files())` in classify, the folder pass and the decisions | Not needed at 100,000 files (774 MB, 2026-12-21). Peak memory from Task 4 too high at 100,000 files (scale the number to 1,000,000) |
+| Content extraction in worker processes for PDF, DOCX and OCR | Not started; the real-disk content pass has not been shown to need it (synthetic content phase: 83 s at 100,000 files, dominated by file open and read calls). After Task 1, the content pass on a real disk is still long; threads do not help, the work is CPU-bound under the GIL |
+| Store the REVIEW group at decide time | Not started. At 100,000 files the list and folder queries answer in 0.1-0.35 s (2026-12-21; the synthetic tree has one REVIEW file, so the per-REVIEW-row cost was not measured). List requests with more than 100,000 REVIEW files feel slow: about 1 s per 100,000 REVIEW files today (the `ponytail:` note in `ui.py`) |
+| `report --out`, `--reports minimal\|full`, `--paths-from`, per-file extraction time limits | `report --out` is built; the others are not. Items of the older `Docs/scan-optimization-plan.md` that are not built yet |
 
-## Owner decisions needed
+## Owner decisions
 
-1. **Default `parallel_requests`:** keep 1, so a local model server behaves as before, and set 4 for GNAI scans? (recommended)
-2. **The two older optimization plans:** `Docs/scan-optimization-plan.md` and `Docs/OPTIMALIZATION_PLAN.md` held the same text; only blank lines differed. The duplicate was removed (owner decision, 2026-12-20). Still open: mark in `Docs/scan-optimization-plan.md` which items are done? Done items include batched writes, the 64 KiB quick hash, `--fast`, phase timings, rule-decided files skipping the model, and the cache key by what the model sees.
+1. **Default `parallel_requests`:** stays 1, so a local model server behaves as before; use `--parallel-requests 4` (or the form field) for a remote gateway.
+2. **The two older optimization plans:** the duplicate was removed (2026-12-20). `Docs/scan-optimization-plan.md` now marks the items that are done and verified in the code (2026-12-21).
 
 ## Self-review
 
