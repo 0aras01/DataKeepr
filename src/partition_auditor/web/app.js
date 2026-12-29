@@ -643,13 +643,9 @@ async function saveMarks(paths, decision) {
   if (leaves) paths.forEach(path => selected.delete(path));
   const word = decision === "keep" ? "marked keep" : decision === "discard" ? "marked not needed" : "mark cleared";
   flashNote(fileCount(paths.length) + " " + word);
+  afterMark = {from: activePath, to: fallback};
   await load(false);
   loadExportSummary();
-  if (activePath && !files.some(file => file.path === activePath)) {
-    activePath = files.some(file => file.path === fallback) ? fallback : "";
-    anchorPath = activePath;
-    paintRows();
-  }
   // The panel may show a file from another page: refresh it too, since its mark just changed.
   const show = activePath || (detailsPath && paths.includes(detailsPath) ? detailsPath : "");
   if (show) openDetails(show);
@@ -690,6 +686,7 @@ document.addEventListener("keydown", async ev => {
   if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA" || tag === "BUTTON") return;
   const action = keyAction(ev.key, {ctrl: ev.ctrlKey, shift: ev.shiftKey, alt: ev.altKey, meta: ev.metaKey, repeat: ev.repeat, folders: foldersOpen});
   if (!action) return;
+  if (ev.target !== document.body && !document.getElementById("table-wrap").contains(ev.target)) return;
   ev.preventDefault();
   const active = currentActive();
   if (action === "down" || action === "up") moveActive(action === "down" ? 1 : -1, false);
@@ -713,8 +710,16 @@ async function setFolderSelected(folder, on) {
   const q = params();
   if (folder) q.set("path", folder);
   q.set("paths_only", "1");
-  const response = await fetch("/api/files?" + q.toString());
-  const payload = await response.json();
+  let payload;
+  try {
+    const response = await fetch("/api/files?" + q.toString());
+    payload = await response.json();
+  } catch (err) {
+    if (folderGen.get(folder) !== gen) return;
+    document.getElementById("log").textContent = "Could not select files.";
+    render();
+    return;
+  }
   if (folderGen.get(folder) !== gen) return;
   (payload.files || []).forEach(file => {
     if (folderOf(file) !== folder) return;
@@ -724,6 +729,7 @@ async function setFolderSelected(folder, on) {
   if (on) fullFolders.add(folder); else fullFolders.delete(folder);
   render();
 }
+let afterMark = null;
 async function load(reset) {
   if (reset) page = 0;
   const gen = ++loadGen;
@@ -759,6 +765,14 @@ async function load(reset) {
     return load(false);
   }
   files = payload.files || [];
+  if (afterMark) {
+    // Only if the user has not moved since the mark.
+    if (activePath === afterMark.from && !files.some(file => file.path === activePath)) {
+      activePath = files.some(file => file.path === afterMark.to) ? afterMark.to : "";
+      anchorPath = activePath;
+    }
+    afterMark = null;
+  }
   document.getElementById("source").textContent = "Source (read-only): " + (payload.source || "");
   if (payload.no_scan) emptyMessage = "No scan in this folder yet. Start one on the Scan tab, or open the output folder of an earlier scan.";
   else if (!total && !(payload.lists && payload.lists.all)) emptyMessage = "No files yet. Start a scan, then review them here.";
@@ -829,6 +843,8 @@ document.getElementById("all").addEventListener("click", async () => {
     }
     (payload.files || []).forEach(file => selected.set(file.path, Number(file.size) || 0));
     paintRows();
+  } catch (err) {
+    document.getElementById("log").textContent = "Could not select files.";
   } finally {
     button.disabled = false;
   }
@@ -1506,6 +1522,7 @@ document.getElementById("browse-jump").addEventListener("keydown", ev => {
   if (ev.key === "Enter") { ev.preventDefault(); loadBrowse(ev.target.value.trim()); }
 });
 let detailsPath = "";
+let shownPath = "";
 function detailsRows(pairs) {
   const dl = document.createElement("dl");
   pairs.forEach(([label, value]) => {
@@ -1591,15 +1608,17 @@ async function openDetails(path) {
   let response;
   try { response = await fetch("/api/file?path=" + encodeURIComponent(path)); } catch (err) { return; }
   if (!response.ok || detailsPath !== path) return;
-  const data = await response.json();
+  let data;
+  try { data = await response.json(); } catch (err) { return; }
   if (detailsPath !== path) return;
   fillDetails(data);
+  shownPath = path;
   fillOwnerActions(path);
   document.getElementById("details-empty").hidden = true;
   document.getElementById("details-main").hidden = false;
 }
 document.getElementById("details-copy").addEventListener("click", () => {
-  if (navigator.clipboard) navigator.clipboard.writeText(detailsPath);
+  if (navigator.clipboard) navigator.clipboard.writeText(shownPath);
 });
 function schedulePoll() {
   const state = document.getElementById("scan-state").textContent;
