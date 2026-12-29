@@ -766,9 +766,9 @@ async function load(reset) {
   }
   files = payload.files || [];
   if (afterMark) {
-    // Only if the user has not moved since the mark.
-    if (activePath === afterMark.from && !files.some(file => file.path === activePath)) {
-      activePath = files.some(file => file.path === afterMark.to) ? afterMark.to : "";
+    // The neighbour replaces the active row only if the user has not moved since the mark.
+    if (!files.some(file => file.path === activePath)) {
+      activePath = activePath === afterMark.from && files.some(file => file.path === afterMark.to) ? afterMark.to : "";
       anchorPath = activePath;
     }
     afterMark = null;
