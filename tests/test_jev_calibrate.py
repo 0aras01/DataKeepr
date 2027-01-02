@@ -376,3 +376,66 @@ def test_count_does_not_add_the_root_to_askable(tmp_path: Path):
     out = _audit(tmp_path, _base_tree())
     report = cal.count_folders(out)
     assert "" not in report.askable_rel_paths
+
+
+def test_score_parallel_requests_run_concurrently(tmp_path: Path):
+    import threading
+    import time as _time
+
+    records = [_rec("", is_dir=True)]
+    for i in range(6):
+        records.append(_rec(f"F{i}/a.pdf", 1))
+    out = _audit(tmp_path, records)
+    labels = tmp_path / "labels.csv"
+    labels.write_text(
+        "rel_path,path,files_total,size_total,top_exts,owner\n"
+        + "".join(f"F{i},D:\\F{i},1,1,pdf,private\n" for i in range(6)),
+        encoding="utf-8",
+    )
+    lock = threading.Lock()
+    active = {"now": 0, "max": 0}
+
+    class SlowSdk:
+        def system_one(self, *, state, questions, model=None, timeout=None):
+            with lock:
+                active["now"] += 1
+                active["max"] = max(active["max"], active["now"])
+            _time.sleep(0.05)
+            with lock:
+                active["now"] -= 1
+            return SimpleNamespace(
+                choices={"role": SimpleNamespace(choice="user_content", confidence=0.95, probabilities={})},
+                usage=SimpleNamespace(input_tokens=2, output_tokens=1),
+            )
+
+    report = cal.score_labels(out, labels, sdk=SlowSdk(), parallel_requests=3)
+    assert active["max"] >= 2
+    assert report.rows == 6
+    assert report.bands["ge_0.90"][("private", "user_content")] == 6
+
+
+def test_main_score_passes_parallel_requests(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    out = _audit(tmp_path, [_rec("", is_dir=True), _rec("X/a.pdf", 1)])
+    labels = tmp_path / "labels.csv"
+    labels.write_text(
+        "rel_path,path,files_total,size_total,top_exts,owner\nX,D:\\X,1,1,pdf,private\n",
+        encoding="utf-8",
+    )
+    seen = {}
+
+    class FakeSdk:
+        def system_one(self, *, state, questions, model=None, timeout=None):
+            return SimpleNamespace(
+                choices={"role": SimpleNamespace(choice="user_content", confidence=0.99, probabilities={})},
+                usage=SimpleNamespace(input_tokens=2, output_tokens=1),
+            )
+
+    monkeypatch.setattr(cal, "_default_sdk", lambda model, api_key=None: FakeSdk())
+    real = cal.score_labels
+    monkeypatch.setattr(
+        cal,
+        "score_labels",
+        lambda *a, **kw: (seen.update(kw), real(*a, **kw))[1],
+    )
+    assert cal.main(["score", "--out", str(out), "--labels", str(labels), "--parallel-requests", "4"]) == 0
+    assert seen["parallel_requests"] == 4

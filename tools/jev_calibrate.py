@@ -12,6 +12,7 @@ No scan writes; reads only ``<out>/database/file_audit.sqlite``.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import statistics
 import sys
@@ -21,6 +22,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from partition_auditor.classifier import _in_order
 from partition_auditor.db import Database
 from partition_auditor.engine import RuleSet, load_rules
 from partition_auditor.folder_tree import FolderNode, build_tree, jev_state
@@ -307,17 +309,21 @@ def score_labels(
     model: str = "jev-latest",
     api_key: str | None = None,
     timeout: float = 60.0,
+    parallel_requests: int = 1,
     print_report: bool = True,
 ) -> ScoreReport:
     """Ask Jev for each labelled folder; print owner×role per confidence band.
 
     `out` and `labels` may each be one path or matching lists (one pair per audit);
     the bands, latencies and token counts of all audits are summed.
+    `parallel_requests` (1-8) sends that many folder requests at once; results are
+    still counted in CSV order.
     """
     outs = _as_list(out)
     label_paths = _as_list(labels)
     if len(outs) != len(label_paths):
         raise ValueError("each audit --out needs its own --labels CSV")
+    workers = min(8, max(1, int(parallel_requests)))
     client = sdk if sdk is not None else _default_sdk(model, api_key=api_key)
     question = _choice_question()
     bands: dict[str, Counter] = {name: Counter() for name, _ in _BANDS}
@@ -327,18 +333,29 @@ def score_labels(
     total_rows = 0
     gate_violations: list[dict] = []
     per_audit: list[tuple[str, int]] = []
+    items: list[tuple[str, dict[str, str], dict]] = []
     for out_dir, labels_path in zip(outs, label_paths):
         tree = load_tree_from_out(out_dir)
         rows = _read_labelled_rows(Path(labels_path))
         per_audit.append((str(out_dir), len(rows)))
+        total_rows += len(rows)
         for row in rows:
             rel = row["rel_path"]
             if rel not in tree:
                 raise KeyError(f"folder {rel!r} from labels is not in the audit tree {out_dir}")
-            state = jev_state(tree[rel], tree)
-            started = time.perf_counter()
-            response = client.system_one(state=state, questions={"role": question}, model=model, timeout=timeout)
-            latencies.append(time.perf_counter() - started)
+            items.append((str(out_dir), row, jev_state(tree[rel], tree)))
+
+    def ask(item: tuple[str, dict[str, str], dict]):
+        _out_dir, _row, state = item
+        started = time.perf_counter()
+        response = client.system_one(state=state, questions={"role": question}, model=model, timeout=timeout)
+        return response, time.perf_counter() - started
+
+    with contextlib.closing(_in_order(ask, items, workers)) as replies:
+        for (out_dir, row, _state), result in replies:
+            response, elapsed = result()
+            latencies.append(elapsed)
+            rel = row["rel_path"]
             answer = response.choices.get("role")
             role = getattr(answer, "choice", None) if answer is not None else None
             if not isinstance(role, str):
@@ -354,7 +371,7 @@ def score_labels(
             if row["owner"] in {"private", "mixed"} and role == "reproducible" and confidence is not None and confidence >= 0.90:
                 gate_violations.append(
                     {
-                        "audit": str(out_dir),
+                        "audit": out_dir,
                         "rel_path": rel,
                         "owner": row["owner"],
                         "role": role,
@@ -369,7 +386,6 @@ def score_labels(
                     input_tokens += inp
                 if isinstance(outp, int):
                     output_tokens += outp
-        total_rows += len(rows)
     report = ScoreReport(
         bands=bands,
         median_latency_s=float(statistics.median(latencies)) if latencies else 0.0,
@@ -466,6 +482,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     score_p.add_argument("--model", default="jev-latest")
     score_p.add_argument("--timeout", type=float, default=60.0)
+    score_p.add_argument(
+        "--parallel-requests",
+        type=int,
+        default=1,
+        help="Folder requests sent at once (1-8, default 1). A remote gateway may take 4; a local server gains nothing.",
+    )
 
     args = parser.parse_args(argv)
     if args.cmd == "count":
@@ -477,7 +499,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"wrote {path}")
         return 0
     if args.cmd == "score":
-        score_labels(args.out, args.labels, model=args.model, timeout=args.timeout)
+        score_labels(
+            args.out,
+            args.labels,
+            model=args.model,
+            timeout=args.timeout,
+            parallel_requests=args.parallel_requests,
+        )
         return 0
     parser.error(f"unknown command {args.cmd!r}")
     return 2
