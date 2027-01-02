@@ -20,6 +20,7 @@ import yaml
 from .authenticode import SIGNABLE
 from .manual_review import MANUAL_REVIEW_REASON, apply_manual_review, is_manual_review
 from .models import FileRecord
+from .paths import rules_dir
 
 _REGISTER3 = {
     "UNSCANNED_ACCESS_DENIED",
@@ -138,8 +139,7 @@ class RuleSet:
 
 
 def load_rules(path: Path | None = None) -> RuleSet:
-    root = Path(__file__).resolve().parents[2]
-    rules = root / "rules"
+    rules = rules_dir()
     system = yaml.safe_load((rules / "system_paths.yaml").read_text(encoding="utf-8")) or {}
     protected = yaml.safe_load((rules / "protected_paths.yaml").read_text(encoding="utf-8")) or {}
     types = yaml.safe_load((rules / "file_types.yaml").read_text(encoding="utf-8")) or {}

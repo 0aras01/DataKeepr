@@ -16,6 +16,8 @@ from pathlib import Path
 
 import yaml
 
+from .paths import rules_dir
+
 # Extensions that agree with a magic type. Office Open XML and similar containers
 # are ZIP files; a .docx with a PK header is not a mismatch.
 _AGREEING_EXTENSIONS: dict[str, frozenset[str]] = {
@@ -58,8 +60,8 @@ _ENTROPY_BYTES = 1024
 
 
 def default_rules_path() -> Path:
-    """rules/file_types.yaml next to the repository sources."""
-    return Path(__file__).resolve().parents[2] / "rules" / "file_types.yaml"
+    """rules/file_types.yaml next to the repository sources or the built exe."""
+    return rules_dir() / "file_types.yaml"
 
 
 def shannon_entropy(data: bytes) -> float:

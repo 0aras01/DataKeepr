@@ -30,6 +30,7 @@ import yaml
 
 from .engine import reusable_reason
 from .manual_review import MANUAL_REVIEW_REASON, apply_manual_review, is_manual_review
+from .paths import rules_dir
 
 PROMPT_VERSION = 2
 
@@ -247,7 +248,7 @@ class ClassifierConfig:
 
 
 def default_rules_file() -> Path:
-    return Path(__file__).resolve().parents[2] / "rules" / "decision_rules.yaml"
+    return rules_dir() / "decision_rules.yaml"
 
 
 def config_from_rules(path: Path | None = None, **overrides: Any) -> ClassifierConfig:
