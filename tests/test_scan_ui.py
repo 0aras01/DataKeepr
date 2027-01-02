@@ -852,3 +852,54 @@ def test_review_group_finds_the_safety_block_before_a_later_note():
         "kept copy: 1 identical copy is on List 2 — rescue this one",
     ]
     assert _group_of(None, reasons, None) == "blocked: protected area"
+
+
+def test_io_workers_reach_scan_from_the_command_line(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from partition_auditor import cli
+
+    calls: list[dict] = []
+
+    def scan(_source, _out, **kwargs):
+        calls.append(kwargs)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "run_scan", scan)
+    assert cli.main(["scan", "D:\\", "--out", str(tmp_path), "--no-ai", "--fast", "--io-workers", "8"]) == 130
+    assert calls[0]["io_workers"] == 8
+    assert calls[0]["enable_ai"] is False
+    # Without the flag run_scan keeps its own default.
+    assert cli.main(["scan", "D:\\", "--out", str(tmp_path), "--no-ai"]) == 130
+    assert "io_workers" not in calls[1] or calls[1]["io_workers"] is None
+
+
+def test_io_workers_is_preset_to_the_ui(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from partition_auditor import cli
+
+    calls: list[dict] = []
+    monkeypatch.setattr(cli, "serve_ui", lambda out, port, **kwargs: calls.append(kwargs))
+    assert cli.main(["ui", "--out", str(tmp_path), "--io-workers", "6"]) == 0
+    assert calls[0]["preset"] == {"io_workers": 6}
+    assert cli.main(["ui", "--out", str(tmp_path)]) == 0
+    assert calls[1]["preset"] == {}
+
+
+def test_io_workers_bounds_and_page_field():
+    import json
+
+    from partition_auditor.ui import _PAGE
+
+    assert 'id="scan-io-workers"' in _PAGE
+    assert 'min="1" max="32"' in _PAGE
+    assert "ioWorkers" in _PAGE
+    assert "scan-io-workers" in _PAGE
+    assert json.dumps(True)
+
+
+def test_parse_scan_settings_io_workers_rejects_out_of_range(tmp_path: Path):
+    from partition_auditor.scan_session import ScanRequestError, parse_scan_settings
+
+    assert parse_scan_settings({"source": "D:\\", "io_workers": 32}, default_output=tmp_path).io_workers == 32
+    with pytest.raises(ScanRequestError, match="io_workers"):
+        parse_scan_settings({"source": "D:\\", "io_workers": 33}, default_output=tmp_path)
+    with pytest.raises(ScanRequestError, match="io_workers"):
+        parse_scan_settings({"source": "D:\\", "io_workers": 0}, default_output=tmp_path)

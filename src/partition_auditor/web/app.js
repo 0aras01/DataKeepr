@@ -2,7 +2,7 @@ let PAGE = 80;
 const STORE = "partition-auditor-ui";
 const phaseNames = {counting:"Counting", inventory:"Inventory", content:"Content", installation:"Installation", manual_review:"Manual review", classification:"Classification", decisions:"Decisions", reports:"Reports"};
 const listNames = {"1":"List 1 KEEP/REVIEW", near:"Near threshold", "2":"List 2", "3":"Register 3", all:"All files"};
-const scanInputs = ["scan-source","scan-output","scan-sha256","scan-resume","scan-no-ai","scan-base-url","scan-model","scan-model-pass2","scan-folder-provider","scan-jevm-model","scan-jevm-key","scan-api-key","scan-batch-size","scan-timeout","scan-temperature","scan-temperature-pass2","scan-parallel-requests"];
+const scanInputs = ["scan-source","scan-output","scan-sha256","scan-resume","scan-no-ai","scan-base-url","scan-model","scan-model-pass2","scan-folder-provider","scan-jevm-model","scan-jevm-key","scan-api-key","scan-batch-size","scan-timeout","scan-temperature","scan-temperature-pass2","scan-parallel-requests","scan-io-workers"];
 let files = [];
 let total = 0;
 let page = 0;
@@ -233,7 +233,8 @@ function remember() {
     timeout: document.getElementById("scan-timeout").value,
     temperature: document.getElementById("scan-temperature").value,
     temperaturePass2: document.getElementById("scan-temperature-pass2").value,
-    parallelRequests: document.getElementById("scan-parallel-requests").value
+    parallelRequests: document.getElementById("scan-parallel-requests").value,
+    ioWorkers: document.getElementById("scan-io-workers").value
   };
   data.exportFormat = document.getElementById("export-format").value;
   data.exportLevel = document.getElementById("export-level").value;
@@ -261,6 +262,7 @@ function restoreLocal() {
   if (typeof data.temperature === "string") document.getElementById("scan-temperature").value = data.temperature;
   if (typeof data.temperaturePass2 === "string") document.getElementById("scan-temperature-pass2").value = data.temperaturePass2;
   if (data.parallelRequests) document.getElementById("scan-parallel-requests").value = data.parallelRequests;
+  if (data.ioWorkers) document.getElementById("scan-io-workers").value = data.ioWorkers;
   if (data.exportFormat) document.getElementById("export-format").value = data.exportFormat;
   if (data.exportLevel) document.getElementById("export-level").value = data.exportLevel;
   if (typeof data.exportVolume === "string") document.getElementById("export-volume").value = data.exportVolume;
@@ -1242,13 +1244,14 @@ function scanSettings() {
     timeout: Number(document.getElementById("scan-timeout").value),
     temperature: temperature === "" ? null : Number(temperature),
     temperature_pass2: temperaturePass2 === "" ? null : Number(temperaturePass2),
-    parallel_requests: Number(document.getElementById("scan-parallel-requests").value || 1)
+    parallel_requests: Number(document.getElementById("scan-parallel-requests").value || 1),
+    io_workers: Number(document.getElementById("scan-io-workers").value || 4)
   };
 }
 function applySettings(settings) {
   // Sets only the keys present, so command-line values leave the other remembered fields alone.
   if (!settings) return;
-  const fields = {source:"scan-source", sha256:"scan-sha256", base_url:"scan-base-url", model:"scan-model", model_pass2:"scan-model-pass2", folder_provider:"scan-folder-provider", jev_model:"scan-jevm-model", batch_size:"scan-batch-size", timeout:"scan-timeout", temperature:"scan-temperature", temperature_pass2:"scan-temperature-pass2", parallel_requests:"scan-parallel-requests"};
+  const fields = {source:"scan-source", sha256:"scan-sha256", base_url:"scan-base-url", model:"scan-model", model_pass2:"scan-model-pass2", folder_provider:"scan-folder-provider", jev_model:"scan-jevm-model", batch_size:"scan-batch-size", timeout:"scan-timeout", temperature:"scan-temperature", temperature_pass2:"scan-temperature-pass2", parallel_requests:"scan-parallel-requests", io_workers:"scan-io-workers"};
   Object.keys(fields).forEach(key => {
     if (key in settings) document.getElementById(fields[key]).value = settings[key] == null ? "" : settings[key];
   });

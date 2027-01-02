@@ -28,6 +28,16 @@ def _model_override(value: str | None) -> str | None:
     return value.strip() or None if value else None
 
 
+def _io_workers(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be an integer from 1 to 32") from exc
+    if not 1 <= number <= 32:
+        raise argparse.ArgumentTypeError("must be from 1 to 32")
+    return number
+
+
 def _add_scan_settings(parser: argparse.ArgumentParser) -> None:
     """Scan settings shared by `scan` and `ui` (where they fill the page's scan form)."""
     parser.add_argument(
@@ -61,6 +71,12 @@ def _add_scan_settings(parser: argparse.ArgumentParser) -> None:
         help="Model requests sent at once (1-8, default 1). A remote gateway may take 4; a local GPU server gains nothing.",
     )
     parser.add_argument(
+        "--io-workers",
+        type=_io_workers,
+        default=None,
+        help="Files read (and hashed) at once during the walk (1-32, default 4). Helps --no-ai and --fast scans on slow disks.",
+    )
+    parser.add_argument(
         "--folder-provider",
         choices=("chat", "jev"),
         default=None,
@@ -88,6 +104,7 @@ def _form_preset(args: argparse.Namespace) -> dict:
         "temperature": args.temperature,
         "temperature_pass2": args.temperature_pass2,
         "parallel_requests": args.parallel_requests,
+        "io_workers": args.io_workers,
         "folder_provider": args.folder_provider,
         "jev_model": args.jev_model,
     }
@@ -311,6 +328,7 @@ def main(argv: list[str] | None = None) -> int:
             enable_ai=not args.no_ai,
             ai_config=config,
             mode="fast" if args.fast else "full",
+            io_workers=args.io_workers,
             log=ConsoleLog(sys.stderr),
         )
     except KeyboardInterrupt:
