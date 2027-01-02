@@ -74,7 +74,7 @@ def _add_scan_settings(parser: argparse.ArgumentParser) -> None:
         "--io-workers",
         type=_io_workers,
         default=None,
-        help="Files read (and hashed) at once during the walk (1-32, default 4). Helps --no-ai and --fast scans on slow disks.",
+        help="Files whose header and hash are read at once during the walk (1-32, default 4). Only full and --no-ai scans read file content; --fast and --sha256 lists mostly do not, so it has little effect there.",
     )
     parser.add_argument(
         "--folder-provider",

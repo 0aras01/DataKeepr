@@ -76,7 +76,7 @@
         <label>Temperature <input id="scan-temperature" type="number" min="0" max="2" step="any" placeholder="0"></label>
         <label title="Pass 2 and the folder pass. Empty = Temperature.">Pass 2 temperature <input id="scan-temperature-pass2" type="number" min="0" max="2" step="any" placeholder="same"></label>
         <label title="Model requests sent at once. 1 = one after another. A remote gateway may take 4.">Parallel requests <input id="scan-parallel-requests" type="number" min="1" max="8" value="1"></label>
-        <label title="Files read and hashed at once during the walk. 1-32, default 4. Helps --no-ai and --fast scans on a slow disk.">I/O workers <input id="scan-io-workers" type="number" min="1" max="32" value="4"></label>
+        <label title="Files whose header and hash are read at once during the walk. 1-32, default 4. Only full and no-AI scans read file content; fast scans do not.">I/O workers <input id="scan-io-workers" type="number" min="1" max="32" value="4"></label>
       </div>
       <datalist id="model-ids"></datalist>
       <div class="row">
