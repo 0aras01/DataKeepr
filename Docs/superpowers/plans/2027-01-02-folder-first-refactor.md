@@ -188,39 +188,39 @@ Branch `datakeepr-exe`.
 
 **Files:** create `src/partition_auditor/paths.py`, `tests/test_paths.py`; modify `classifier.py`, `detector.py`, `engine.py`.
 
-- [ ] `rules_dir()` returns the first that exists: `rules\` next to the exe (so the owner can edit it), the bundled copy (`sys._MEIPASS`), the repository's `rules/`.
-- [ ] Test all three with `monkeypatch` on `sys.frozen`, `sys.executable` and `sys._MEIPASS`. Assert that `parents[2]` is left only in `paths.py`.
-- [ ] Commit: `Find the rules folder in one place`.
+- [x] `rules_dir()` returns the first that exists: `rules\` next to the exe (so the owner can edit it), the bundled copy (`sys._MEIPASS`), the repository's `rules/`.
+- [x] Test all three with `monkeypatch` on `sys.frozen`, `sys.executable` and `sys._MEIPASS`. Assert that `parents[2]` is left only in `paths.py`.
+- [x] Commit: `Find the rules folder in one place`.
 
 ### Task 1.2: The new name
 
 **Files:** `pyproject.toml`, `cli.py`, `web/index.html`, `README.md`, tests that assert the old name.
 
-- [ ] `[project] name = "datakeepr"`; scripts `DataKeepr` and, for existing shortcuts, `partition-auditor`, both to `partition_auditor.cli:main`.
-- [ ] `prog="DataKeepr"`, help examples and page text. Model prompts keep their wording, because changing it changes the answers.
-- [ ] Unchanged on purpose: `PARTITION_AUDITOR_API_KEY`, the browser storage key `partition-auditor-ui`, the database file name. Existing settings and audits keep working.
-- [ ] Commit: `Rename the program to DataKeepr`.
+- [x] `[project] name = "datakeepr"`; scripts `DataKeepr` and, for existing shortcuts, `partition-auditor`, both to `partition_auditor.cli:main`.
+- [x] `prog="DataKeepr"`, help examples and page text. Model prompts keep their wording, because changing it changes the answers.
+- [x] Unchanged on purpose: `PARTITION_AUDITOR_API_KEY`, the browser storage key `partition-auditor-ui`, the database file name. Existing settings and audits keep working.
+- [x] Commit: `Rename the program to DataKeepr`.
 
 ### Task 1.3: A double-click opens the page
 
 **Files:** `cli.py`, `tests/test_scan_form.py`.
 
-- [ ] Failing test: `main([])` calls `serve_ui` with `%LOCALAPPDATA%\DataKeepr\audit` as the output folder; `main(["help"])` still prints help.
-- [ ] The form shows that folder. A scan whose source contains it is refused by `assert_output_outside_source`, as today.
-- [ ] Commit: `Open the page when DataKeepr starts without arguments`.
+- [x] Failing test: `main([])` calls `serve_ui` with `%LOCALAPPDATA%\DataKeepr\audit` as the output folder; `main(["help"])` still prints help.
+- [x] The form shows that folder. A scan whose source contains it is refused by `assert_output_outside_source`, as today.
+- [x] Commit: `Open the page when DataKeepr starts without arguments`.
 
 ### Task 1.4: Build the exe
 
 **Files:** create `packaging/DataKeepr.spec`, `packaging/build.py`; modify `pyproject.toml` (extra `build = ["pyinstaller>=6"]`), `README.md`.
 
-- [ ] One-folder build with a console window: it starts faster than one-file, and the console shows the address and the progress. Bundle `web/`, `rules/`, `typesafe_sdk` with its data, and `win32com.shell`. Put an editable `rules\` next to the exe.
-- [ ] `build.py` builds, copies `dist/DataKeepr` to the scratch directory and, with `PATH` reduced to `System32`, runs there:
+- [x] One-folder build with a console window: it starts faster than one-file, and the console shows the address and the progress. Bundle `web/`, `rules/`, `typesafe_sdk` with its data, and `win32com.shell`. Put an editable `rules\` next to the exe.
+- [x] `build.py` builds, copies `dist/DataKeepr` to the scratch directory and, with `PATH` reduced to `System32`, runs there:
   1. `DataKeepr.exe help`;
   2. `DataKeepr.exe scan <fixture> --out <dir> --no-ai`, then compares the lists with the same scan run from source;
   3. `DataKeepr.exe ui`, then requests `/` and `/api/scan`;
   4. a Jev check without a key, which must name `TYPESAFE_API_KEY` and not an import error.
 - [ ] **Owner step:** start it once on a PC without Python. The exe is not signed, so SmartScreen may warn.
-- [ ] Commit: `Build a standalone DataKeepr.exe`.
+- [x] Commit: `Build a standalone DataKeepr.exe`.
 
 ---
 
