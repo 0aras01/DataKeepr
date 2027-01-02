@@ -20,6 +20,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "ruff>=0.5"]
 ocr = ["pytesseract>=0.3.13"]
+build = ["pyinstaller>=6"]
 
 [project.scripts]
 DataKeepr = "partition_auditor.cli:main"

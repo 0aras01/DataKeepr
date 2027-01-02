@@ -124,6 +124,10 @@ set PARTITION_AUDITOR_SCALE_FILES=100000
 .venv\Scripts\python -m pytest tests/test_scale.py -q
 ```
 
+### Standalone DataKeepr.exe
+
+`uv pip install -e ".[build]"` then `.venv\Scripts\python packaging\build.py` builds a one-folder `dist\DataKeepr\DataKeepr.exe` with a console window that works without Python installed. An editable `rules\` folder sits next to the exe; the web page and the rule YAMLs are bundled. Double-clicking the exe (no arguments) opens the local page on `%LOCALAPPDATA%\DataKeepr\audit`; `DataKeepr.exe help` and the other commands work as in the source checkout. `build.py` also copies the folder to a scratch directory and checks `help`, a scan against the source build, the page and a Jev check with no key there. The exe is not signed, so Windows SmartScreen may warn.
+
 ## Tests
 
 OCR and video metadata are optional. Install [Tesseract](https://github.com/UB-Mannheim/tesseract/wiki) on Windows with the Polish and English language data, put `tesseract.exe` on `PATH`, then `uv pip install -e ".[ocr]"`. Install FFmpeg the same way if you want `ffprobe` duration and codec info. When either program is missing, the scan still finishes and `extraction.md` says so. Model selection and `list-models` belong to a later stage.
