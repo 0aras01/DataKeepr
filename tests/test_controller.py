@@ -280,17 +280,17 @@ def test_cli_help_lists_commands_and_one_command(capsys: pytest.CaptureFixture[s
     assert "list-models" in listed.out
     assert "ui" in listed.out
     assert "examples:" in listed.out
-    assert "partition-auditor scan D:\\ --out E:\\audit" in listed.out
+    assert "DataKeepr scan D:\\ --out E:\\audit" in listed.out
     assert main(["help", "scan"]) == 0
     scan_help = capsys.readouterr()
     assert "--fast" in scan_help.out
     assert "--out" in scan_help.out
     assert "never written" in scan_help.out
-    assert "partition-auditor scan D:\\Tree --out E:\\audit --no-ai --fast" in scan_help.out
+    assert "DataKeepr scan D:\\Tree --out E:\\audit --no-ai --fast" in scan_help.out
     assert main(["help", "ui"]) == 0
     ui_help = capsys.readouterr()
     assert "127.0.0.1" in ui_help.out
-    assert "partition-auditor ui --out E:\\audit" in ui_help.out
+    assert "DataKeepr ui --out E:\\audit" in ui_help.out
     with pytest.raises(SystemExit) as exc:
         main(["help", "nope"])
     assert exc.value.code == 2

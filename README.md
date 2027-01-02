@@ -1,4 +1,4 @@
-# Partition Auditor
+# DataKeepr
 
 Read-only, AI-assisted safety audit of an old Windows 10 partition before it is deleted.
 
@@ -27,14 +27,14 @@ Design: [`FINAL_PLAN.md`](Docs/FINAL_PLAN.md).
 ## Usage
 
 ```text
-partition-auditor scan D:\ --out E:\audit [--sha256 all|lists] [--no-resume] [--no-ai] [--fast] [--base-url http://127.0.0.1:8888/v1] [--model qwen3-4b] [--model-pass2 qwen3-8b] [--batch-size 10] [--timeout 60] [--temperature 0] [--temperature-pass2 0] [--parallel-requests 1] [--folder-provider chat|jev] [--jev-model jev-latest] [--api-key KEY]
-partition-auditor list-models [--base-url http://127.0.0.1:8888/v1]
-partition-auditor report --out E:\audit
-partition-auditor export --out E:\audit --to F:\rescue --select list1|keep [--format folder|7z] [--compression fast|normal|store] [--volume-size 4g]
-partition-auditor help
-partition-auditor help scan
-partition-auditor benchmark --out E:\bench
-partition-auditor benchmark --source D:\Tree --out E:\bench
+DataKeepr scan D:\ --out E:\audit [--sha256 all|lists] [--no-resume] [--no-ai] [--fast] [--base-url http://127.0.0.1:8888/v1] [--model qwen3-4b] [--model-pass2 qwen3-8b] [--batch-size 10] [--timeout 60] [--temperature 0] [--temperature-pass2 0] [--parallel-requests 1] [--folder-provider chat|jev] [--jev-model jev-latest] [--api-key KEY]
+DataKeepr list-models [--base-url http://127.0.0.1:8888/v1]
+DataKeepr report --out E:\audit
+DataKeepr export --out E:\audit --to F:\rescue --select list1|keep [--format folder|7z] [--compression fast|normal|store] [--volume-size 4g]
+DataKeepr help
+DataKeepr help scan
+DataKeepr benchmark --out E:\bench
+DataKeepr benchmark --source D:\Tree --out E:\bench
 ```
 
 The endpoint is OpenAI-compatible. Pass 1 uses `--model` (default `qwen3-4b`). Files that are still uncertain go to `--model-pass2` (default `qwen3-8b`). The API key is `--api-key`, then `PARTITION_AUDITOR_API_KEY`, then `~/.unsloth/api_key` (or the Unsloth cache / Windows Local AppData copy). A local server that does not check keys can be used with an empty key. `--temperature` sets the sampling temperature of every request (default 0); `--temperature-pass2` sets it for the pass-2 model, which also runs the folder pass, when that model differs from the pass-1 model (default: `--temperature`). Some hosted models accept only their default temperature 1; for repeatable decisions give pass 2 a model that accepts 0 and `--temperature-pass2 0`.
@@ -50,12 +50,12 @@ OCR and video metadata are optional. Install [Tesseract](https://github.com/UB-M
 Open a page that listens only on this computer. It can start a scan, record which files you want to keep, and export files to another disk. It has no way to delete, move, or rename anything on the scanned disk.
 
 ```text
-partition-auditor ui --out E:\audit
-partition-auditor ui --out E:\audit --port 8765
-partition-auditor ui --out E:\audit --source D:\ --model qwen3-4b --model-pass2 qwen3-8b [--sha256 all|lists] [--no-resume] [--no-ai] [--base-url URL] [--batch-size 10] [--timeout 60] [--temperature 0] [--temperature-pass2 0] [--parallel-requests 1] [--folder-provider chat|jev] [--jev-model jev-latest] [--api-key KEY]
+DataKeepr ui --out E:\audit
+DataKeepr ui --out E:\audit --port 8765
+DataKeepr ui --out E:\audit --source D:\ --model qwen3-4b --model-pass2 qwen3-8b [--sha256 all|lists] [--no-resume] [--no-ai] [--base-url URL] [--batch-size 10] [--timeout 60] [--temperature 0] [--temperature-pass2 0] [--parallel-requests 1] [--folder-provider chat|jev] [--jev-model jev-latest] [--api-key KEY]
 ```
 
-The browser opens at `http://127.0.0.1:8765/`; when another program holds that port, the page takes the next free one up to 8775 and the console prints its address. A `--port` that is taken stops with a message instead. The page answers only itself: a request from another site (another `Host` or `Origin`, or a POST that is not JSON) is refused, so a web page cannot start a scan or an export through it. An output folder without a scan is left untouched; the page says there is no scan in it yet. The scan form uses the same options as `partition-auditor scan`: source, output directory, `--sha256 all|lists`, resume, `--no-ai`, base URL, both model ids, folder labels (pass-2 model or Jev), API key, batch size, timeout, both temperatures, and parallel requests. Options given to `partition-auditor ui` fill the form each time the page opens; options left out keep the values the page remembers, and a running scan always shows its own settings. `--api-key` stays in the program and is never sent to the page: a scan uses it when the API key field is empty. Under "Model and extra settings", Load models asks the endpoint which models it serves and offers them in the model fields, and Check sends each model the short test request that the scan sends at its start (no file data). Start runs that scan. Pause holds it after the current file is saved under the output directory, and Continue goes on from there. Stop ends it the way Ctrl+C does: the output database is marked interrupted and a later scan can resume. The page shows whether the scan is idle, running, paused, stopped, finished, or failed, how many files have been processed, the current phase, and errors. A preview pass counts the source files first (`counting` phase), so the console and the page draw a progress bar against a real total: the walk shows files seen so far, the content phase shows files read, and each model pass shows batches finished and the first file of the batch the model is reading; when a phase has no total the bar slides instead. While a phase has a total, the page also shows an estimate of the time left (ETA) and the browser tab title carries the progress. The scanned disk is only read.
+The browser opens at `http://127.0.0.1:8765/`; when another program holds that port, the page takes the next free one up to 8775 and the console prints its address. A `--port` that is taken stops with a message instead. The page answers only itself: a request from another site (another `Host` or `Origin`, or a POST that is not JSON) is refused, so a web page cannot start a scan or an export through it. An output folder without a scan is left untouched; the page says there is no scan in it yet. The scan form uses the same options as `DataKeepr scan`: source, output directory, `--sha256 all|lists`, resume, `--no-ai`, base URL, both model ids, folder labels (pass-2 model or Jev), API key, batch size, timeout, both temperatures, and parallel requests. Options given to `DataKeepr ui` fill the form each time the page opens; options left out keep the values the page remembers, and a running scan always shows its own settings. `--api-key` stays in the program and is never sent to the page: a scan uses it when the API key field is empty. Under "Model and extra settings", Load models asks the endpoint which models it serves and offers them in the model fields, and Check sends each model the short test request that the scan sends at its start (no file data). Start runs that scan. Pause holds it after the current file is saved under the output directory, and Continue goes on from there. Stop ends it the way Ctrl+C does: the output database is marked interrupted and a later scan can resume. The page shows whether the scan is idle, running, paused, stopped, finished, or failed, how many files have been processed, the current phase, and errors. A preview pass counts the source files first (`counting` phase), so the console and the page draw a progress bar against a real total: the walk shows files seen so far, the content phase shows files read, and each model pass shows batches finished and the first file of the batch the model is reading; when a phase has no total the bar slides instead. While a phase has a total, the page also shows an estimate of the time left (ETA) and the browser tab title carries the progress. The scanned disk is only read.
 
 ### Pages
 
@@ -73,7 +73,7 @@ The Folders button switches the list to a folder view: the folders directly belo
 
 The browser remembers, under one entry `partition-auditor-ui` of its local storage: the theme, the collapsed sidebar and details panel, Items on page, Hide reviewed, the column widths, the list, the Owner filter and the folder you are in, the scan form (source, SHA-256, resume, no AI, base URL, models, batch size, timeout, temperatures, parallel requests), the export destination and the export format, compression and split size. The output folder and the API key are not remembered. These remembered copies stay in the local storage of this browser on this computer; the scan and export choices are sent to the program when you start a scan or an export.
 
-Rebuild reports (or `partition-auditor report --out E:\audit`) rewrites the report files from the database with the marks: `files.csv` gets an `owner_decision` column, `keep_review.md` shows "Owner: keep" or "Owner: not needed" under a marked file, `report.md` has the line "Marked by the owner", and `summary.json` has `owner`. It also rewrites the other reports and `inventory.md`. It is refused while a scan is running or paused, and `report` must not be run while a scan writes to the same folder. The scanned disk is only read for it (thumbnails).
+Rebuild reports (or `DataKeepr report --out E:\audit`) rewrites the report files from the database with the marks: `files.csv` gets an `owner_decision` column, `keep_review.md` shows "Owner: keep" or "Owner: not needed" under a marked file, `report.md` has the line "Marked by the owner", and `summary.json` has `owner`. It also rewrites the other reports and `inventory.md`. It is refused while a scan is running or paused, and `report` must not be run while a scan writes to the same folder. The scanned disk is only read for it (thumbnails).
 
 ### Export
 
@@ -92,7 +92,7 @@ Format 7z: one new non-solid archive `partition-audit-YYYYMMDD-HHMMSS.7z` in the
 The same from the command line, without the page:
 
 ```text
-partition-auditor export --out E:\audit --to F:\rescue --select list1|keep [--format folder|7z] [--compression fast|normal|store] [--volume-size 4g]
+DataKeepr export --out E:\audit --to F:\rescue --select list1|keep [--format folder|7z] [--compression fast|normal|store] [--volume-size 4g]
 ```
 
 `--select` is required (there is no default); `list1` and `keep` mean the same as the first two choices above (there is no command line equivalent of Selected files). A progress line is printed every 2 seconds. Exit codes: 0 when nothing failed; 1 when some files failed or changed since the scan, or the export failed after it started; 2 when the export was refused (a destination inside the source, not enough free space, 7-Zip missing for 7z, nothing to export, an invalid option, or no scan database under `--out`); 130 after Ctrl+C, which stops the export the way Stop does.
@@ -105,14 +105,14 @@ Do a dry run on a small folder before the old Windows partition. The program onl
 uv venv --python 3.12 .venv
 .venv\Scripts\activate
 uv pip install -e ".[dev]"
-partition-auditor scan C:\Temp\audit-sample --out E:\audit-sample --no-ai
+DataKeepr scan C:\Temp\audit-sample --out E:\audit-sample --no-ai
 ```
 
 Open `E:\audit-sample\report.html`. Check that List 1 contains the personal files you expect and that List 2 does not. When that looks right, scan the real partition. Point `--out` at a disk that is not the one being scanned, and leave enough free space for the database and reports.
 
 ```text
-partition-auditor scan D:\ --out E:\audit --base-url http://127.0.0.1:8888/v1 --model qwen3-4b --model-pass2 qwen3-8b
-partition-auditor scan D:\ --out E:\audit --folder-provider jev   # folders labelled by Jev, files by the pass models
+DataKeepr scan D:\ --out E:\audit --base-url http://127.0.0.1:8888/v1 --model qwen3-4b --model-pass2 qwen3-8b
+DataKeepr scan D:\ --out E:\audit --folder-provider jev   # folders labelled by Jev, files by the pass models
 ```
 
 Ctrl+C or closing the window stops the run and marks it interrupted. Start the same command again to resume: files already stored are not read a second time, and the finished database matches a run that was not stopped. `kill -9` cannot flush the last file, but the next resume still continues from the last committed record. If `E:\audit\database\file_audit.sqlite` is corrupt or locked, or the output disk is full, the scan stops with an error and does not change `D:\`.

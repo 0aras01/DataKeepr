@@ -1,5 +1,5 @@
 [project]
-name = "partition-auditor"
+name = "datakeepr"
 version = "0.1.0"
 description = "Read-only, AI-assisted safety audit of an old Windows partition before deletion"
 readme = "README.md"
@@ -22,6 +22,7 @@ dev = ["pytest>=8.0", "ruff>=0.5"]
 ocr = ["pytesseract>=0.3.13"]
 
 [project.scripts]
+DataKeepr = "partition_auditor.cli:main"
 partition-auditor = "partition_auditor.cli:main"
 
 [build-system]

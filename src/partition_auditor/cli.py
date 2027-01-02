@@ -1,4 +1,4 @@
-"""Command line entry point. `partition-auditor scan SOURCE --out OUTPUT`."""
+"""Command line entry point. `DataKeepr scan SOURCE --out OUTPUT`."""
 
 from __future__ import annotations
 
@@ -100,16 +100,16 @@ def _form_preset(args: argparse.Namespace) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="partition-auditor",
+        prog="DataKeepr",
         description="Read-only audit of a partition. Nothing on the source is written, moved, or renamed.",
         epilog=_examples(
-            "partition-auditor scan D:\\ --out E:\\audit",
-            "partition-auditor scan D:\\ --out E:\\audit --no-ai --fast",
-            "partition-auditor list-models",
-            "partition-auditor ui --out E:\\audit",
-            "partition-auditor benchmark --out E:\\bench",
-            "partition-auditor export --out E:\\audit --to F:\\rescue --select list1",
-            "partition-auditor help scan",
+            "DataKeepr scan D:\\ --out E:\\audit",
+            "DataKeepr scan D:\\ --out E:\\audit --no-ai --fast",
+            "DataKeepr list-models",
+            "DataKeepr ui --out E:\\audit",
+            "DataKeepr benchmark --out E:\\bench",
+            "DataKeepr export --out E:\\audit --to F:\\rescue --select list1",
+            "DataKeepr help scan",
         ),
         formatter_class=_FORMAT,
     )
@@ -122,10 +122,10 @@ def main(argv: list[str] | None = None) -> int:
             "The source is never written. --out must not be inside the source."
         ),
         epilog=_examples(
-            "partition-auditor scan D:\\ --out E:\\audit",
-            "partition-auditor scan D:\\Tree --out E:\\audit --no-ai --fast",
-            "partition-auditor scan D:\\ --out E:\\audit --sha256 all --no-resume",
-            "partition-auditor scan D:\\ --out E:\\audit --folder-provider jev",
+            "DataKeepr scan D:\\ --out E:\\audit",
+            "DataKeepr scan D:\\Tree --out E:\\audit --no-ai --fast",
+            "DataKeepr scan D:\\ --out E:\\audit --sha256 all --no-resume",
+            "DataKeepr scan D:\\ --out E:\\audit --folder-provider jev",
         ),
         formatter_class=_FORMAT,
     )
@@ -142,8 +142,8 @@ def main(argv: list[str] | None = None) -> int:
         help="List model ids on the local endpoint.",
         description="Print one model id per line from the OpenAI-compatible endpoint.",
         epilog=_examples(
-            "partition-auditor list-models",
-            "partition-auditor list-models --base-url http://127.0.0.1:8888/v1",
+            "DataKeepr list-models",
+            "DataKeepr list-models --base-url http://127.0.0.1:8888/v1",
         ),
         formatter_class=_FORMAT,
     )
@@ -160,9 +160,9 @@ def main(argv: list[str] | None = None) -> int:
             "the page remembers. --api-key stays in this program and is never sent to the page."
         ),
         epilog=_examples(
-            "partition-auditor ui --out E:\\audit",
-            "partition-auditor ui --out E:\\audit --port 8765",
-            "partition-auditor ui --out E:\\audit --source D:\\ --model qwen3-4b --model-pass2 qwen3-8b",
+            "DataKeepr ui --out E:\\audit",
+            "DataKeepr ui --out E:\\audit --port 8765",
+            "DataKeepr ui --out E:\\audit --source D:\\ --model qwen3-4b --model-pass2 qwen3-8b",
         ),
         formatter_class=_FORMAT,
     )
@@ -181,9 +181,9 @@ def main(argv: list[str] | None = None) -> int:
             "The model is not called. --out must not be inside the source."
         ),
         epilog=_examples(
-            "partition-auditor benchmark --out E:\\bench",
-            "partition-auditor benchmark --out E:\\bench --files 2000",
-            "partition-auditor benchmark --source D:\\Tree --out E:\\bench",
+            "DataKeepr benchmark --out E:\\bench",
+            "DataKeepr benchmark --out E:\\bench --files 2000",
+            "DataKeepr benchmark --source D:\\Tree --out E:\\bench",
         ),
         formatter_class=_FORMAT,
     )
@@ -201,7 +201,7 @@ def main(argv: list[str] | None = None) -> int:
             "(keep_review.md, files.csv, report.html and the others) with the keep / not needed marks. "
             "The scanned source is not touched. Do not run it while a scan writes to the same folder."
         ),
-        epilog=_examples("partition-auditor report --out E:\\audit"),
+        epilog=_examples("DataKeepr report --out E:\\audit"),
         formatter_class=_FORMAT,
     )
     report.add_argument("--out", required=True, help="Audit directory that holds database/file_audit.sqlite")
@@ -215,9 +215,9 @@ def main(argv: list[str] | None = None) -> int:
             "1 when some files failed, 2 when the export was refused, 130 after Ctrl+C."
         ),
         epilog=_examples(
-            "partition-auditor export --out E:\\audit --to F:\\rescue --select list1",
-            "partition-auditor export --out E:\\audit --to F:\\rescue --select keep --format 7z",
-            "partition-auditor export --out E:\\audit --to F:\\rescue --select list1 --format 7z --volume-size 4g",
+            "DataKeepr export --out E:\\audit --to F:\\rescue --select list1",
+            "DataKeepr export --out E:\\audit --to F:\\rescue --select keep --format 7z",
+            "DataKeepr export --out E:\\audit --to F:\\rescue --select list1 --format 7z --volume-size 4g",
         ),
         formatter_class=_FORMAT,
     )
@@ -237,8 +237,8 @@ def main(argv: list[str] | None = None) -> int:
         help="Show this help, or help for one command.",
         description="With no topic, list the commands and a few examples. With a topic, show that command.",
         epilog=_examples(
-            "partition-auditor help",
-            "partition-auditor help scan",
+            "DataKeepr help",
+            "DataKeepr help scan",
         ),
         formatter_class=_FORMAT,
     )
