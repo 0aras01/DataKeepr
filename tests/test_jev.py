@@ -36,9 +36,14 @@ def _db(tmp_path: Path, *records) -> Database:
 class FakeJev:
     """Stands in for TypeSafeClient: answers the "role" question per folder path."""
 
-    def __init__(self, roles: dict[str, str], *, error: Exception | None = None) -> None:
+    def __init__(
+        self, roles: dict[str, str], *, error: Exception | None = None, confidence: float | None = None,
+        probabilities: dict | None = None,
+    ) -> None:
         self.roles = roles
         self.error = error
+        self.confidence = confidence
+        self.probabilities = probabilities
         self.calls: list[dict] = []
 
     def system_one(self, *, state, questions, model=None, timeout=None):
@@ -46,7 +51,15 @@ class FakeJev:
             raise self.error
         self.calls.append({"state": state, "questions": questions, "model": model, "timeout": timeout})
         answer = self.roles.get(state["path"])
-        choices = {"role": SimpleNamespace(choice=answer)} if answer else {}
+        if not answer:
+            choices = {}
+        else:
+            extra = {}
+            if self.confidence is not None:
+                extra["confidence"] = self.confidence
+            if self.probabilities is not None:
+                extra["probabilities"] = self.probabilities
+            choices = {"role": SimpleNamespace(choice=answer, **extra)}
         return SimpleNamespace(choices=choices)
 
 
@@ -67,7 +80,13 @@ def test_jev_folder_pass_stores_roles_and_reuses_the_cache(tmp_path: Path):
     fake = FakeJev({"D:\\Trip": "user_content", "D:\\Build": "reproducible"})
     config = _jev_config()
     assert run_folder_pass(db, config, JevFolderClient(config, sdk=fake)) == (2, 2)
-    assert _role(db, photo.path)["folder_role"] == {"role": "user_content", "what": "", "named_unique": False}
+    assert _role(db, photo.path)["folder_role"] == {
+        "role": "user_content",
+        "what": "",
+        "named_unique": False,
+        "confidence": None,
+        "probabilities": None,
+    }
     assert _role(db, build.path)["folder_role"]["role"] == "reproducible"
     assert [call["model"] for call in fake.calls] == ["jev-1", "jev-1"]
     assert sorted(call["state"]["path"] for call in fake.calls) == ["D:\\Build", "D:\\Trip"]
@@ -78,6 +97,47 @@ def test_jev_folder_pass_stores_roles_and_reuses_the_cache(tmp_path: Path):
         2,
         2,
     )  # cached under the Jev model id; the folders are not asked again
+    db.close()
+
+
+def test_jev_confidence_and_probabilities_survive_pass_and_cache(tmp_path: Path):
+    photo = _rec("Trip/IMG_1.jpg")
+    build = _rec("Build/out.bin")
+    db = _db(tmp_path, photo, build)
+    fake = FakeJev(
+        {"D:\\Trip": "user_content", "D:\\Build": "reproducible"},
+        confidence=0.93,
+        probabilities={"user_content": 0.05, "reproducible": 0.93, "mixed": 0.01, "unknown": 0.01},
+    )
+    config = _jev_config()
+    run_folder_pass(db, config, JevFolderClient(config, sdk=fake))
+    assert _role(db, build.path)["folder_role"]["confidence"] == 0.93
+    assert _role(db, build.path)["folder_role"]["probabilities"] == {
+        "user_content": 0.05,
+        "reproducible": 0.93,
+        "mixed": 0.01,
+        "unknown": 0.01,
+    }
+    # A second run on the same audit reads the cache and keeps both values.
+    assert run_folder_pass(db, config, JevFolderClient(config, sdk=FakeJev({}, error=AssertionError("no ask")))) == (
+        2,
+        2,
+    )
+    assert _role(db, build.path)["folder_role"]["confidence"] == 0.93
+    assert _role(db, build.path)["folder_role"]["probabilities"]["reproducible"] == 0.93
+    db.close()
+
+
+@pytest.mark.parametrize(
+    "confidence",
+    [None, "high", -0.1, 1.01, True],  # missing / non-numeric / out of range / bool
+)
+def test_a_missing_or_bad_confidence_becomes_none(tmp_path: Path, confidence):
+    rec = _rec("A/x.dat")
+    db = _db(tmp_path, rec)
+    kwargs = {} if confidence is None else {"confidence": confidence}
+    run_folder_pass(db, _jev_config(), JevFolderClient(_jev_config(), sdk=FakeJev({"D:\\A": "reproducible"}, **kwargs)))
+    assert _role(db, rec.path)["folder_role"]["confidence"] is None
     db.close()
 
 

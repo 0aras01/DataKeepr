@@ -43,13 +43,23 @@ def test_folder_input_lists_names_with_caps():
 
 
 def test_folder_answer_validation():
-    answer = {"path": "D:\\g", "role": "reproducible", "what": " installed game ", "unique": ["Save/", 3, ""]}
+    answer = {
+        "path": "D:\\g",
+        "role": "reproducible",
+        "what": " installed game ",
+        "unique": ["Save/", 3, ""],
+        "confidence": 0.91,
+        "probabilities": {"reproducible": 0.91},
+    }
     assert validate_folder_answer(answer, "D:\\g") == {
         "path": "D:\\g",
         "role": "reproducible",
         "what": "installed game",
         "unique": ["save"],
+        "confidence": 0.91,
+        "probabilities": {"reproducible": 0.91},
     }
+    assert validate_folder_answer({"path": "D:\\g", "role": "reproducible", "confidence": 1.5}, "D:\\g")["confidence"] is None
     assert validate_folder_answer({"path": "D:\\other", "role": "mixed"}, "D:\\g") is None
     assert validate_folder_answer({"path": "D:\\g", "role": "personal"}, "D:\\g") is None
     assert validate_folder_answer(["not", "a", "dict"], "D:\\g") is None
@@ -83,7 +93,13 @@ def test_folder_pass_stores_roles_and_reuses_the_cache(tmp_path: Path):
     assert run_folder_pass(db, config, client) == (2, 2)
     assert client.calls == ["strong"]  # both folders fit in one request
     stored = db.get_file(photo.path)
-    assert stored.evidence["folder_role"] == {"role": "user_content", "what": "trip photos", "named_unique": True}
+    assert stored.evidence["folder_role"] == {
+        "role": "user_content",
+        "what": "trip photos",
+        "named_unique": True,
+        "confidence": None,
+        "probabilities": None,
+    }
     inner = db.get_file(deep.path)
     assert inner.evidence["folder_role"]["named_unique"] is False
     assert inner.evidence["ancestor_roles"] == [{"path": "D:\\Trip", "role": "user_content", "what": "trip photos"}]

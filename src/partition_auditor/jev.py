@@ -54,10 +54,19 @@ class JevFolderClient:
         for item in _folders_from(messages):
             role = self._ask(model, item, timeout)
             if role is not None:
-                results.append({"path": item["path"], "role": role, "what": "", "unique": []})
+                results.append(
+                    {
+                        "path": item["path"],
+                        "role": role["role"],
+                        "what": "",
+                        "unique": [],
+                        "confidence": role["confidence"],
+                        "probabilities": role["probabilities"],
+                    }
+                )
         return json.dumps({"results": results}, ensure_ascii=False)
 
-    def _ask(self, model: str, folder: dict, timeout: float) -> str | None:
+    def _ask(self, model: str, folder: dict, timeout: float) -> dict | None:
         client = self._sdk_client()
         with self._lock:
             if self._question is None:
@@ -69,7 +78,14 @@ class JevFolderClient:
         except Exception as exc:
             raise _translate(exc) from exc
         choice = getattr(answer, "choice", None)
-        return choice if isinstance(choice, str) else None
+        if not isinstance(choice, str):
+            return None
+        confidence = _confidence(getattr(answer, "confidence", None))
+        return {
+            "role": choice,
+            "confidence": confidence,
+            "probabilities": _probabilities(getattr(answer, "probabilities", None)),
+        }
 
     def _sdk_client(self):
         if self._client is None:
@@ -86,6 +102,25 @@ class JevFolderClient:
                     except Exception as exc:
                         raise LLMUnreachable(f"the Jev client could not start: {exc}") from exc
         return self._client
+
+
+def _confidence(value) -> float | None:
+    """A number in [0, 1]; anything else (including a missing value) is None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = float(value)
+    return value if 0.0 <= value <= 1.0 else None
+
+
+def _probabilities(value) -> dict | None:
+    """A dict of role -> numeric probability; anything else is None."""
+    if not isinstance(value, dict):
+        return None
+    cleaned = {}
+    for key, item in value.items():
+        if isinstance(key, str) and isinstance(item, (int, float)) and not isinstance(item, bool):
+            cleaned[key] = float(item)
+    return cleaned or None
 
 
 def check_jev(config, client) -> None:
