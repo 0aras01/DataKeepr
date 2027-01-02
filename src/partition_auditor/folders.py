@@ -131,7 +131,8 @@ def run_folder_pass(
             folder_path = rec.path[: len(rec.path) - len(rec.name)].rstrip("\\/")
             wanted.setdefault(folder_of(rec.rel_path), folder_path)
     inputs = folder_inputs(records, wanted)
-    model = config.model_pass2
+    # With folder_provider="jev" the cache keys and the requests name the Jev model instead.
+    model = config.model_jev if config.folder_provider == "jev" else config.model_pass2
     roles: dict[str, dict] = {}
     queue: list[tuple[str, dict, str]] = []
     for rel, item in inputs.items():

@@ -59,6 +59,18 @@ def _add_scan_settings(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="Model requests sent at once (1-8, default 1). A remote gateway may take 4; a local GPU server gains nothing.",
     )
+    parser.add_argument(
+        "--folder-provider",
+        choices=("chat", "jev"),
+        default=None,
+        help="Folder pass: chat (default, the pass-2 model) or jev (TypeSafe Jev). Jev needs typesafe-sdk "
+        "and TYPESAFE_API_KEY.",
+    )
+    parser.add_argument(
+        "--jev-model",
+        default=None,
+        help="Jev model id for --folder-provider jev. Empty uses the rules-file default (jev-latest).",
+    )
     parser.add_argument("--no-ai", action="store_true", help="Skip the model. Rules still run; manual-review formats stay flagged.")
 
 
@@ -75,6 +87,8 @@ def _form_preset(args: argparse.Namespace) -> dict:
         "temperature": args.temperature,
         "temperature_pass2": args.temperature_pass2,
         "parallel_requests": args.parallel_requests,
+        "folder_provider": args.folder_provider,
+        "jev_model": args.jev_model,
     }
     preset = {key: value for key, value in given.items() if value is not None}
     if args.no_resume:
@@ -111,6 +125,7 @@ def main(argv: list[str] | None = None) -> int:
             "partition-auditor scan D:\\ --out E:\\audit",
             "partition-auditor scan D:\\Tree --out E:\\audit --no-ai --fast",
             "partition-auditor scan D:\\ --out E:\\audit --sha256 all --no-resume",
+            "partition-auditor scan D:\\ --out E:\\audit --folder-provider jev",
         ),
         formatter_class=_FORMAT,
     )
@@ -264,6 +279,8 @@ def main(argv: list[str] | None = None) -> int:
             temperature=args.temperature,
             temperature_pass2=args.temperature_pass2,
             parallel_requests=args.parallel_requests,
+            folder_provider=args.folder_provider,
+            model_jev=_model_override(args.jev_model),
         )
         summary = run_scan(
             args.source,

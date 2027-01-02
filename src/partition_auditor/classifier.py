@@ -217,6 +217,8 @@ class ClassifierConfig:
     prompt_version: int = PROMPT_VERSION
     endpoint_attempts: int = 3
     parallel_requests: int = 1  # model requests in flight at once; 1 = one after another
+    folder_provider: str = "chat"  # "jev" labels folders through the TypeSafe Jev model (jev.py)
+    model_jev: str = "jev-latest"  # Jev model id; TYPESAFE_API_KEY must be set
 
     def __post_init__(self) -> None:
         self.batch_size = min(50, max(1, int(self.batch_size)))
@@ -229,6 +231,10 @@ class ClassifierConfig:
         self.retry_batch_size = min(50, max(1, int(self.retry_batch_size)))
         self.endpoint_attempts = max(1, int(self.endpoint_attempts))
         self.parallel_requests = min(8, max(1, int(self.parallel_requests)))
+        self.folder_provider = str(self.folder_provider or "chat").strip().casefold()
+        if self.folder_provider not in {"chat", "jev"}:
+            raise ValueError("folder_provider must be 'chat' or 'jev'")
+        self.model_jev = str(self.model_jev or "jev-latest").strip()
 
     def pass2_temperature_applies(self, model: str) -> bool:
         # ponytail: chosen by model id, so one model shared by both passes gets --temperature.
@@ -253,6 +259,8 @@ def config_from_rules(path: Path | None = None, **overrides: Any) -> ClassifierC
         pass1_delete=float(data.get("pass1_confident_delete", 0.95)),
         model_pass1=str(saved_models.get("pass1") or ClassifierConfig.model_pass1).strip(),
         model_pass2=str(saved_models.get("pass2") or ClassifierConfig.model_pass2).strip(),
+        folder_provider=str(data.get("folder_provider") or ClassifierConfig.folder_provider).strip(),
+        model_jev=str(saved_models.get("jev") or ClassifierConfig.model_jev).strip(),
     )
     for key, value in overrides.items():
         if value is not None:

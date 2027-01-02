@@ -10,6 +10,12 @@ pass1_confident_delete: 0.95          # pass 1 may finish a file as DELETE candi
 models:
   pass1: unsloth/Qwen3.5-2B-GGUF
   pass2: Qwen/Qwen3-8B-GGUF
+  # Jev model id for folder_provider: jev (CLI --jev-model overrides):
+  # jev: jev-latest
+# The folder pass labels folders with the pass-2 chat model by default. "jev" sends
+# it to the TypeSafe Jev model instead (needs typesafe-sdk and TYPESAFE_API_KEY;
+# labels only: no folder description, no named-unique files). CLI --folder-provider overrides.
+folder_provider: chat
 # Sub-categories of List 1.
 list1_subcategories: [KEEP_HIGH_VALUE, REVIEW_POSSIBLE_VALUE, REVIEW_UNSCANNED, REVIEW_DUPLICATE]
 # Register 3 statuses.

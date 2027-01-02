@@ -32,6 +32,7 @@ from .engine import DecisionContext, decide_all, decided_without_model, load_rul
 from .folders import run_folder_pass
 from .installation import write_installation
 from .inventory import write_inventory, write_inventory_status
+from .jev import JevFolderClient, check_jev
 from .manual_review import apply_manual_review, is_manual_review
 from .models import FileRecord
 from .ntfs import PosixMetadataCollector, WindowsMetadataCollector
@@ -303,6 +304,7 @@ def run_scan(
     enable_ai: bool = False,
     ai_config: ClassifierConfig | None = None,
     ai_client=None,
+    jev_client=None,
     on_record: Callable[[FileRecord], None] | None = None,
     control: ScanControl | None = None,
     mode: str = "full",
@@ -328,10 +330,17 @@ def run_scan(
     config = ai_config or ClassifierConfig()
     stats = RequestStats()
     client = MeasuredClient(ai_client or UrllibChatClient(config), stats)
+    # folder_provider="jev": the folder pass goes to the TypeSafe Jev API; the file passes keep the
+    # chat endpoint. An injected ai_client without a jev_client still answers every phase itself.
+    folder_client = client
+    if enable_ai and mode == "full" and config.folder_provider == "jev" and (jev_client is not None or ai_client is None):
+        folder_client = MeasuredClient(jev_client or JevFolderClient(config), stats)
     if enable_ai and mode == "full" and ai_client is None:
         stats.phase = "check"
         # Fail fast: an unreachable model stops the scan before anything is written.
         check_endpoint(config, client=client)
+        if folder_client is not client:
+            check_jev(config, folder_client)
     output_path = Path(output)
     output_path.mkdir(parents=True, exist_ok=True)
     database_path = output_path / "database" / "file_audit.sqlite"
@@ -451,7 +460,7 @@ def run_scan(
                 with_role, judged = run_folder_pass(
                     db,
                     config,
-                    client,
+                    folder_client,
                     skip_paths=skip,
                     on_progress=(
                         None if control is None and log is None else _classify_progress(control, log, "folders")

@@ -14,6 +14,7 @@ dependencies = [
     "pillow>=10.0",
     "pdfminer.six>=20231228",
     "mutagen>=1.47",
+    "typesafe-sdk>=0.7.6",
 ]
 
 [project.optional-dependencies]
@@ -37,3 +38,5 @@ addopts = "-q"
 [tool.ruff]
 line-length = 120
 target-version = "py312"
+
+
