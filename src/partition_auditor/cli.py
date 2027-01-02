@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import time
 from pathlib import Path
@@ -98,7 +99,27 @@ def _form_preset(args: argparse.Namespace) -> dict:
     return preset
 
 
+def _default_audit_out() -> Path:
+    """Where a double-clicked DataKeepr keeps its audit: %LOCALAPPDATA%\\DataKeepr\\audit."""
+    base = os.environ.get("LOCALAPPDATA")
+    root = Path(base) if base else Path.home() / "AppData" / "Local"
+    return root / "DataKeepr" / "audit"
+
+
+def _open_page() -> int:
+    try:
+        serve_ui(_default_audit_out())
+    except OSError as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    if argv is None:
+        argv = sys.argv[1:]
+    if not argv:
+        return _open_page()
     parser = argparse.ArgumentParser(
         prog="DataKeepr",
         description="Read-only audit of a partition. Nothing on the source is written, moved, or renamed.",
