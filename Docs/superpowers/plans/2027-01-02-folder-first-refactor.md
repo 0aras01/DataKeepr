@@ -162,21 +162,21 @@ def jev_state(node: FolderNode, tree: dict[str, FolderNode], *, max_names: int =
 
 **Files:** `jev.py`, `folders.py`, `tests/test_jev.py`.
 
-- [ ] Failing test: a fake answer with `confidence=0.93` and `probabilities={...}` comes back from `run_folder_pass` and from the cache with both values. A missing, non-numeric or out-of-range confidence becomes `None`.
-- [ ] `JevFolderClient` adds `confidence` and `probabilities` to each result; `validate_folder_answer` keeps them.
-- [ ] Change `_CACHE_PREFIX` to `"folder2:"`. Old entries have no confidence and would never get a label. Do not raise `PROMPT_VERSION`: it would also throw away every cached file answer.
-- [ ] Commit: `Keep the confidence of Jev's folder answers`.
+- [x] Failing test: a fake answer with `confidence=0.93` and `probabilities={...}` comes back from `run_folder_pass` and from the cache with both values. A missing, non-numeric or out-of-range confidence becomes `None`.
+- [x] `JevFolderClient` adds `confidence` and `probabilities` to each result; `validate_folder_answer` keeps them.
+- [x] Change `_CACHE_PREFIX` to `"folder2:"`. Old entries have no confidence and would never get a label. Do not raise `PROMPT_VERSION`: it would also throw away every cached file answer.
+- [x] Commit: `Keep the confidence of Jev's folder answers`.
 
 ### Task 0.6: Calibrate Jev on real folders
 
 **Files:** create `tools/jev_calibrate.py`, `tests/test_jev_calibrate.py`.
 
-- [ ] `count --out AUDIT`: how many folders the scan would ask about, for `folder_ask_groups` as planned and with code and text added. Sends nothing.
-- [ ] `sample --out AUDIT --to labels.csv -n 100`: a CSV of folders spread over top-level folders and sizes, with an empty `owner` column (`private`, `reproducible`, `mixed`).
-- [ ] `score --out AUDIT --labels labels.csv`: asks Jev and prints a table of owner label against Jev label per confidence band, the median and slowest request, and the token usage.
+- [x] `count --out AUDIT`: how many folders the scan would ask about, for `folder_ask_groups` as planned and with code and text added. Sends nothing.
+- [x] `sample --out AUDIT --to labels.csv -n 100`: a CSV of folders spread over top-level folders and sizes, with an empty `owner` column (`private`, `reproducible`, `mixed`).
+- [x] `score --out AUDIT --labels labels.csv`: asks Jev and prints a table of owner label against Jev label per confidence band, the median and slowest request, and the token usage.
 - [ ] **Owner step:** fill in the CSV. `score` sends folder paths and file names to TypeSafe.
 - [ ] **Gate for Stage 2:** no folder the owner marked `private` or `mixed` gets `reproducible` >= 0.90. If one does, change the prompt or raise `folder_delete_confidence`, then score again. Write the result into this file.
-- [ ] Commit: `Add a calibration tool for folder labels`.
+- [x] Commit: `Add a calibration tool for folder labels`.
 
 ---
 
