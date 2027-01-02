@@ -20,6 +20,7 @@ import yaml
 from .authenticode import SIGNABLE
 from .manual_review import MANUAL_REVIEW_REASON, apply_manual_review, is_manual_review
 from .models import FileRecord
+from .paths import rules_dir
 
 _REGISTER3 = {
     "UNSCANNED_ACCESS_DENIED",
@@ -121,6 +122,8 @@ class RuleSet:
     near_low: float = 0.70
     near_high: float = 0.90
     old_file_years: float = 15.0
+    never_delete_exts: frozenset[str] = frozenset()
+    never_delete_dirs: tuple[str, ...] = ()
 
     def personal_exts(self) -> frozenset[str]:
         found: set[str] = set()
@@ -136,8 +139,7 @@ class RuleSet:
 
 
 def load_rules(path: Path | None = None) -> RuleSet:
-    root = Path(__file__).resolve().parents[2]
-    rules = root / "rules"
+    rules = rules_dir()
     system = yaml.safe_load((rules / "system_paths.yaml").read_text(encoding="utf-8")) or {}
     protected = yaml.safe_load((rules / "protected_paths.yaml").read_text(encoding="utf-8")) or {}
     types = yaml.safe_load((rules / "file_types.yaml").read_text(encoding="utf-8")) or {}
@@ -169,6 +171,8 @@ def load_rules(path: Path | None = None) -> RuleSet:
         near_low=float(band[0]),
         near_high=float(band[1]),
         old_file_years=float(decision.get("old_file_years", 15.0)),
+        never_delete_exts=frozenset(str(ext).casefold() for ext in (decision.get("never_delete_extensions") or [])),
+        never_delete_dirs=tuple(str(p) for p in (decision.get("never_delete_dirs_globs") or [])),
     )
 
 
@@ -248,13 +252,19 @@ def list2_blockers(rec: FileRecord, rules: RuleSet) -> list[str]:
         blockers.append("confidence below 0.90")
     if is_manual_review(rec.ext, rec.magic_type) or rec.evidence.get("manual_review"):
         blockers.append(MANUAL_REVIEW_REASON)
+    # A never-delete type or folder forbids List 2 whatever the model says. An
+    # exact duplicate stays exempt from the type rule (owner decision 2026-12-20:
+    # an identical copy of a file that stays loses nothing) but not from the
+    # folder rule.
+    exact = rec.evidence.get("rule") == "exact_duplicate"
+    if rec.ext in rules.never_delete_exts and not exact:
+        blockers.append("never-delete type")
+    if _in_never_delete_dir(_rel(rec), rules):
+        blockers.append("never-delete folder")
     # Build output is rebuilt from the project next to it: a protected area does not
     # hold it, and its .obj is a compiler object, not the 3D-model design type.
     build = rec.evidence.get("rule") == "build_output"
     fact = _is_fact(rec)
-    # An identical copy (same SHA-256) of a file that stays on List 1 loses nothing,
-    # whatever its type (owner decision 2026-12-20).
-    exact = rec.evidence.get("rule") == "exact_duplicate"
     if _is_personal(rec, rules) and not _is_cache_artifact(rec, rules) and not build and not exact:
         blockers.append("personal-type file")
     if (
@@ -783,6 +793,9 @@ def _apply_model(rec: FileRecord, rules: RuleSet) -> None:
     if blockers:
         # Otherwise the report shows only the model's case for deleting a REVIEW file.
         rec.reasons.append("safety rules blocked List 2: " + "; ".join(blockers))
+        # A blocked DELETE never reaches List 2, so decide_all's blocker pass would
+        # not have recorded them; keep them on the evidence here too.
+        rec.evidence["safety_blockers"] = blockers
     if verdict == "DELETE" and _is_very_old(rec, rules):
         rec.reasons.append(
             f"file is older than {rules.old_file_years:g} years — held for review instead of automatic deletion"
@@ -1200,6 +1213,11 @@ def _covered_by_app(rec: FileRecord, locations: list[str]) -> bool:
 
 def _under_name(rel: str, name: str) -> bool:
     return any(part.casefold() == name.casefold() for part in rel.split("/"))
+
+
+def _in_never_delete_dir(rel: str, rules: RuleSet) -> bool:
+    """True when the file sits below (or inside) a never-delete directory glob."""
+    return any(_under_glob(rel, pattern) for pattern in rules.never_delete_dirs)
 
 
 def _under_glob(rel: str, pattern: str) -> bool:

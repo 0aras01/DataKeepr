@@ -96,11 +96,28 @@ def test_the_check_reports_an_unreachable_endpoint(tmp_path: Path):
         assert "unreachable" in answer["error"]
 
 
+def test_the_check_uses_jev_when_the_folder_provider_is_jev(tmp_path: Path, monkeypatch):
+    seen = {}
+    ok = {"ok": True}
+
+    def fake_check_jev(config, client):
+        seen["model"] = config.model_jev
+        seen["key"] = config.jev_api_key
+
+    monkeypatch.setattr("partition_auditor.ui.check_jev", fake_check_jev)
+    with _served(make_server(tmp_path / "audit", 0)) as server:
+        body = {"folder_provider": "jev", "jev_model": "jev-2", "jev_api_key": "tsk-9"}
+        code, answer = _request(server, "POST", "/api/models/check", body)
+    assert code == 200
+    assert answer == ok
+    assert seen == {"model": "jev-2", "key": "tsk-9"}
+
+
 def test_the_form_has_the_model_list_and_the_check():
     for needle in ('id="model-ids"', 'list="model-ids"', 'id="scan-load-models"', 'id="scan-check"', 'id="model-check"'):
         assert needle in _PAGE, needle
 
 
 def test_the_page_shows_an_eta_and_the_progress_in_the_tab_title():
-    for needle in ("document.title", '"ETA "', "Done — Partition Auditor", "Stopped — Partition Auditor", "Partition Auditor"):
+    for needle in ("document.title", '"ETA "', "Done — DataKeepr", "Stopped — DataKeepr", "DataKeepr"):
         assert needle in _PAGE, needle

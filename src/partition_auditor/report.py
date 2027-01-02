@@ -21,7 +21,7 @@ _HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Partition Auditor report</title>
+<title>DataKeepr report</title>
 <style>
 body { font-family: sans-serif; margin: 2rem; }
 table { border-collapse: collapse; width: 100%; margin-bottom: 2rem; }
@@ -31,7 +31,7 @@ img.thumb { max-width: 120px; max-height: 80px; }
 </style>
 </head>
 <body>
-<h1>Partition Auditor</h1>
+<h1>DataKeepr</h1>
 <p>{{ headline }}</p>
 {% if ai_warning %}<p><strong>{{ ai_warning }}</strong></p>{% endif %}
 <p>Source <code>{{ source }}</code>. Nothing on that partition was modified.</p>
@@ -159,7 +159,7 @@ def write_decision_reports(
     (output / "report.md").write_text(
         "\n".join(
             [
-                "# Partition Auditor",
+                "# DataKeepr",
                 "",
                 headline,
                 "",

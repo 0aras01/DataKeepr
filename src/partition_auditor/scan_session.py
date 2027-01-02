@@ -25,6 +25,9 @@ _DEFAULT_SETTINGS = {
     "temperature_pass2": None,
     "parallel_requests": 1,
     "io_workers": 4,
+    "folder_provider": "chat",
+    "jev_model": "",
+    "jev_api_key": "",
 }
 
 
@@ -53,6 +56,9 @@ class ScanSettings:
     temperature: float | None = None  # None = the rules default (0)
     temperature_pass2: float | None = None  # None = temperature
     parallel_requests: int = 1
+    folder_provider: str = "chat"  # "jev" labels folders through the TypeSafe Jev model
+    jev_model: str | None = None  # Jev model id; empty uses the rules-file default
+    jev_api_key: str | None = None  # the TypeSafe key; empty = TYPESAFE_API_KEY. Never sent back to the page.
 
     def public(self) -> dict:
         timeout = self.timeout
@@ -71,6 +77,8 @@ class ScanSettings:
             "temperature_pass2": self.temperature_pass2,
             "parallel_requests": self.parallel_requests,
             "io_workers": self.io_workers,
+            "folder_provider": self.folder_provider,
+            "jev_model": self.jev_model or "",
         }
 
 
@@ -105,6 +113,11 @@ def parse_scan_settings(body: dict, *, default_output: Path) -> ScanSettings:
     parallel_requests = _integer(body, "parallel_requests", _DEFAULT_SETTINGS["parallel_requests"])
     if not 1 <= parallel_requests <= 8:
         raise ScanRequestError("parallel_requests must be from 1 to 8")
+    folder_provider = str(body.get("folder_provider") or _DEFAULT_SETTINGS["folder_provider"]).strip().casefold()
+    if folder_provider not in {"chat", "jev"}:
+        raise ScanRequestError("folder_provider must be 'chat' or 'jev'")
+    jev_model = _optional_text(body.get("jev_model"))
+    jev_api_key = _optional_text(body.get("jev_api_key"))
     io_workers = _integer(body, "io_workers", 4)
     if not 1 <= io_workers <= 32:
         raise ScanRequestError("io_workers must be from 1 to 32")
@@ -128,6 +141,9 @@ def parse_scan_settings(body: dict, *, default_output: Path) -> ScanSettings:
         temperature=temperature,
         temperature_pass2=temperature_pass2,
         parallel_requests=parallel_requests,
+        folder_provider=folder_provider,
+        jev_model=jev_model,
+        jev_api_key=jev_api_key,
     )
 
 
@@ -317,6 +333,9 @@ class ScanSession:
                     temperature=settings.temperature,
                     temperature_pass2=settings.temperature_pass2,
                     parallel_requests=settings.parallel_requests,
+                    folder_provider=settings.folder_provider,
+                    model_jev=settings.jev_model,
+                    jev_api_key=settings.jev_api_key,
                 ),
                 "control": control,
                 "log": ConsoleLog(sys.stderr),

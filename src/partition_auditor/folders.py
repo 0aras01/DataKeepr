@@ -27,7 +27,7 @@ ROLES = frozenset({"user_content", "reproducible", "mixed", "unknown"})
 MAX_FILES = 150
 MAX_SUBFOLDERS = 50
 FOLDERS_PER_REQUEST = 5
-_CACHE_PREFIX = "folder:"
+_CACHE_PREFIX = "folder2:"  # old folder: entries have no confidence and would never get a label
 
 _SYSTEM = (
     "You describe folders on an old Windows disk for Partition Auditor. The owner wants to rescue "
@@ -96,11 +96,21 @@ def validate_folder_answer(item, expected_path: str) -> dict | None:
     unique = item.get("unique")
     names = unique if isinstance(unique, list) else []
     cleaned = {name.strip().rstrip("/\\").casefold() for name in names if isinstance(name, str) and name.strip()}
+    confidence = item.get("confidence")
+    if not isinstance(confidence, bool) and isinstance(confidence, (int, float)) and 0 <= float(confidence) <= 1:
+        confidence = float(confidence)
+    else:
+        confidence = None
+    probabilities = item.get("probabilities")
+    if not isinstance(probabilities, dict):
+        probabilities = None
     return {
         "path": expected_path,
         "role": role,
         "what": what.strip()[:200] if isinstance(what, str) else "",
         "unique": sorted(cleaned),
+        "confidence": confidence,
+        "probabilities": probabilities,
     }
 
 
@@ -131,7 +141,8 @@ def run_folder_pass(
             folder_path = rec.path[: len(rec.path) - len(rec.name)].rstrip("\\/")
             wanted.setdefault(folder_of(rec.rel_path), folder_path)
     inputs = folder_inputs(records, wanted)
-    model = config.model_pass2
+    # With folder_provider="jev" the cache keys and the requests name the Jev model instead.
+    model = config.model_jev if config.folder_provider == "jev" else config.model_pass2
     roles: dict[str, dict] = {}
     queue: list[tuple[str, dict, str]] = []
     for rel, item in inputs.items():
@@ -229,7 +240,13 @@ def attach_roles(records, roles: dict[str, dict]) -> list:
         role = roles.get(folder)
         own = None
         if role is not None:
-            own = {"role": role["role"], "what": role["what"], "named_unique": rec.name.casefold() in role["unique"]}
+            own = {
+                "role": role["role"],
+                "what": role["what"],
+                "named_unique": rec.name.casefold() in role["unique"],
+                "confidence": role.get("confidence"),
+                "probabilities": role.get("probabilities"),
+            }
         ancestors = [
             {"path": roles[up]["path"], "role": roles[up]["role"], "what": roles[up]["what"]}
             for up in _ancestors(folder)

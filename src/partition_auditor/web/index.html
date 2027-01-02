@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Partition Auditor</title>
+<title>DataKeepr</title>
 <!--APP_CSS-->
 </head>
 <body>
@@ -19,7 +19,7 @@
 </nav>
 <div class="shell">
 <header>
-  <h1>Partition Auditor</h1>
+  <h1>DataKeepr</h1>
   <p class="lede">Reads the scanned disk only. Nothing there is deleted, moved, or renamed.</p>
   <div class="status" aria-live="polite">
     <strong id="scan-state" class="pill idle">idle</strong>
@@ -62,12 +62,21 @@
         <label>Base URL <input id="scan-base-url" value="http://127.0.0.1:8888/v1" spellcheck="false"></label>
         <label>Model <input id="scan-model" list="model-ids" placeholder="qwen3-4b" spellcheck="false"></label>
         <label>Pass 2 <input id="scan-model-pass2" list="model-ids" placeholder="qwen3-8b" spellcheck="false"></label>
+        <label title="Folder pass: the pass-2 model on the endpoint above, or the TypeSafe Jev model (needs typesafe-sdk and TYPESAFE_API_KEY). Files always go to the pass models.">Folder labels
+          <select id="scan-folder-provider">
+            <option value="chat">Pass 2 model</option>
+            <option value="jev">Jev (TypeSafe)</option>
+          </select>
+        </label>
+        <label title="Jev model id for the Jev folder pass. Empty uses the rules-file default.">Jev model <input id="scan-jevm-model" list="model-ids" placeholder="jev-latest" spellcheck="false"></label>
+        <label title="The TypeSafe key for the Jev folder pass. Empty uses TYPESAFE_API_KEY. Never sent back to the page.">Jev API key <input id="scan-jevm-key" type="password" autocomplete="off"></label>
         <label>API key <input id="scan-api-key" type="password" autocomplete="off"></label>
         <label>Batch <input id="scan-batch-size" type="number" min="1" max="50" value="10"></label>
         <label>Timeout <input id="scan-timeout" type="number" min="1" step="any" value="60"></label>
         <label>Temperature <input id="scan-temperature" type="number" min="0" max="2" step="any" placeholder="0"></label>
         <label title="Pass 2 and the folder pass. Empty = Temperature.">Pass 2 temperature <input id="scan-temperature-pass2" type="number" min="0" max="2" step="any" placeholder="same"></label>
         <label title="Model requests sent at once. 1 = one after another. A remote gateway may take 4.">Parallel requests <input id="scan-parallel-requests" type="number" min="1" max="8" value="1"></label>
+        <label title="Files whose header and hash are read at once during the walk. 1-32, default 4. Only full and no-AI scans read file content; fast scans do not.">I/O workers <input id="scan-io-workers" type="number" min="1" max="32" value="4"></label>
       </div>
       <datalist id="model-ids"></datalist>
       <div class="row">
@@ -84,7 +93,7 @@
     <ul id="scan-error-list"></ul>
     <details>
       <summary>What the controls do</summary>
-      <p>Same settings as <code>partition-auditor scan</code>. Pause waits until the current file is saved, then holds the scan. Stop ends it the way Ctrl+C does: what was already written stays consistent, and a later scan can resume. The database and reports go under the output directory.</p>
+      <p>Same settings as <code>DataKeepr scan</code>. Pause waits until the current file is saved, then holds the scan. Stop ends it the way Ctrl+C does: what was already written stays consistent, and a later scan can resume. The database and reports go under the output directory.</p>
     </details>
   </div>
 </section>
@@ -276,8 +285,8 @@
       <li><strong>Start</strong> begins the scan. <strong>Pause</strong> holds after the current file is saved. <strong>Continue</strong> goes on from the next file. <strong>Stop</strong> ends it the way Ctrl+C does: what was already written stays consistent, and a later scan can resume.</li>
     </ul>
     <h3>Model</h3>
-    <p>These are the extra settings from <code>partition-auditor scan</code>. Disable AI skips the model; rules still run, and files that need a person stay for review. Pass 1 is the bulk model. Pass 2 is only for files that are still uncertain. Leave a model field empty to use the default from the rules file. Temperature is sent with every model request; empty means 0, and some models accept only 1. The API key is not shown in the scan status. Load models asks the endpoint which models it serves; Check sends each model the short test request the scan sends at its start. While a scan runs the page shows an estimate of the time left, and the browser tab title shows the progress.</p>
-    <p>Options given to <code>partition-auditor ui</code> on the command line fill this form each time the page opens; the others keep the values the page remembers. An API key given there stays in the program: leave the field empty to use it.</p>
+    <p>These are the extra settings from <code>DataKeepr scan</code>. Disable AI skips the model; rules still run, and files that need a person stay for review. Pass 1 is the bulk model. Pass 2 is only for files that are still uncertain. Leave a model field empty to use the default from the rules file. Temperature is sent with every model request; empty means 0, and some models accept only 1. The API key is not shown in the scan status. Load models asks the endpoint which models it serves; Check sends each model the short test request the scan sends at its start. While a scan runs the page shows an estimate of the time left, and the browser tab title shows the progress.</p>
+    <p>Options given to <code>DataKeepr ui</code> on the command line fill this form each time the page opens; the others keep the values the page remembers. An API key given there stays in the program: leave the field empty to use it.</p>
     <h3>Lists</h3>
     <ul>
       <li><strong>List 1 KEEP/REVIEW</strong> — files that may be worth rescuing.</li>
@@ -300,11 +309,11 @@
     <p>The bar pinned at the bottom of the Files page shows how many files are selected and their size, with Mark keep, Mark not needed and Clear mark. Export selected opens the Export page with Selected files chosen.</p>
     <p>Folders switches the list to a folder view: the folders below the current one with their number of files and size under the current filters. Click a folder to go into it; the breadcrumbs lead back. At most the 1,000 largest folders are listed. Keep, Not needed and Clear on a folder row mark the listed files below it; the page asks first, and an earlier mark on those files is replaced.</p>
     <h3>Remembered settings</h3>
-    <p>The browser remembers, under one entry named <code>partition-auditor-ui</code>: the theme, the collapsed sidebar and details panel, Items on page, Hide reviewed, the column widths, the list, the Owner filter and the folder you are in, and the scan form (source, SHA-256, resume, Disable AI, base URL, models, batch, timeout, temperatures, parallel requests), the export destination and the export format, compression and split size. The output folder and the API key are not remembered. The remembered copies stay in this browser, on this computer; the scan and export choices are sent to the program when you start a scan or an export. Clearing the site data of this page forgets them.</p>
+    <p>The browser remembers, under one entry named <code>partition-auditor-ui</code>: the theme, the collapsed sidebar and details panel, Items on page, Hide reviewed, the column widths, the list, the Owner filter and the folder you are in, and the scan form (source, SHA-256, resume, Disable AI, base URL, models, batch, timeout, temperatures, parallel requests, I/O workers), the export destination and the export format, compression and split size. The output folder and the API key are not remembered. The remembered copies stay in this browser, on this computer; the scan and export choices are sent to the program when you start a scan or an export. Clearing the site data of this page forgets them.</p>
     <p>Export copies files to another disk; nothing is preselected. Choose the files: List 1 without “not needed” (List 1 minus the files marked not needed, plus the files marked keep), KEEP only (the KEEP verdict plus the files marked keep, minus those marked not needed), or the files you selected. Then choose a destination, and Start export. The destination must not be inside the scanned partition and its drive needs enough free space. An export is refused while a scan runs, and a scan while an export runs. Stop ends the export; it keeps running when this page is closed.</p>
-    <p>Format Folder keeps the relative path and timestamps and checks each file with SHA-256. Run it again to skip files that are already identical. <code>_partition_auditor_export.csv</code> at the destination lists every file with its status; <code>copy_log.csv</code> under the output folder logs the copies. Stop ends after the file in progress. Format 7z writes one new archive <code>partition-audit-YYYYMMDD-HHMMSS.7z</code> at the destination (compression fast, normal or store; Split into, for example 4g, makes volumes), tests it with 7-Zip and compares its listing with the audit: a missing file is failed, a file of another size changed since the scan. The manifest is inside the archive and <code>partition-audit-YYYYMMDD-HHMMSS.csv</code> next to it lists the status of each file. Stop deletes the unfinished archive. There is no password, and 7-Zip never writes to the scanned disk. The same from the command line: <code>partition-auditor export --out AUDIT --to DEST --select list1|keep</code>.</p>
+    <p>Format Folder keeps the relative path and timestamps and checks each file with SHA-256. Run it again to skip files that are already identical. <code>_partition_auditor_export.csv</code> at the destination lists every file with its status; <code>copy_log.csv</code> under the output folder logs the copies. Stop ends after the file in progress. Format 7z writes one new archive <code>partition-audit-YYYYMMDD-HHMMSS.7z</code> at the destination (compression fast, normal or store; Split into, for example 4g, makes volumes), tests it with 7-Zip and compares its listing with the audit: a missing file is failed, a file of another size changed since the scan. The manifest is inside the archive and <code>partition-audit-YYYYMMDD-HHMMSS.csv</code> next to it lists the status of each file. Stop deletes the unfinished archive. There is no password, and 7-Zip never writes to the scanned disk. The same from the command line: <code>DataKeepr export --out AUDIT --to DEST --select list1|keep</code>.</p>
     <h3>Reports</h3>
-    <p>Under the output folder: <code>database/file_audit.sqlite</code>, <code>keep_review.md</code>, <code>delete_candidates_over_90.md</code>, <code>unscanned_and_errors.md</code>, <code>files.csv</code>, <code>report.html</code> and <code>logs/scan.log</code>. Rebuild reports (or <code>partition-auditor report --out AUDIT</code>) rewrites them from the database with your marks: an <code>owner_decision</code> column in <code>files.csv</code>, "Owner: keep" or "Owner: not needed" in <code>keep_review.md</code>, and "Marked by the owner" in <code>report.md</code>. It is refused while a scan runs.</p>
+    <p>Under the output folder: <code>database/file_audit.sqlite</code>, <code>keep_review.md</code>, <code>delete_candidates_over_90.md</code>, <code>unscanned_and_errors.md</code>, <code>files.csv</code>, <code>report.html</code> and <code>logs/scan.log</code>. Rebuild reports (or <code>DataKeepr report --out AUDIT</code>) rewrites them from the database with your marks: an <code>owner_decision</code> column in <code>files.csv</code>, "Owner: keep" or "Owner: not needed" in <code>keep_review.md</code>, and "Marked by the owner" in <code>report.md</code>. It is refused while a scan runs.</p>
   </div>
 </section>
 </main>

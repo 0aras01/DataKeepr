@@ -1,8 +1,9 @@
-"""Command line entry point. `partition-auditor scan SOURCE --out OUTPUT`."""
+"""Command line entry point. `DataKeepr scan SOURCE --out OUTPUT`."""
 
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import time
 from pathlib import Path
@@ -25,6 +26,16 @@ def _examples(*lines: str) -> str:
 def _model_override(value: str | None) -> str | None:
     """Empty/whitespace CLI model ids mean \"use the rules-file default\" (None = no override)."""
     return value.strip() or None if value else None
+
+
+def _io_workers(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be an integer from 1 to 32") from exc
+    if not 1 <= number <= 32:
+        raise argparse.ArgumentTypeError("must be from 1 to 32")
+    return number
 
 
 def _add_scan_settings(parser: argparse.ArgumentParser) -> None:
@@ -59,6 +70,24 @@ def _add_scan_settings(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="Model requests sent at once (1-8, default 1). A remote gateway may take 4; a local GPU server gains nothing.",
     )
+    parser.add_argument(
+        "--io-workers",
+        type=_io_workers,
+        default=None,
+        help="Files whose header and hash are read at once during the walk (1-32, default 4). Only full and --no-ai scans read file content; --fast and --sha256 lists mostly do not, so it has little effect there.",
+    )
+    parser.add_argument(
+        "--folder-provider",
+        choices=("chat", "jev"),
+        default=None,
+        help="Folder pass: chat (default, the pass-2 model) or jev (TypeSafe Jev). Jev needs typesafe-sdk "
+        "and TYPESAFE_API_KEY.",
+    )
+    parser.add_argument(
+        "--jev-model",
+        default=None,
+        help="Jev model id for --folder-provider jev. Empty uses the rules-file default (jev-latest).",
+    )
     parser.add_argument("--no-ai", action="store_true", help="Skip the model. Rules still run; manual-review formats stay flagged.")
 
 
@@ -75,6 +104,9 @@ def _form_preset(args: argparse.Namespace) -> dict:
         "temperature": args.temperature,
         "temperature_pass2": args.temperature_pass2,
         "parallel_requests": args.parallel_requests,
+        "io_workers": args.io_workers,
+        "folder_provider": args.folder_provider,
+        "jev_model": args.jev_model,
     }
     preset = {key: value for key, value in given.items() if value is not None}
     if args.no_resume:
@@ -84,18 +116,38 @@ def _form_preset(args: argparse.Namespace) -> dict:
     return preset
 
 
+def _default_audit_out() -> Path:
+    """Where a double-clicked DataKeepr keeps its audit: %LOCALAPPDATA%\\DataKeepr\\audit."""
+    base = os.environ.get("LOCALAPPDATA")
+    root = Path(base) if base else Path.home() / "AppData" / "Local"
+    return root / "DataKeepr" / "audit"
+
+
+def _open_page() -> int:
+    try:
+        serve_ui(_default_audit_out())
+    except OSError as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    if argv is None:
+        argv = sys.argv[1:]
+    if not argv:
+        return _open_page()
     parser = argparse.ArgumentParser(
-        prog="partition-auditor",
+        prog="DataKeepr",
         description="Read-only audit of a partition. Nothing on the source is written, moved, or renamed.",
         epilog=_examples(
-            "partition-auditor scan D:\\ --out E:\\audit",
-            "partition-auditor scan D:\\ --out E:\\audit --no-ai --fast",
-            "partition-auditor list-models",
-            "partition-auditor ui --out E:\\audit",
-            "partition-auditor benchmark --out E:\\bench",
-            "partition-auditor export --out E:\\audit --to F:\\rescue --select list1",
-            "partition-auditor help scan",
+            "DataKeepr scan D:\\ --out E:\\audit",
+            "DataKeepr scan D:\\ --out E:\\audit --no-ai --fast",
+            "DataKeepr list-models",
+            "DataKeepr ui --out E:\\audit",
+            "DataKeepr benchmark --out E:\\bench",
+            "DataKeepr export --out E:\\audit --to F:\\rescue --select list1",
+            "DataKeepr help scan",
         ),
         formatter_class=_FORMAT,
     )
@@ -108,9 +160,10 @@ def main(argv: list[str] | None = None) -> int:
             "The source is never written. --out must not be inside the source."
         ),
         epilog=_examples(
-            "partition-auditor scan D:\\ --out E:\\audit",
-            "partition-auditor scan D:\\Tree --out E:\\audit --no-ai --fast",
-            "partition-auditor scan D:\\ --out E:\\audit --sha256 all --no-resume",
+            "DataKeepr scan D:\\ --out E:\\audit",
+            "DataKeepr scan D:\\Tree --out E:\\audit --no-ai --fast",
+            "DataKeepr scan D:\\ --out E:\\audit --sha256 all --no-resume",
+            "DataKeepr scan D:\\ --out E:\\audit --folder-provider jev",
         ),
         formatter_class=_FORMAT,
     )
@@ -127,8 +180,8 @@ def main(argv: list[str] | None = None) -> int:
         help="List model ids on the local endpoint.",
         description="Print one model id per line from the OpenAI-compatible endpoint.",
         epilog=_examples(
-            "partition-auditor list-models",
-            "partition-auditor list-models --base-url http://127.0.0.1:8888/v1",
+            "DataKeepr list-models",
+            "DataKeepr list-models --base-url http://127.0.0.1:8888/v1",
         ),
         formatter_class=_FORMAT,
     )
@@ -145,9 +198,9 @@ def main(argv: list[str] | None = None) -> int:
             "the page remembers. --api-key stays in this program and is never sent to the page."
         ),
         epilog=_examples(
-            "partition-auditor ui --out E:\\audit",
-            "partition-auditor ui --out E:\\audit --port 8765",
-            "partition-auditor ui --out E:\\audit --source D:\\ --model qwen3-4b --model-pass2 qwen3-8b",
+            "DataKeepr ui --out E:\\audit",
+            "DataKeepr ui --out E:\\audit --port 8765",
+            "DataKeepr ui --out E:\\audit --source D:\\ --model qwen3-4b --model-pass2 qwen3-8b",
         ),
         formatter_class=_FORMAT,
     )
@@ -166,9 +219,9 @@ def main(argv: list[str] | None = None) -> int:
             "The model is not called. --out must not be inside the source."
         ),
         epilog=_examples(
-            "partition-auditor benchmark --out E:\\bench",
-            "partition-auditor benchmark --out E:\\bench --files 2000",
-            "partition-auditor benchmark --source D:\\Tree --out E:\\bench",
+            "DataKeepr benchmark --out E:\\bench",
+            "DataKeepr benchmark --out E:\\bench --files 2000",
+            "DataKeepr benchmark --source D:\\Tree --out E:\\bench",
         ),
         formatter_class=_FORMAT,
     )
@@ -186,7 +239,7 @@ def main(argv: list[str] | None = None) -> int:
             "(keep_review.md, files.csv, report.html and the others) with the keep / not needed marks. "
             "The scanned source is not touched. Do not run it while a scan writes to the same folder."
         ),
-        epilog=_examples("partition-auditor report --out E:\\audit"),
+        epilog=_examples("DataKeepr report --out E:\\audit"),
         formatter_class=_FORMAT,
     )
     report.add_argument("--out", required=True, help="Audit directory that holds database/file_audit.sqlite")
@@ -200,9 +253,9 @@ def main(argv: list[str] | None = None) -> int:
             "1 when some files failed, 2 when the export was refused, 130 after Ctrl+C."
         ),
         epilog=_examples(
-            "partition-auditor export --out E:\\audit --to F:\\rescue --select list1",
-            "partition-auditor export --out E:\\audit --to F:\\rescue --select keep --format 7z",
-            "partition-auditor export --out E:\\audit --to F:\\rescue --select list1 --format 7z --volume-size 4g",
+            "DataKeepr export --out E:\\audit --to F:\\rescue --select list1",
+            "DataKeepr export --out E:\\audit --to F:\\rescue --select keep --format 7z",
+            "DataKeepr export --out E:\\audit --to F:\\rescue --select list1 --format 7z --volume-size 4g",
         ),
         formatter_class=_FORMAT,
     )
@@ -222,8 +275,8 @@ def main(argv: list[str] | None = None) -> int:
         help="Show this help, or help for one command.",
         description="With no topic, list the commands and a few examples. With a topic, show that command.",
         epilog=_examples(
-            "partition-auditor help",
-            "partition-auditor help scan",
+            "DataKeepr help",
+            "DataKeepr help scan",
         ),
         formatter_class=_FORMAT,
     )
@@ -264,6 +317,8 @@ def main(argv: list[str] | None = None) -> int:
             temperature=args.temperature,
             temperature_pass2=args.temperature_pass2,
             parallel_requests=args.parallel_requests,
+            folder_provider=args.folder_provider,
+            model_jev=_model_override(args.jev_model),
         )
         summary = run_scan(
             args.source,
@@ -273,6 +328,7 @@ def main(argv: list[str] | None = None) -> int:
             enable_ai=not args.no_ai,
             ai_config=config,
             mode="fast" if args.fast else "full",
+            io_workers=args.io_workers,
             log=ConsoleLog(sys.stderr),
         )
     except KeyboardInterrupt:

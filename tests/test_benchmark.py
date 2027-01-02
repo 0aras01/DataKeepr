@@ -81,7 +81,7 @@ def test_benchmark_help_has_an_example(capsys: pytest.CaptureFixture[str]):
     assert main(["help", "benchmark"]) == 0
     text = capsys.readouterr().out
     assert "only read" in text
-    assert "partition-auditor benchmark --out E:\\bench" in text
+    assert "DataKeepr benchmark --out E:\\bench" in text
 
 
 def test_the_benchmark_reports_peak_memory(tmp_path: Path):

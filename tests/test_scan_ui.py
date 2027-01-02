@@ -734,6 +734,29 @@ def test_command_line_settings_fill_the_form_and_the_key_stays_on_the_server(tmp
     assert seen["ai_config"].parallel_requests == 4
 
 
+def test_a_page_scan_reaches_the_jev_model_and_key_but_keeps_the_key_off_the_page(tmp_path: Path):
+    source, output = _tree(tmp_path)
+    seen: dict = {}
+
+    def runner(_source, _output, **kwargs):
+        seen.update(kwargs)
+
+    server = make_server(output, 0, scan_runner=runner)
+    body = _settings(source, output, folder_provider="jev", jev_model="jev-2", jev_api_key="tsk-9", api_key="")
+    with _served(server):
+        code, started = _request(server, "POST", "/api/scan/start", body)
+        assert code == 200
+        assert started["settings"]["folder_provider"] == "jev"
+        assert started["settings"]["jev_model"] == "jev-2"
+        assert "jev_api_key" not in json.dumps(started)
+        assert "tsk-9" not in json.dumps(started)
+        _wait_terminal(server)
+    config = seen["ai_config"]
+    assert config.folder_provider == "jev"
+    assert config.model_jev == "jev-2"
+    assert config.jev_api_key == "tsk-9"
+
+
 def test_ui_command_passes_only_the_scan_options_that_were_given(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     from partition_auditor import cli
 
@@ -829,3 +852,54 @@ def test_review_group_finds_the_safety_block_before_a_later_note():
         "kept copy: 1 identical copy is on List 2 — rescue this one",
     ]
     assert _group_of(None, reasons, None) == "blocked: protected area"
+
+
+def test_io_workers_reach_scan_from_the_command_line(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from partition_auditor import cli
+
+    calls: list[dict] = []
+
+    def scan(_source, _out, **kwargs):
+        calls.append(kwargs)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "run_scan", scan)
+    assert cli.main(["scan", "D:\\", "--out", str(tmp_path), "--no-ai", "--fast", "--io-workers", "8"]) == 130
+    assert calls[0]["io_workers"] == 8
+    assert calls[0]["enable_ai"] is False
+    # Without the flag run_scan keeps its own default.
+    assert cli.main(["scan", "D:\\", "--out", str(tmp_path), "--no-ai"]) == 130
+    assert "io_workers" not in calls[1] or calls[1]["io_workers"] is None
+
+
+def test_io_workers_is_preset_to_the_ui(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from partition_auditor import cli
+
+    calls: list[dict] = []
+    monkeypatch.setattr(cli, "serve_ui", lambda out, port, **kwargs: calls.append(kwargs))
+    assert cli.main(["ui", "--out", str(tmp_path), "--io-workers", "6"]) == 0
+    assert calls[0]["preset"] == {"io_workers": 6}
+    assert cli.main(["ui", "--out", str(tmp_path)]) == 0
+    assert calls[1]["preset"] == {}
+
+
+def test_io_workers_bounds_and_page_field():
+    import json
+
+    from partition_auditor.ui import _PAGE
+
+    assert 'id="scan-io-workers"' in _PAGE
+    assert 'min="1" max="32"' in _PAGE
+    assert "ioWorkers" in _PAGE
+    assert "scan-io-workers" in _PAGE
+    assert json.dumps(True)
+
+
+def test_parse_scan_settings_io_workers_rejects_out_of_range(tmp_path: Path):
+    from partition_auditor.scan_session import ScanRequestError, parse_scan_settings
+
+    assert parse_scan_settings({"source": "D:\\", "io_workers": 32}, default_output=tmp_path).io_workers == 32
+    with pytest.raises(ScanRequestError, match="io_workers"):
+        parse_scan_settings({"source": "D:\\", "io_workers": 33}, default_output=tmp_path)
+    with pytest.raises(ScanRequestError, match="io_workers"):
+        parse_scan_settings({"source": "D:\\", "io_workers": 0}, default_output=tmp_path)

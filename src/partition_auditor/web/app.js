@@ -2,7 +2,7 @@ let PAGE = 80;
 const STORE = "partition-auditor-ui";
 const phaseNames = {counting:"Counting", inventory:"Inventory", content:"Content", installation:"Installation", manual_review:"Manual review", classification:"Classification", decisions:"Decisions", reports:"Reports"};
 const listNames = {"1":"List 1 KEEP/REVIEW", near:"Near threshold", "2":"List 2", "3":"Register 3", all:"All files"};
-const scanInputs = ["scan-source","scan-output","scan-sha256","scan-resume","scan-no-ai","scan-base-url","scan-model","scan-model-pass2","scan-api-key","scan-batch-size","scan-timeout","scan-temperature","scan-temperature-pass2","scan-parallel-requests"];
+const scanInputs = ["scan-source","scan-output","scan-sha256","scan-resume","scan-no-ai","scan-base-url","scan-model","scan-model-pass2","scan-folder-provider","scan-jevm-model","scan-jevm-key","scan-api-key","scan-batch-size","scan-timeout","scan-temperature","scan-temperature-pass2","scan-parallel-requests","scan-io-workers"];
 let files = [];
 let total = 0;
 let page = 0;
@@ -227,11 +227,14 @@ function remember() {
     baseUrl: document.getElementById("scan-base-url").value,
     model: document.getElementById("scan-model").value,
     modelPass2: document.getElementById("scan-model-pass2").value,
+    folderProvider: document.getElementById("scan-folder-provider").value,
+    jevModel: document.getElementById("scan-jevm-model").value,
     batch: document.getElementById("scan-batch-size").value,
     timeout: document.getElementById("scan-timeout").value,
     temperature: document.getElementById("scan-temperature").value,
     temperaturePass2: document.getElementById("scan-temperature-pass2").value,
-    parallelRequests: document.getElementById("scan-parallel-requests").value
+    parallelRequests: document.getElementById("scan-parallel-requests").value,
+    ioWorkers: document.getElementById("scan-io-workers").value
   };
   data.exportFormat = document.getElementById("export-format").value;
   data.exportLevel = document.getElementById("export-level").value;
@@ -252,11 +255,14 @@ function restoreLocal() {
   if (data.baseUrl) document.getElementById("scan-base-url").value = data.baseUrl;
   if (data.model) document.getElementById("scan-model").value = data.model;
   if (data.modelPass2) document.getElementById("scan-model-pass2").value = data.modelPass2;
+  if (data.folderProvider) document.getElementById("scan-folder-provider").value = data.folderProvider;
+  if (data.jevModel) document.getElementById("scan-jevm-model").value = data.jevModel;
   if (data.batch) document.getElementById("scan-batch-size").value = data.batch;
   if (data.timeout) document.getElementById("scan-timeout").value = data.timeout;
   if (typeof data.temperature === "string") document.getElementById("scan-temperature").value = data.temperature;
   if (typeof data.temperaturePass2 === "string") document.getElementById("scan-temperature-pass2").value = data.temperaturePass2;
   if (data.parallelRequests) document.getElementById("scan-parallel-requests").value = data.parallelRequests;
+  if (data.ioWorkers) document.getElementById("scan-io-workers").value = data.ioWorkers;
   if (data.exportFormat) document.getElementById("export-format").value = data.exportFormat;
   if (data.exportLevel) document.getElementById("export-level").value = data.exportLevel;
   if (typeof data.exportVolume === "string") document.getElementById("export-volume").value = data.exportVolume;
@@ -1230,18 +1236,22 @@ function scanSettings() {
     base_url: document.getElementById("scan-base-url").value,
     model: document.getElementById("scan-model").value,
     model_pass2: document.getElementById("scan-model-pass2").value,
+    folder_provider: document.getElementById("scan-folder-provider").value,
+    jev_model: document.getElementById("scan-jevm-model").value,
+    jev_api_key: document.getElementById("scan-jevm-key").value,
     api_key: document.getElementById("scan-api-key").value,
     batch_size: Number(document.getElementById("scan-batch-size").value),
     timeout: Number(document.getElementById("scan-timeout").value),
     temperature: temperature === "" ? null : Number(temperature),
     temperature_pass2: temperaturePass2 === "" ? null : Number(temperaturePass2),
-    parallel_requests: Number(document.getElementById("scan-parallel-requests").value || 1)
+    parallel_requests: Number(document.getElementById("scan-parallel-requests").value || 1),
+    io_workers: Number(document.getElementById("scan-io-workers").value || 4)
   };
 }
 function applySettings(settings) {
   // Sets only the keys present, so command-line values leave the other remembered fields alone.
   if (!settings) return;
-  const fields = {source:"scan-source", sha256:"scan-sha256", base_url:"scan-base-url", model:"scan-model", model_pass2:"scan-model-pass2", batch_size:"scan-batch-size", timeout:"scan-timeout", temperature:"scan-temperature", temperature_pass2:"scan-temperature-pass2", parallel_requests:"scan-parallel-requests"};
+  const fields = {source:"scan-source", sha256:"scan-sha256", base_url:"scan-base-url", model:"scan-model", model_pass2:"scan-model-pass2", folder_provider:"scan-folder-provider", jev_model:"scan-jevm-model", batch_size:"scan-batch-size", timeout:"scan-timeout", temperature:"scan-temperature", temperature_pass2:"scan-temperature-pass2", parallel_requests:"scan-parallel-requests", io_workers:"scan-io-workers"};
   Object.keys(fields).forEach(key => {
     if (key in settings) document.getElementById(fields[key]).value = settings[key] == null ? "" : settings[key];
   });
@@ -1300,7 +1310,7 @@ function syncLocked(active) {
   document.getElementById("scan-stop").disabled = !active;
   scanInputs.forEach(id => { document.getElementById(id).disabled = active; });
   const aiOff = document.getElementById("scan-no-ai").checked;
-  ["scan-base-url","scan-model","scan-model-pass2","scan-api-key","scan-batch-size","scan-timeout","scan-temperature","scan-temperature-pass2","scan-parallel-requests","scan-load-models","scan-check"].forEach(id => {
+  ["scan-base-url","scan-model","scan-model-pass2","scan-folder-provider","scan-api-key","scan-batch-size","scan-timeout","scan-temperature","scan-temperature-pass2","scan-parallel-requests","scan-load-models","scan-check"].forEach(id => {
     document.getElementById(id).disabled = active || aiOff;
   });
   document.getElementById("ai-note").hidden = !aiOff;
@@ -1390,10 +1400,10 @@ async function refreshScan() {
   setText("scan-pace", pace.join(" · "));
   const pctTotal = Number(payload.phase_total || 0);
   const pctText = pctTotal > 0 ? Math.round(Math.min(1, Number(payload.phase_done || 0) / pctTotal) * 100) + "% " : "";
-  if (state === "running" || state === "paused") document.title = pctText + (phaseNames[payload.phase] || payload.phase || "Scan") + " — Partition Auditor";
-  else if (state === "finished") document.title = "Done — Partition Auditor";
-  else if (state === "stopped" || state === "failed") document.title = "Stopped — Partition Auditor";
-  else document.title = "Partition Auditor";
+  if (state === "running" || state === "paused") document.title = pctText + (phaseNames[payload.phase] || payload.phase || "Scan") + " — DataKeepr";
+  else if (state === "finished") document.title = "Done — DataKeepr";
+  else if (state === "stopped" || state === "failed") document.title = "Stopped — DataKeepr";
+  else document.title = "DataKeepr";
   const active = state === "running" || state === "paused";
   if (!scanFormReady) {
     if (payload.output) document.getElementById("scan-output").value = payload.output;
@@ -1412,6 +1422,7 @@ async function refreshScan() {
 const modelCheckBody = () => {
   const body = scanSettings();
   return {base_url: body.base_url, model: body.model, model_pass2: body.model_pass2, api_key: body.api_key,
+    folder_provider: body.folder_provider, jev_model: body.jev_model, jev_api_key: body.jev_api_key,
     timeout: body.timeout, temperature: body.temperature, temperature_pass2: body.temperature_pass2};
 };
 async function modelRequest(path, button, working) {
