@@ -192,13 +192,20 @@ def _top_exts(node: FolderNode, limit: int = 5) -> str:
 
 
 def write_sample(out: Path | str, to: Path | str, *, n: int = 100) -> Path:
-    """Write a stratified CSV of askable folders with an empty owner column."""
+    """Write a stratified CSV of askable folders with an empty owner column.
+
+    The scan root is always included when it holds files: its loose files
+    (photos, documents in the top folder) would otherwise never be judged.
+    ``n`` is the total number of rows, root included.
+    """
     if n < 1:
         raise ValueError("n must be >= 1")
     rules = load_rules()
     policy = default_walk_policy()
     tree = load_tree_from_out(out)
     nodes = askable_nodes(tree, rules=rules, policy=policy)
+    root = tree.get("")
+    root_asked = root is not None and root.files_total > 0
     buckets: dict[tuple[str, str], list[FolderNode]] = defaultdict(list)
     for node in nodes:
         key = (_top_level(node.rel_path), _size_bucket(node.size_total))
@@ -207,7 +214,7 @@ def write_sample(out: Path | str, to: Path | str, *, n: int = 100) -> Path:
         group.sort(key=lambda node: (node.rel_path.casefold(), node.path.casefold()))
     # Round-robin across strata so top-level and size spread.
     keys = sorted(buckets)
-    picked: list[FolderNode] = []
+    picked: list[FolderNode] = [root] if root_asked else []
     seen: set[str] = set()
     while len(picked) < n and keys:
         progressed = False

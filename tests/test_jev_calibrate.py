@@ -338,3 +338,41 @@ def test_main_score_accepts_repeated_out_and_labels(tmp_path: Path, monkeypatch:
     )
     assert code == 0
     assert seen == ["D:\\A", "D:\\B"]
+
+
+def test_write_sample_includes_the_scan_root(tmp_path: Path):
+    records = [
+        _rec("", is_dir=True),
+        _rec("FB_IMG_1720601358517.jpg", 129333),
+        _rec("AnyDesk.exe", 5371208),
+        _rec("Docs", is_dir=True),
+        _rec("Docs/a.pdf", 100),
+        _rec("Pics", is_dir=True),
+        _rec("Pics/x.jpg", 200),
+    ]
+    out = _audit(tmp_path, records)
+    dest = tmp_path / "labels.csv"
+    cal.write_sample(out, dest, n=3)
+    rows = list(csv.DictReader(dest.open(encoding="utf-8", newline="")))
+    assert len(rows) == 3
+    root_rows = [row for row in rows if row["rel_path"] == ""]
+    assert len(root_rows) == 1
+    assert root_rows[0]["path"].startswith("D:")
+    assert int(root_rows[0]["files_total"]) == 4  # the two loose files plus Docs and Pics
+    assert int(root_rows[0]["size_total"]) == 129333 + 5371208 + 100 + 200
+    names = root_rows[0]["top_exts"].split(";")
+    assert "jpg" in names and "exe" in names
+
+
+def test_write_sample_includes_the_root_even_when_n_is_one(tmp_path: Path):
+    out = _audit(tmp_path, [_rec("", is_dir=True), _rec("Docs/a.pdf", 1), _rec("loose.txt", 5)])
+    dest = tmp_path / "labels.csv"
+    cal.write_sample(out, dest, n=1)
+    rows = list(csv.DictReader(dest.open(encoding="utf-8", newline="")))
+    assert [row["rel_path"] for row in rows] == [""]
+
+
+def test_count_does_not_add_the_root_to_askable(tmp_path: Path):
+    out = _audit(tmp_path, _base_tree())
+    report = cal.count_folders(out)
+    assert "" not in report.askable_rel_paths
