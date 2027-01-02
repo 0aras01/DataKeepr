@@ -211,3 +211,130 @@ def test_main_score_uses_injected_sdk(tmp_path: Path, monkeypatch: pytest.Monkey
     monkeypatch.setattr(cal, "_default_sdk", lambda model, api_key=None: FakeSdk())
     assert cal.main(["score", "--out", str(out), "--labels", str(labels)]) == 0
     assert calls["n"] == 1
+
+
+class _GateSdk:
+    """Answers per folder name so gate violations and summed bands can be checked."""
+
+    def __init__(self, answers):
+        self.answers = answers
+        self.calls = 0
+
+    def system_one(self, *, state, questions, model=None, timeout=None):
+        self.calls += 1
+        name = state["path"].rsplit("\\", 1)[-1]
+        role, conf = self.answers[name]
+        return SimpleNamespace(
+            choices={"role": SimpleNamespace(choice=role, confidence=conf, probabilities={})},
+            usage=SimpleNamespace(input_tokens=5, output_tokens=2),
+        )
+
+
+def test_score_combines_two_audits_and_finds_gate_violations(tmp_path: Path):
+    out_a = _audit(
+        tmp_path / "a",
+        [_rec("", is_dir=True), _rec("Safe/a.pdf", 1), _rec("Install/b.exe", 2)],
+    )
+    out_b = _audit(
+        tmp_path / "b",
+        [_rec("", is_dir=True), _rec("Prywatne/c.pdf", 3), _rec("Temp/d.bin", 4)],
+    )
+    labels_a = tmp_path / "a.csv"
+    labels_a.write_text(
+        "rel_path,path,files_total,size_total,top_exts,owner\n"
+        "Safe,D:\\Safe,1,1,pdf,private\n"
+        "Install,D:\\Install,1,2,exe,reproducible\n",
+        encoding="utf-8",
+    )
+    labels_b = tmp_path / "b.csv"
+    labels_b.write_text(
+        "rel_path,path,files_total,size_total,top_exts,owner\n"
+        "Prywatne,D:\\Prywatne,1,3,pdf,private\n"
+        "Temp,D:\\Temp,1,4,bin,mixed\n",
+        encoding="utf-8",
+    )
+    sdk = _GateSdk(
+        {
+            "Safe": ("user_content", 0.95),
+            "Install": ("reproducible", 0.95),
+            "Prywatne": ("reproducible", 0.92),  # gate violation
+            "Temp": ("reproducible", 0.70),  # below 0.90: not a violation
+        }
+    )
+    report = cal.score_labels([out_a, out_b], [labels_a, labels_b], sdk=sdk)
+    assert sdk.calls == 4
+    assert report.rows == 4
+    assert report.per_audit == [(str(out_a), 2), (str(out_b), 2)]
+    assert report.input_tokens == 20 and report.output_tokens == 8
+    assert report.bands["ge_0.90"][("private", "user_content")] == 1
+    assert report.bands["ge_0.90"][("reproducible", "reproducible")] == 1
+    assert report.bands["ge_0.90"][("private", "reproducible")] == 1
+    assert report.bands["0.70_0.90"][("mixed", "reproducible")] == 1
+    assert len(report.gate_violations) == 1
+    assert report.gate_violations[0]["rel_path"] == "Prywatne"
+    assert report.gate_violations[0]["audit"] == str(out_b)
+
+
+def test_score_flags_mismatched_audit_and_label_lists(tmp_path: Path):
+    out = _audit(tmp_path, [_rec("", is_dir=True), _rec("X/a.pdf", 1)])
+    labels = tmp_path / "labels.csv"
+    labels.write_text(
+        "rel_path,path,files_total,size_total,top_exts,owner\nX,D:\\X,1,1,pdf,private\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="own --labels"):
+        cal.score_labels([out, out], [labels], sdk=_GateSdk({}))
+
+
+def test_score_prints_gate_verdict(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    out = _audit(tmp_path, [_rec("", is_dir=True), _rec("P/a.pdf", 1)])
+    labels = tmp_path / "labels.csv"
+    labels.write_text(
+        "rel_path,path,files_total,size_total,top_exts,owner\nP,D:\\P,1,1,pdf,private\n",
+        encoding="utf-8",
+    )
+    cal.score_labels(out, labels, sdk=_GateSdk({"P": ("reproducible", 0.95)}))
+    text = capsys.readouterr().out
+    assert "gate: FAILED" in text
+    assert "P (private)" in text
+    cal.score_labels(out, labels, sdk=_GateSdk({"P": ("user_content", 0.95)}))
+    text = capsys.readouterr().out
+    assert "gate: PASSED" in text
+
+
+def test_main_score_accepts_repeated_out_and_labels(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    out_a = _audit(tmp_path / "a", [_rec("", is_dir=True), _rec("A/a.pdf", 1)])
+    out_b = _audit(tmp_path / "b", [_rec("", is_dir=True), _rec("B/b.pdf", 1)])
+    labels_a, labels_b = tmp_path / "a.csv", tmp_path / "b.csv"
+    labels_a.write_text(
+        "rel_path,path,files_total,size_total,top_exts,owner\nA,D:\\A,1,1,pdf,private\n", encoding="utf-8"
+    )
+    labels_b.write_text(
+        "rel_path,path,files_total,size_total,top_exts,owner\nB,D:\\B,1,1,pdf,reproducible\n", encoding="utf-8"
+    )
+    seen = []
+
+    class FakeSdk:
+        def system_one(self, *, state, questions, model=None, timeout=None):
+            seen.append(state["path"])
+            return SimpleNamespace(
+                choices={"role": SimpleNamespace(choice="user_content", confidence=0.99, probabilities={})},
+                usage=SimpleNamespace(input_tokens=2, output_tokens=1),
+            )
+
+    monkeypatch.setattr(cal, "_default_sdk", lambda model, api_key=None: FakeSdk())
+    code = cal.main(
+        [
+            "score",
+            "--out",
+            str(out_a),
+            "--out",
+            str(out_b),
+            "--labels",
+            str(labels_a),
+            "--labels",
+            str(labels_b),
+        ]
+    )
+    assert code == 0
+    assert seen == ["D:\\A", "D:\\B"]

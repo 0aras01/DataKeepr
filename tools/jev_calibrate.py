@@ -3,7 +3,8 @@
 Subcommands:
   count   — how many folders a scan would ask about (nothing is sent)
   sample  — stratified CSV for the owner to label
-  score   — ask Jev about labelled rows and print owner×Jev bands
+  score   — ask Jev about labelled rows and print owner×Jev bands, plus the
+            Stage 2 gate verdict; repeat --out/--labels to combine audits
 
 No scan writes; reads only ``<out>/database/file_audit.sqlite``.
 """
@@ -77,6 +78,8 @@ class ScoreReport:
     input_tokens: int
     output_tokens: int
     rows: int
+    gate_violations: list[dict] = field(default_factory=list)
+    per_audit: list[tuple[str, int]] = field(default_factory=list)
 
 
 def audit_db_path(out: Path | str) -> Path:
@@ -283,9 +286,15 @@ def _read_labelled_rows(labels: Path) -> list[dict[str, str]]:
     return labelled
 
 
+def _as_list(value):
+    if isinstance(value, (str, Path)):
+        return [value]
+    return list(value)
+
+
 def score_labels(
-    out: Path | str,
-    labels: Path | str,
+    out: Path | str | list[Path | str],
+    labels: Path | str | list[Path | str],
     *,
     sdk=None,
     model: str = "jev-latest",
@@ -293,50 +302,76 @@ def score_labels(
     timeout: float = 60.0,
     print_report: bool = True,
 ) -> ScoreReport:
-    """Ask Jev for each labelled folder; print owner×role per confidence band."""
-    tree = load_tree_from_out(out)
-    rows = _read_labelled_rows(Path(labels))
+    """Ask Jev for each labelled folder; print owner×role per confidence band.
+
+    `out` and `labels` may each be one path or matching lists (one pair per audit);
+    the bands, latencies and token counts of all audits are summed.
+    """
+    outs = _as_list(out)
+    label_paths = _as_list(labels)
+    if len(outs) != len(label_paths):
+        raise ValueError("each audit --out needs its own --labels CSV")
     client = sdk if sdk is not None else _default_sdk(model, api_key=api_key)
     question = _choice_question()
     bands: dict[str, Counter] = {name: Counter() for name, _ in _BANDS}
     latencies: list[float] = []
     input_tokens = 0
     output_tokens = 0
-    for row in rows:
-        rel = row["rel_path"]
-        if rel not in tree:
-            raise KeyError(f"folder {rel!r} from labels is not in the audit tree")
-        state = jev_state(tree[rel], tree)
-        started = time.perf_counter()
-        response = client.system_one(state=state, questions={"role": question}, model=model, timeout=timeout)
-        latencies.append(time.perf_counter() - started)
-        answer = response.choices.get("role")
-        role = getattr(answer, "choice", None) if answer is not None else None
-        if not isinstance(role, str):
-            role = "unknown"
-        confidence = getattr(answer, "confidence", None) if answer is not None else None
-        if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
-            confidence = None
-        else:
-            confidence = float(confidence)
-            if not 0.0 <= confidence <= 1.0:
+    total_rows = 0
+    gate_violations: list[dict] = []
+    per_audit: list[tuple[str, int]] = []
+    for out_dir, labels_path in zip(outs, label_paths):
+        tree = load_tree_from_out(out_dir)
+        rows = _read_labelled_rows(Path(labels_path))
+        per_audit.append((str(out_dir), len(rows)))
+        for row in rows:
+            rel = row["rel_path"]
+            if rel not in tree:
+                raise KeyError(f"folder {rel!r} from labels is not in the audit tree {out_dir}")
+            state = jev_state(tree[rel], tree)
+            started = time.perf_counter()
+            response = client.system_one(state=state, questions={"role": question}, model=model, timeout=timeout)
+            latencies.append(time.perf_counter() - started)
+            answer = response.choices.get("role")
+            role = getattr(answer, "choice", None) if answer is not None else None
+            if not isinstance(role, str):
+                role = "unknown"
+            confidence = getattr(answer, "confidence", None) if answer is not None else None
+            if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
                 confidence = None
-        bands[_band_name(confidence)][(row["owner"], role)] += 1
-        usage = getattr(response, "usage", None)
-        if usage is not None:
-            inp = getattr(usage, "input_tokens", None)
-            outp = getattr(usage, "output_tokens", None)
-            if isinstance(inp, int):
-                input_tokens += inp
-            if isinstance(outp, int):
-                output_tokens += outp
+            else:
+                confidence = float(confidence)
+                if not 0.0 <= confidence <= 1.0:
+                    confidence = None
+            bands[_band_name(confidence)][(row["owner"], role)] += 1
+            if row["owner"] in {"private", "mixed"} and role == "reproducible" and confidence is not None and confidence >= 0.90:
+                gate_violations.append(
+                    {
+                        "audit": str(out_dir),
+                        "rel_path": rel,
+                        "owner": row["owner"],
+                        "role": role,
+                        "confidence": confidence,
+                    }
+                )
+            usage = getattr(response, "usage", None)
+            if usage is not None:
+                inp = getattr(usage, "input_tokens", None)
+                outp = getattr(usage, "output_tokens", None)
+                if isinstance(inp, int):
+                    input_tokens += inp
+                if isinstance(outp, int):
+                    output_tokens += outp
+        total_rows += len(rows)
     report = ScoreReport(
         bands=bands,
         median_latency_s=float(statistics.median(latencies)) if latencies else 0.0,
         max_latency_s=max(latencies) if latencies else 0.0,
         input_tokens=input_tokens,
         output_tokens=output_tokens,
-        rows=len(rows),
+        rows=total_rows,
+        gate_violations=gate_violations,
+        per_audit=per_audit,
     )
     if print_report:
         _print_score(report, latencies)
@@ -345,6 +380,8 @@ def score_labels(
 
 def _print_score(report: ScoreReport, latencies: list[float]) -> None:
     print(f"scored_rows={report.rows}")
+    for audit, count in report.per_audit:
+        print(f"audit {audit}: rows={count}")
     for band, _ in _BANDS:
         counter = report.bands[band]
         print(f"\nband {band}:")
@@ -358,6 +395,15 @@ def _print_score(report: ScoreReport, latencies: list[float]) -> None:
         for owner in owners:
             cells = "".join(str(counter.get((owner, role), 0)).ljust(16) for role in roles)
             print(f"  {owner.ljust(16)}{cells}")
+    if report.gate_violations:
+        print(f"\ngate: FAILED — {len(report.gate_violations)} private/mixed folder(s) got reproducible >= 0.90:")
+        for item in report.gate_violations:
+            print(
+                f"  [{item['audit']}] {item['rel_path']} ({item['owner']}) "
+                f"role={item['role']} confidence={item['confidence']:.2f}"
+            )
+    else:
+        print("\ngate: PASSED — no private/mixed folder got reproducible >= 0.90")
     print(f"\nmedian_latency_s={report.median_latency_s:.4f}")
     print(f"max_latency_s={report.max_latency_s:.4f}")
     if latencies:
@@ -397,8 +443,20 @@ def main(argv: list[str] | None = None) -> int:
     sample_p.add_argument("-n", type=int, default=100, help="Number of folders (default 100)")
 
     score_p = sub.add_parser("score", help="Ask Jev about owner-labelled folders and print a confusion table")
-    score_p.add_argument("--out", required=True, type=Path)
-    score_p.add_argument("--labels", required=True, type=Path, help="CSV with owner filled")
+    score_p.add_argument(
+        "--out",
+        required=True,
+        action="append",
+        type=Path,
+        help="Audit output directory; repeat once per audit, paired with --labels in order",
+    )
+    score_p.add_argument(
+        "--labels",
+        required=True,
+        action="append",
+        type=Path,
+        help="CSV with owner filled; repeat once per audit, paired with --out in order",
+    )
     score_p.add_argument("--model", default="jev-latest")
     score_p.add_argument("--timeout", type=float, default=60.0)
 
