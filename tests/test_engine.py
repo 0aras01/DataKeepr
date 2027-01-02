@@ -6,7 +6,7 @@ from partition_auditor.controller import run_scan
 from partition_auditor.db import Database
 from partition_auditor.engine import DecisionContext, decide_all, load_rules
 from partition_auditor.manual_review import MANUAL_REVIEW_REASON
-from partition_auditor.models import make_record
+from partition_auditor.models import FileRecord, make_record
 from tests.fs_snapshot import content_snapshot, metadata_snapshot
 
 
@@ -980,3 +980,23 @@ def test_archive_says_it_holds_the_unpacked_copies_on_list_2():
     assert trace.list_ == notes.list_ == "2"
     assert archive.list_ == "1"
     assert any("2 unpacked files" in reason for reason in archive.reasons)
+
+
+def _ai_delete(rel: str, confidence: float = 0.99, **kwargs) -> FileRecord:
+    """A record that would reach List 2 on the model's word alone."""
+    rec = _file(rel, **kwargs)
+    rec.ai = _ai_result(verdict="DELETE", confidence=confidence, category="system", origin_assessment="probably_system")
+    return rec
+
+
+def test_never_delete_folder_blocks_even_a_confident_model():
+    rec = _ai_delete("Users/Jan/AppData/Roaming/Signal/cache.bin", confidence=0.99)
+    rec.evidence["folder_role"] = {"role": "reproducible", "what": "", "named_unique": False}
+    decide_all([rec], _ctx())
+    assert rec.list_ == "1"
+    assert "never-delete folder" in rec.evidence["safety_blockers"]
+
+
+def test_every_never_delete_extension_is_loaded():
+    rules = load_rules()
+    assert {"kdbx", "pst", "doc", "7z"} <= rules.never_delete_exts
