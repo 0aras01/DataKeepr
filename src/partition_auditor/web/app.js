@@ -2,7 +2,7 @@ let PAGE = 80;
 const STORE = "partition-auditor-ui";
 const phaseNames = {counting:"Counting", inventory:"Inventory", content:"Content", installation:"Installation", manual_review:"Manual review", classification:"Classification", decisions:"Decisions", reports:"Reports"};
 const listNames = {"1":"List 1 KEEP/REVIEW", near:"Near threshold", "2":"List 2", "3":"Register 3", all:"All files"};
-const scanInputs = ["scan-source","scan-output","scan-sha256","scan-resume","scan-no-ai","scan-base-url","scan-model","scan-model-pass2","scan-folder-provider","scan-api-key","scan-batch-size","scan-timeout","scan-temperature","scan-temperature-pass2","scan-parallel-requests"];
+const scanInputs = ["scan-source","scan-output","scan-sha256","scan-resume","scan-no-ai","scan-base-url","scan-model","scan-model-pass2","scan-folder-provider","scan-jevm-model","scan-jevm-key","scan-api-key","scan-batch-size","scan-timeout","scan-temperature","scan-temperature-pass2","scan-parallel-requests"];
 let files = [];
 let total = 0;
 let page = 0;
@@ -228,6 +228,7 @@ function remember() {
     model: document.getElementById("scan-model").value,
     modelPass2: document.getElementById("scan-model-pass2").value,
     folderProvider: document.getElementById("scan-folder-provider").value,
+    jevModel: document.getElementById("scan-jevm-model").value,
     batch: document.getElementById("scan-batch-size").value,
     timeout: document.getElementById("scan-timeout").value,
     temperature: document.getElementById("scan-temperature").value,
@@ -254,6 +255,7 @@ function restoreLocal() {
   if (data.model) document.getElementById("scan-model").value = data.model;
   if (data.modelPass2) document.getElementById("scan-model-pass2").value = data.modelPass2;
   if (data.folderProvider) document.getElementById("scan-folder-provider").value = data.folderProvider;
+  if (data.jevModel) document.getElementById("scan-jevm-model").value = data.jevModel;
   if (data.batch) document.getElementById("scan-batch-size").value = data.batch;
   if (data.timeout) document.getElementById("scan-timeout").value = data.timeout;
   if (typeof data.temperature === "string") document.getElementById("scan-temperature").value = data.temperature;
@@ -1233,6 +1235,8 @@ function scanSettings() {
     model: document.getElementById("scan-model").value,
     model_pass2: document.getElementById("scan-model-pass2").value,
     folder_provider: document.getElementById("scan-folder-provider").value,
+    jev_model: document.getElementById("scan-jevm-model").value,
+    jev_api_key: document.getElementById("scan-jevm-key").value,
     api_key: document.getElementById("scan-api-key").value,
     batch_size: Number(document.getElementById("scan-batch-size").value),
     timeout: Number(document.getElementById("scan-timeout").value),
@@ -1244,7 +1248,7 @@ function scanSettings() {
 function applySettings(settings) {
   // Sets only the keys present, so command-line values leave the other remembered fields alone.
   if (!settings) return;
-  const fields = {source:"scan-source", sha256:"scan-sha256", base_url:"scan-base-url", model:"scan-model", model_pass2:"scan-model-pass2", folder_provider:"scan-folder-provider", batch_size:"scan-batch-size", timeout:"scan-timeout", temperature:"scan-temperature", temperature_pass2:"scan-temperature-pass2", parallel_requests:"scan-parallel-requests"};
+  const fields = {source:"scan-source", sha256:"scan-sha256", base_url:"scan-base-url", model:"scan-model", model_pass2:"scan-model-pass2", folder_provider:"scan-folder-provider", jev_model:"scan-jevm-model", batch_size:"scan-batch-size", timeout:"scan-timeout", temperature:"scan-temperature", temperature_pass2:"scan-temperature-pass2", parallel_requests:"scan-parallel-requests"};
   Object.keys(fields).forEach(key => {
     if (key in settings) document.getElementById(fields[key]).value = settings[key] == null ? "" : settings[key];
   });
@@ -1415,6 +1419,7 @@ async function refreshScan() {
 const modelCheckBody = () => {
   const body = scanSettings();
   return {base_url: body.base_url, model: body.model, model_pass2: body.model_pass2, api_key: body.api_key,
+    folder_provider: body.folder_provider, jev_model: body.jev_model, jev_api_key: body.jev_api_key,
     timeout: body.timeout, temperature: body.temperature, temperature_pass2: body.temperature_pass2};
 };
 async function modelRequest(path, button, working) {

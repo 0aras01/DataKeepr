@@ -734,6 +734,29 @@ def test_command_line_settings_fill_the_form_and_the_key_stays_on_the_server(tmp
     assert seen["ai_config"].parallel_requests == 4
 
 
+def test_a_page_scan_reaches_the_jev_model_and_key_but_keeps_the_key_off_the_page(tmp_path: Path):
+    source, output = _tree(tmp_path)
+    seen: dict = {}
+
+    def runner(_source, _output, **kwargs):
+        seen.update(kwargs)
+
+    server = make_server(output, 0, scan_runner=runner)
+    body = _settings(source, output, folder_provider="jev", jev_model="jev-2", jev_api_key="tsk-9", api_key="")
+    with _served(server):
+        code, started = _request(server, "POST", "/api/scan/start", body)
+        assert code == 200
+        assert started["settings"]["folder_provider"] == "jev"
+        assert started["settings"]["jev_model"] == "jev-2"
+        assert "jev_api_key" not in json.dumps(started)
+        assert "tsk-9" not in json.dumps(started)
+        _wait_terminal(server)
+    config = seen["ai_config"]
+    assert config.folder_provider == "jev"
+    assert config.model_jev == "jev-2"
+    assert config.jev_api_key == "tsk-9"
+
+
 def test_ui_command_passes_only_the_scan_options_that_were_given(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     from partition_auditor import cli
 

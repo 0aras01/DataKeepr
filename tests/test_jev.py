@@ -211,3 +211,18 @@ def test_rules_file_can_save_the_provider(tmp_path: Path):
     rules.write_text("models:\n  pass1: a\n  pass2: b\n  jev: jev-2\nfolder_provider: jev\n", encoding="utf-8")
     config = config_from_rules(rules)
     assert (config.folder_provider, config.model_jev) == ("jev", "jev-2")
+
+
+def test_the_page_takes_the_jev_model_and_keeps_the_key_off_the_page(tmp_path: Path):
+    from partition_auditor.scan_session import parse_scan_settings
+
+    settings = parse_scan_settings(
+        {"source": "D:\\", "jev_model": "jev-2", "jev_api_key": "tsk-123"},
+        default_output=tmp_path,
+    )
+    assert settings.jev_model == "jev-2"
+    assert settings.jev_api_key == "tsk-123"
+    assert settings.public()["jev_model"] == "jev-2"
+    assert "jev_api_key" not in settings.public()
+    assert "tsk-123" not in str(settings.public())
+    assert parse_scan_settings({"source": "D:\\"}, default_output=tmp_path).jev_model is None

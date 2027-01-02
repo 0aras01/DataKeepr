@@ -219,6 +219,7 @@ class ClassifierConfig:
     parallel_requests: int = 1  # model requests in flight at once; 1 = one after another
     folder_provider: str = "chat"  # "jev" labels folders through the TypeSafe Jev model (jev.py)
     model_jev: str = "jev-latest"  # Jev model id; TYPESAFE_API_KEY must be set
+    jev_api_key: str | None = None  # the TypeSafe key; None = TYPESAFE_API_KEY. Never reported.
 
     def __post_init__(self) -> None:
         self.batch_size = min(50, max(1, int(self.batch_size)))

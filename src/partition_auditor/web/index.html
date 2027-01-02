@@ -62,12 +62,14 @@
         <label>Base URL <input id="scan-base-url" value="http://127.0.0.1:8888/v1" spellcheck="false"></label>
         <label>Model <input id="scan-model" list="model-ids" placeholder="qwen3-4b" spellcheck="false"></label>
         <label>Pass 2 <input id="scan-model-pass2" list="model-ids" placeholder="qwen3-8b" spellcheck="false"></label>
-        <label title="Folder pass: the pass-2 model on the endpoint above, or the TypeSafe Jev model (needs the jev extra and TYPESAFE_API_KEY). Files always go to the pass models.">Folder labels
+        <label title="Folder pass: the pass-2 model on the endpoint above, or the TypeSafe Jev model (needs typesafe-sdk and TYPESAFE_API_KEY). Files always go to the pass models.">Folder labels
           <select id="scan-folder-provider">
             <option value="chat">Pass 2 model</option>
             <option value="jev">Jev (TypeSafe)</option>
           </select>
         </label>
+        <label title="Jev model id for the Jev folder pass. Empty uses the rules-file default.">Jev model <input id="scan-jevm-model" list="model-ids" placeholder="jev-latest" spellcheck="false"></label>
+        <label title="The TypeSafe key for the Jev folder pass. Empty uses TYPESAFE_API_KEY. Never sent back to the page.">Jev API key <input id="scan-jevm-key" type="password" autocomplete="off"></label>
         <label>API key <input id="scan-api-key" type="password" autocomplete="off"></label>
         <label>Batch <input id="scan-batch-size" type="number" min="1" max="50" value="10"></label>
         <label>Timeout <input id="scan-timeout" type="number" min="1" step="any" value="60"></label>

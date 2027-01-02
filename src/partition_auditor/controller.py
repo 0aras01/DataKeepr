@@ -334,7 +334,9 @@ def run_scan(
     # chat endpoint. An injected ai_client without a jev_client still answers every phase itself.
     folder_client = client
     if enable_ai and mode == "full" and config.folder_provider == "jev" and (jev_client is not None or ai_client is None):
-        folder_client = MeasuredClient(jev_client or JevFolderClient(config), stats)
+        folder_client = MeasuredClient(
+            jev_client or JevFolderClient(config, api_key=config.jev_api_key), stats
+        )
     if enable_ai and mode == "full" and ai_client is None:
         stats.phase = "check"
         # Fail fast: an unreachable model stops the scan before anything is written.

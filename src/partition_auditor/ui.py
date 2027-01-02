@@ -31,6 +31,7 @@ from .classifier import (
 )
 from .db import Database
 from .export import ExportJob, ExportRequestError, ExportSettings, plan_export
+from .jev import JevFolderClient, check_jev
 from .report import rebuild_reports
 from .scan_session import ScanRequestError, ScanSession, parse_scan_settings
 
@@ -277,6 +278,8 @@ class AuditHandler(BaseHTTPRequestHandler):
                 api_key=resolve_api_key(str(body.get("api_key") or "").strip() or self.server.scan_session.api_key),
                 model_pass1=str(body.get("model") or "").strip() or None,
                 model_pass2=str(body.get("model_pass2") or "").strip() or None,
+                model_jev=str(body.get("jev_model") or "").strip() or None,
+                jev_api_key=str(body.get("jev_api_key") or "").strip() or None,
                 timeout=_model_number(body, "timeout", 15, 0.1, 600),
                 temperature=_model_number(body, "temperature", None, 0, 2),
                 temperature_pass2=_model_number(body, "temperature_pass2", None, 0, 2),
@@ -286,8 +289,13 @@ class AuditHandler(BaseHTTPRequestHandler):
             return
         try:
             if check:
-                check_endpoint(config, attempts=1, client=UrllibChatClient(config))
-                payload = {"ok": True}
+                if str(body.get("folder_provider") or "").strip().casefold() == "jev":
+                    folder_client = JevFolderClient(config)
+                    check_jev(config, folder_client)
+                    payload = {"ok": True}
+                else:
+                    check_endpoint(config, attempts=1, client=UrllibChatClient(config))
+                    payload = {"ok": True}
             else:
                 payload = {"models": list_models(config)}
         except LLMUnreachable as exc:
