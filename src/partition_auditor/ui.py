@@ -745,7 +745,7 @@ def serve_ui(
     bound = server.server_address[1]
     url = f"http://{BIND_HOST}:{bound}/"
     moved = f" (port {DEFAULT_PORT} is taken)" if port is None and bound != DEFAULT_PORT else ""
-    print(f"Partition Auditor at {url}{moved}")
+    print(f"DataKeepr at {url}{moved}")
     if open_browser:
         webbrowser.open(url)
     try:

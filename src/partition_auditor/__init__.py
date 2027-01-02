@@ -1,4 +1,4 @@
-"""Partition Auditor — read-only, AI-assisted audit of an old Windows partition before deletion.
+"""DataKeepr — read-only, AI-assisted audit of an old Windows partition before deletion.
 
 See FINAL_PLAN.md for the design. Package layout (one module per service in §4.1):
 

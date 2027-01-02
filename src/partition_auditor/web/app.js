@@ -1397,10 +1397,10 @@ async function refreshScan() {
   setText("scan-pace", pace.join(" · "));
   const pctTotal = Number(payload.phase_total || 0);
   const pctText = pctTotal > 0 ? Math.round(Math.min(1, Number(payload.phase_done || 0) / pctTotal) * 100) + "% " : "";
-  if (state === "running" || state === "paused") document.title = pctText + (phaseNames[payload.phase] || payload.phase || "Scan") + " — Partition Auditor";
-  else if (state === "finished") document.title = "Done — Partition Auditor";
-  else if (state === "stopped" || state === "failed") document.title = "Stopped — Partition Auditor";
-  else document.title = "Partition Auditor";
+  if (state === "running" || state === "paused") document.title = pctText + (phaseNames[payload.phase] || payload.phase || "Scan") + " — DataKeepr";
+  else if (state === "finished") document.title = "Done — DataKeepr";
+  else if (state === "stopped" || state === "failed") document.title = "Stopped — DataKeepr";
+  else document.title = "DataKeepr";
   const active = state === "running" || state === "paused";
   if (!scanFormReady) {
     if (payload.output) document.getElementById("scan-output").value = payload.output;

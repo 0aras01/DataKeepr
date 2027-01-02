@@ -119,5 +119,5 @@ def test_the_form_has_the_model_list_and_the_check():
 
 
 def test_the_page_shows_an_eta_and_the_progress_in_the_tab_title():
-    for needle in ("document.title", '"ETA "', "Done — Partition Auditor", "Stopped — Partition Auditor", "Partition Auditor"):
+    for needle in ("document.title", '"ETA "', "Done — DataKeepr", "Stopped — DataKeepr", "DataKeepr"):
         assert needle in _PAGE, needle
